@@ -23,7 +23,7 @@ fn exe_name() -> &'static str {
 }
 
 /// Commande sans fenêtre console (Windows).
-fn quiet(mut cmd: Command) -> Command {
+fn quiet(#[allow(unused_mut)] mut cmd: Command) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

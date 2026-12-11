@@ -1,100 +1,36 @@
 //! Fenêtre « Importer depuis Smart Life » : QR code → liste des appareils → import.
+//!
+//! Tout se passe sur le serveur : il ouvre la session Smart Life, lit les clés locales et ajoute
+//! les appareils choisis. Ce client n'affiche que le QR code et la liste, sans aucune clé.
 
 use super::{theme, widgets, App};
 use eframe::egui::{self, vec2, Align, Color32, CornerRadius, Id, Layout, Margin, RichText, Sense, Stroke};
-use homesmart::cloud::{self, CloudDevice};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-const QR_LIFETIME: Duration = Duration::from_secs(5 * 60);
-
-pub enum CloudState {
-    EnterCode,
-    Working(String),
-    Qr { dark: Vec<bool>, width: usize },
-    Choose(Vec<CloudDevice>),
-    Error(String),
-}
+use homesmart::server_types::{CloudChoice, CloudStep};
 
 pub struct CloudImport {
     user_code: String,
-    state: Arc<Mutex<CloudState>>,
-    cancel: Arc<AtomicBool>,
-    selected: Vec<bool>,
+    /// Connexion demandée au serveur (sinon : saisie du code).
+    started: bool,
+    selected: Vec<(String, bool)>,
+    /// Étape QR pré-remplie (captures de contrôle de l'interface).
+    preview: Option<String>,
 }
 
 impl CloudImport {
     pub fn new() -> Self {
-        CloudImport {
-            user_code: String::new(),
-            state: Arc::new(Mutex::new(CloudState::EnterCode)),
-            cancel: Arc::new(AtomicBool::new(false)),
-            selected: Vec::new(),
-        }
+        CloudImport { user_code: String::new(), started: false, selected: Vec::new(), preview: None }
     }
-}
 
-impl CloudImport {
     /// Étape QR pré-remplie (captures de contrôle de l'interface).
     pub fn preview_qr() -> Self {
-        let imp = CloudImport::new();
-        if let Ok(code) = qrcode::QrCode::new("tuyaSmart--qrLogin?token=AYpreview0123456789") {
-            *imp.state.lock().unwrap() = CloudState::Qr {
-                width: code.width(),
-                dark: code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect(),
-            };
-        }
-        imp
+        CloudImport { started: true, preview: Some("tuyaSmart--qrLogin?token=AYpreview0123456789".into()), ..CloudImport::new() }
     }
 }
 
-impl Drop for CloudImport {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Tout le dialogue réseau, dans un fil bloquant (appels HTTPS synchrones).
-fn run(user_code: String, state: Arc<Mutex<CloudState>>, cancel: Arc<AtomicBool>, ctx: egui::Context) {
-    let set = |s: CloudState| {
-        *state.lock().unwrap() = s;
-        ctx.request_repaint();
-    };
-    let login = match cloud::start_login(&user_code) {
-        Ok(l) => l,
-        Err(e) => return set(CloudState::Error(format!("{e:#}"))),
-    };
-    match qrcode::QrCode::new(login.qr_content()) {
-        Ok(code) => set(CloudState::Qr {
-            width: code.width(),
-            dark: code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect(),
-        }),
-        Err(e) => return set(CloudState::Error(format!("QR code impossible : {e}"))),
-    }
-    let start = Instant::now();
-    let session = loop {
-        if cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        if start.elapsed() > QR_LIFETIME {
-            return set(CloudState::Error("Le QR code a expiré. Recommence pour en obtenir un nouveau.".into()));
-        }
-        match cloud::poll_login(&login) {
-            Ok(Some(s)) => break s,
-            Ok(None) => {}
-            Err(e) => tracing::debug!("attente du scan : {e:#}"),
-        }
-        std::thread::sleep(Duration::from_secs(2));
-    };
-    set(CloudState::Working("Connecté ! Récupération de tes appareils et de leurs clés…".into()));
-    let result = session.fetch_devices();
-    session.logout();
-    match result {
-        Ok(list) if list.is_empty() => set(CloudState::Error("Aucun appareil dans ce compte Smart Life.".into())),
-        Ok(list) => set(CloudState::Choose(list)),
-        Err(e) => set(CloudState::Error(format!("{e:#}"))),
-    }
+/// Modules du QR code (largeur, cases noires).
+fn qr_matrix(content: &str) -> Option<(usize, Vec<bool>)> {
+    let code = qrcode::QrCode::new(content).ok()?;
+    Some((code.width(), code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect()))
 }
 
 fn paint_qr(ui: &mut egui::Ui, dark: &[bool], width: usize, size: f32) {
@@ -123,8 +59,13 @@ impl App {
     pub(super) fn cloud_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut imp) = self.cloud.take() else { return };
         let mut close = false;
-        let mut chosen: Option<Vec<CloudDevice>> = None;
+        let mut chosen: Option<Vec<String>> = None;
         let discovered = self.hub.discovered();
+        let step_now = match &imp.preview {
+            Some(p) => Some(CloudStep::Qr(p.clone())),
+            None if imp.started => Some(self.hub.cloud_state().unwrap_or(CloudStep::Starting)),
+            None => None,
+        };
         let frame = egui::Frame::new()
             .fill(theme::surface())
             .stroke(Stroke::new(1.0, theme::line()))
@@ -134,15 +75,14 @@ impl App {
             ui.set_width(480.0);
             ui.label(RichText::new("Importer depuis Smart Life").size(19.0).strong());
             ui.label(
-                RichText::new("Une seule fois : HomeSmart lit les clés locales de tes appareils, ferme la session, puis pilote tout en Wi-Fi local.")
+                RichText::new("Une seule fois : le serveur HomeSmart lit les clés locales de tes appareils, ferme la session, puis pilote tout en Wi-Fi local. Les clés restent sur le serveur.")
                     .size(12.5)
                     .color(theme::muted()),
             );
             ui.add_space(14.0);
 
-            let mut state = imp.state.lock().unwrap();
-            match &*state {
-                CloudState::EnterCode => {
+            match step_now {
+                None => {
                     step(ui, "1", "Dans Smart Life : Moi  ›  ⚙ Paramètres  ›  Compte et sécurité");
                     step(ui, "2", "Copie le « Code utilisateur » et colle-le ici :");
                     ui.add_space(6.0);
@@ -158,16 +98,21 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let ok = !imp.user_code.trim().is_empty();
                         if ui.add_enabled(ok, widgets::primary_button("Afficher le QR code", theme::accent()).min_size(vec2(0.0, 32.0))).clicked() || (ok && enter) {
-                            *state = CloudState::Working("Demande d'un QR code à Smart Life…".into());
-                            let (code, st, cancel, c) = (imp.user_code.trim().to_string(), imp.state.clone(), imp.cancel.clone(), ctx.clone());
-                            self.rt.spawn_blocking(move || run(code, st, cancel, c));
+                            match self.hub.cloud_start(imp.user_code.trim()) {
+                                Ok(()) => imp.started = true,
+                                Err(e) => self.toast(format!("Import Smart Life : {e:#}"), true),
+                            }
                         }
                         if ui.button("Annuler").clicked() {
                             close = true;
                         }
                     });
                 }
-                CloudState::Working(msg) => {
+                Some(CloudStep::Starting) | Some(CloudStep::Working(_)) => {
+                    let msg = match &step_now {
+                        Some(CloudStep::Working(m)) => m.clone(),
+                        _ => "Demande d'un QR code à Smart Life…".to_string(),
+                    };
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(msg);
@@ -177,9 +122,14 @@ impl App {
                         close = true;
                     }
                 }
-                CloudState::Qr { dark, width } => {
+                Some(CloudStep::Qr(content)) => {
                     ui.horizontal(|ui| {
-                        paint_qr(ui, dark, *width, 220.0);
+                        match qr_matrix(&content) {
+                            Some((width, dark)) => paint_qr(ui, &dark, width, 220.0),
+                            None => {
+                                ui.label(RichText::new("QR code impossible").color(theme::crit()));
+                            }
+                        }
                         ui.add_space(12.0);
                         ui.vertical(|ui| {
                             ui.set_max_width(220.0);
@@ -200,59 +150,45 @@ impl App {
                         }
                     });
                 }
-                CloudState::Choose(list) => {
+                Some(CloudStep::Choose(list)) => {
                     if imp.selected.len() != list.len() {
-                        imp.selected = list.iter().map(|d| !d.sub && d.local_key.len() == 16).collect();
+                        imp.selected = list.iter().map(|d| (d.id.clone(), !d.sub && d.usable)).collect();
                     }
                     ui.label(RichText::new(format!("{} appareil(s) trouvé(s) dans ton compte :", list.len())).strong());
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                         for (i, d) in list.iter().enumerate() {
-                            let lan = discovered.iter().find(|x| x.device.id == d.id);
-                            let usable = !d.sub && d.local_key.len() == 16;
-                            egui::Frame::new().fill(theme::surface()).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.add_enabled(usable, egui::Checkbox::without_text(&mut imp.selected[i]));
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 1.0;
-                                        ui.label(RichText::new(&d.name).strong());
-                                        let detail = [d.product_name.as_str(), d.home.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("  ·  ");
-                                        ui.label(RichText::new(detail).size(11.5).color(theme::muted()));
-                                    });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if d.sub {
-                                            widgets::pill(ui, "via passerelle : non pris en charge", theme::bg(), theme::faint());
-                                        } else if d.local_key.len() != 16 {
-                                            widgets::pill(ui, "pas de clé locale", theme::bg(), theme::crit());
-                                        } else if let Some(x) = lan {
-                                            widgets::pill(ui, &format!("sur le Wi-Fi · {}", x.device.ip), theme::bg(), theme::accent());
-                                        } else {
-                                            widgets::pill(ui, "pas vu sur le Wi-Fi", theme::bg(), theme::accent());
-                                        }
-                                    });
-                                });
-                            });
+                            choice_row(ui, d, &mut imp.selected[i].1, discovered.iter().find(|x| x.device.id == d.id).map(|x| x.device.ip.as_str()));
                             ui.add_space(4.0);
                         }
                     });
                     ui.add_space(10.0);
-                    let n = imp.selected.iter().filter(|s| **s).count();
+                    let n = imp.selected.iter().filter(|s| s.1).count();
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add_enabled(n > 0, widgets::primary_button(&format!("Importer ({n})"), theme::accent()).min_size(vec2(0.0, 32.0))).clicked() {
-                            chosen = Some(list.iter().zip(&imp.selected).filter(|(_, s)| **s).map(|(d, _)| d.clone()).collect());
+                            chosen = Some(imp.selected.iter().filter(|s| s.1).map(|s| s.0.clone()).collect());
                         }
                         if ui.button("Annuler").clicked() {
                             close = true;
                         }
                     });
                 }
-                CloudState::Error(msg) => {
+                Some(CloudStep::Done(n)) => {
+                    ui.label(RichText::new(format!("{n} appareil(s) importé(s), avec leurs clés locales.")).strong());
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(widgets::primary_button("Fermer", theme::accent())).clicked() {
+                            close = true;
+                        }
+                    });
+                }
+                Some(CloudStep::Error(msg)) => {
                     ui.label(RichText::new(msg).color(theme::crit()));
                     ui.add_space(12.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add(widgets::primary_button("Recommencer", theme::accent())).clicked() {
-                            *state = CloudState::EnterCode;
+                            self.hub.cloud_cancel();
+                            imp.started = false;
                         }
                         if ui.button("Fermer").clicked() {
                             close = true;
@@ -264,22 +200,46 @@ impl App {
         if modal.should_close() {
             close = true;
         }
-
-        if let Some(list) = chosen {
-            let mut ok = 0;
-            for d in &list {
-                let lan = discovered.iter().find(|x| x.device.id == d.id);
-                let cfg = d.to_config(lan.map(|x| x.device.ip.clone()), lan.map(|x| x.device.version.clone()));
-                match self.hub.add(cfg) {
-                    Ok(_) => ok += 1,
-                    Err(e) => self.toast(format!("{} : {e:#}", d.name), true),
-                }
+        if let Some(ids) = chosen {
+            match self.hub.cloud_import(ids) {
+                Ok(n) => self.toast(format!("{n} appareil(s) importé(s) depuis Smart Life"), false),
+                Err(e) => self.toast(format!("Import Smart Life : {e:#}"), true),
             }
-            self.toast(format!("{ok} appareil(s) importé(s). Le compte Smart Life n'est plus utilisé."), false);
-            return;
+            close = true;
         }
-        if !close {
+        if close {
+            if imp.started && imp.preview.is_none() {
+                self.hub.cloud_cancel();
+            }
+        } else {
             self.cloud = Some(imp);
         }
     }
+}
+
+fn choice_row(ui: &mut egui::Ui, d: &CloudChoice, selected: &mut bool, lan_ip: Option<&str>) {
+    let usable = !d.sub && d.usable;
+    egui::Frame::new().fill(theme::surface()).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.add_enabled(usable, egui::Checkbox::without_text(selected));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(RichText::new(&d.name).strong());
+                let detail = [d.product_name.as_str(), d.home.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("  ·  ");
+                ui.label(RichText::new(detail).size(11.5).color(theme::muted()));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if d.sub {
+                    widgets::pill(ui, "via passerelle : non pris en charge", theme::bg(), theme::faint());
+                } else if !d.usable {
+                    widgets::pill(ui, "pas de clé locale", theme::bg(), theme::crit());
+                } else if let Some(ip) = lan_ip {
+                    widgets::pill(ui, &format!("sur le Wi-Fi · {ip}"), theme::bg(), theme::accent());
+                } else {
+                    widgets::pill(ui, "pas vu sur le Wi-Fi", theme::bg(), theme::accent());
+                }
+            });
+        });
+    });
 }

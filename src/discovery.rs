@@ -8,7 +8,7 @@ use crate::protocol::crypto::{self, Key};
 use crate::protocol::frame::{self, DecodeOpts};
 use crate::protocol::cmd;
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
@@ -22,7 +22,7 @@ use tokio::time::Instant;
 pub const PORTS: [u16; 3] = [6666, 6667, 7000];
 const APP_PORT: u16 = 7000;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Discovered {
     pub id: String,
     pub ip: String,

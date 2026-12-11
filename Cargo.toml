@@ -14,21 +14,84 @@ license = "MIT"
 name = "homesmart"
 path = "src/lib.rs"
 
-# Application de bureau (Windows / Linux)
+# Client de bureau (Windows / Linux) : il se connecte au serveur, rien d'autre.
 [[bin]]
 name = "homesmart"
 path = "src/main.rs"
+required-features = ["gui"]
+
+# Serveur (Linux de préférence, Windows possible) : appareils, caméras, IA, comptes. HTTPS seul.
+# Sans interface : `cargo build --release --no-default-features --features server`.
+[[bin]]
+name = "homesmart-server"
+path = "src/bin/server.rs"
+required-features = ["server"]
 
 # Outil en ligne de commande (scripts, raccourcis)
 [[bin]]
 name = "homesmart-cli"
 path = "src/bin/cli.rs"
 
+# Paquets du serveur (sans le client de bureau). Construire d'abord :
+#   cargo build --release --no-default-features --features server --bin homesmart-server --bin homesmart-cli
+# puis `cargo deb --no-build` (Debian / Ubuntu) ou `cargo generate-rpm` (RHEL / Fedora).
+[package.metadata.deb]
+name = "homesmart-server"
+maintainer = "HomeSmart contributors"
+copyright = "HomeSmart contributors (MIT)"
+extended-description = "HomeSmart server: local control of Tuya / TP-Link devices, cameras and local AI, without any cloud account. HTTPS only, accounts with Argon2id passwords, connection log, web administration."
+depends = "$auto, systemd, ca-certificates"
+recommends = "ffmpeg, fail2ban"
+suggests = "nginx | apache2, certbot"
+section = "net"
+priority = "optional"
+maintainer-scripts = "deploy/linux/debian/"
+assets = [
+    ["target/release/homesmart-server", "usr/bin/", "755"],
+    ["target/release/homesmart-cli", "usr/bin/", "755"],
+    ["deploy/linux/install.sh", "usr/share/homesmart/", "755"],
+    ["deploy/linux/homesmart.service", "usr/share/homesmart/", "644"],
+    ["deploy/linux/homesmart-admin", "usr/share/homesmart/", "644"],
+    ["deploy/linux/logrotate/homesmart", "usr/share/homesmart/logrotate/", "644"],
+    ["deploy/linux/fail2ban/filter.d/homesmart.conf", "usr/share/homesmart/fail2ban/filter.d/", "644"],
+    ["deploy/linux/fail2ban/jail.d/homesmart.local", "usr/share/homesmart/fail2ban/jail.d/", "644"],
+    ["docs/SERVER.md", "usr/share/doc/homesmart-server/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "homesmart-server"
+post_install_script = "/usr/share/homesmart/install.sh --package"
+pre_uninstall_script = "if [ $1 -eq 0 ]; then systemctl disable --now homesmart.service >/dev/null 2>&1 || true; fi"
+assets = [
+    { source = "target/release/homesmart-server", dest = "/usr/bin/homesmart-server", mode = "755" },
+    { source = "target/release/homesmart-cli", dest = "/usr/bin/homesmart-cli", mode = "755" },
+    { source = "deploy/linux/install.sh", dest = "/usr/share/homesmart/install.sh", mode = "755" },
+    { source = "deploy/linux/homesmart.service", dest = "/usr/share/homesmart/homesmart.service", mode = "644" },
+    { source = "deploy/linux/homesmart-admin", dest = "/usr/share/homesmart/homesmart-admin", mode = "644" },
+    { source = "deploy/linux/logrotate/homesmart", dest = "/usr/share/homesmart/logrotate/homesmart", mode = "644" },
+    { source = "deploy/linux/fail2ban/filter.d/homesmart.conf", dest = "/usr/share/homesmart/fail2ban/filter.d/homesmart.conf", mode = "644" },
+    { source = "deploy/linux/fail2ban/jail.d/homesmart.local", dest = "/usr/share/homesmart/fail2ban/jail.d/homesmart.local", mode = "644" },
+    { source = "docs/SERVER.md", dest = "/usr/share/doc/homesmart-server/SERVER.md", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+systemd = "*"
+ca-certificates = "*"
+
+[features]
+default = ["gui", "server"]
+# Client de bureau : interface, sortie audio, notifications du système.
+gui = ["client", "dep:egui", "dep:eframe", "dep:cpal", "dep:notify-rust"]
+# Connexion au serveur (WebSocket TLS) : sans interface, pour le client et les tests.
+client = ["dep:tokio-tungstenite"]
+# Serveur HTTPS : comptes, sessions, page d'administration, images des caméras en JPEG.
+server = ["dep:axum", "dep:hyper", "dep:hyper-util", "dep:tokio-rustls", "dep:rcgen", "dep:argon2", "dep:jpeg-encoder", "dep:tower", "dep:rpassword"]
+
 [dependencies]
 # Polices d'icônes (emoji monochromes) embarquées : rendu identique sous Windows et Linux.
-egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
-eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"], optional = true }
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 clap = { version = "4", features = ["derive", "env"] }
@@ -60,12 +123,12 @@ zune-jpeg = "0.5"
 # Son des caméras : décodeur AAC pur Rust, sortie audio (WASAPI / ALSA).
 symphonia-core = "0.6.1"
 symphonia-codec-aac = "0.6.1"
-cpal = "0.18.2"
+cpal = { version = "0.18.2", optional = true }
 # Interface plein écran dans le terminal (homesmart-cli tui).
 ratatui = "0.30.2"
 # Notifications du système (Windows : notifications natives ; Linux : D-Bus, pur Rust) pour
 # les alertes critiques, même fenêtre réduite (MIT / Apache-2.0).
-notify-rust = "4"
+notify-rust = { version = "4", optional = true }
 # Écoute (sons, parole) : transformée de Fourier pour les spectrogrammes (MIT / Apache-2.0).
 rustfft = "6"
 # Modèles de vision téléchargés en archive (RTMO, format MMDeploy) : lecture du .zip.
@@ -75,6 +138,28 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 homesmart-cam-proto = { path = "cam/proto" }
 mdns-sd = "0.21"
 hex = "0.4"
+# Client et serveur : TLS (rustls, avec ring : se compile partout sans outil en plus).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+# Client : WebSocket TLS vers le serveur (MIT).
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "__rustls-tls"], optional = true }
+# Serveur : HTTPS (axum, hyper, MIT), certificat auto-signé (rcgen, MIT / Apache-2.0),
+# mots de passe en Argon2id (RustCrypto, MIT / Apache-2.0), images JPEG (MIT / Apache-2.0).
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"], optional = true }
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "service"], optional = true }
+tower = { version = "0.5", default-features = false, features = ["util"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"], optional = true }
+argon2 = { version = "0.5", features = ["std"], optional = true }
+jpeg-encoder = { version = "0.6", features = ["simd"], optional = true }
+# Saisie d'une phrase secrète sans l'afficher (migration des données, Apache-2.0).
+rpassword = { version = "7", optional = true }
+
+# Serveur et client ensemble, sur les appareils simulés.
+[[test]]
+name = "server_client"
+required-features = ["client", "server"]
 
 [dev-dependencies]
 # Tests : une vraie API de caméra HomeSmart, démarrée dans le test.
@@ -90,7 +175,9 @@ ort = { version = "=2.0.0-rc.15", features = ["directml"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_SystemInformation"] }
 
 [target.'cfg(not(windows))'.dependencies]
-ort = { version = "=2.0.0-rc.15" }
+# Les fonctions par défaut, sauf le TLS natif : le moteur est téléchargé à la compilation via
+# rustls (ring), donc pas d'OpenSSL à installer pour compiler sous Linux.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-rustls", "copy-dylibs", "api-31"] }
 
 # Galerie des visages chiffrée au repos : clé dans le trousseau de la session (Secret Service,
 # client D-Bus pur Rust : rien à installer pour compiler).

@@ -3,7 +3,7 @@
 
 use super::super::{theme, widgets, App, Toast};
 use eframe::egui::{self, RichText, Ui};
-use homesmart::camera::{Brand, TamperConfig, TamperSensitivity};
+use homesmart::camera::{Brand, MotionConfig, TamperConfig, TamperSensitivity};
 use homesmart::hub::Source;
 use homesmart::tplink::camera::{AlarmConfig, SdCard};
 use std::sync::{Arc, Mutex};
@@ -15,8 +15,6 @@ struct TapoState {
     id: String,
     loading: bool,
     error: Option<String>,
-    /// Le mot de passe du compte TP-Link est enregistré (sinon : rien n'est lisible).
-    has_password: bool,
     alarm: AlarmConfig,
     alarm_edit: AlarmConfig,
     track: bool,
@@ -27,12 +25,44 @@ struct TapoState {
 pub(in crate::gui) struct ProtectUi {
     /// Réglages de sabotage en cours d'édition : (caméra, valeurs).
     tamper: Option<(String, TamperConfig)>,
+    /// Réglages du mouvement en cours d'édition : (caméra, valeurs).
+    motion: Option<(String, MotionConfig)>,
     tapo: Arc<Mutex<TapoState>>,
     pw_input: String,
     show_pw: bool,
 }
 
 impl App {
+    /// Section « Mouvement » : détection sans IA, et suivi par une caméra motorisée.
+    pub(in crate::gui) fn motion_section(&mut self, ui: &mut Ui, c: &super::CameraView) {
+        if self.cams.protect.motion.as_ref().is_none_or(|(id, _)| id != &c.id) {
+            let m = self.hub.camera_motion(&c.id).unwrap_or_default();
+            self.cams.protect.motion = Some((c.id.clone(), m));
+        }
+        let mut apply: Option<MotionConfig> = None;
+        egui::CollapsingHeader::new(RichText::new("Mouvement (léger, sans IA)").font(theme::bold(14.0))).id_salt(("cam-motion", &c.id)).show(ui, |ui| {
+            ui.label(RichText::new("Repère ce qui bouge en comparant les images entre elles : aucun modèle à télécharger, presque pas de processeur. Une lampe qui s'allume ou la vision de nuit ne comptent pas.").size(11.5).color(theme::faint()));
+            let Some((_, m)) = self.cams.protect.motion.as_mut() else { return };
+            let mut changed = false;
+            changed |= ui.checkbox(&mut m.detect, "Signaler les mouvements au journal").changed();
+            if c.ptz == Some(true) {
+                changed |= ui.checkbox(&mut m.follow, "Tourner la caméra vers ce qui bouge").on_hover_text("Orientation seulement ; pause de 10 s après une orientation à la main").changed();
+            }
+            if changed {
+                apply = Some(*m);
+            }
+        });
+        ui.add_space(6.0);
+        if let Some(m) = apply {
+            // Dans le moteur du hub : la surveillance y tourne.
+            let (hub, ctx, id) = (self.hub.clone(), self.ctx.clone(), c.id.clone());
+            self.rt.spawn(async move {
+                let _ = hub.set_camera_motion(&id, m, Source::User);
+                ctx.request_repaint();
+            });
+        }
+    }
+
     /// Section « Détection de sabotage » (objectif masqué, caméra détournée, image floutée).
     pub(in crate::gui) fn protect_section(&mut self, ui: &mut Ui, c: &super::CameraView) {
         // Valeurs chargées depuis la configuration à la première ouverture (ou changement de caméra).
@@ -215,7 +245,7 @@ impl App {
     }
 
     fn load_tapo(&mut self, id: &str) {
-        *self.cams.protect.tapo.lock().unwrap() = TapoState { id: id.to_string(), loading: true, has_password: true, ..TapoState::default() };
+        *self.cams.protect.tapo.lock().unwrap() = TapoState { id: id.to_string(), loading: true, ..TapoState::default() };
         let (hub, slot, ctx, id) = (self.hub.clone(), self.cams.protect.tapo.clone(), self.ctx.clone(), id.to_string());
         self.rt.spawn(async move {
             let alarm = hub.camera_alarm(&id).await;
@@ -241,7 +271,7 @@ impl App {
     /// Lance une action Tapo, affiche un message, et recharge l'état en cas de changement.
     fn spawn_tapo<F, Fut>(&mut self, c: &super::CameraView, f: F, ok_msg: &'static str, reload: bool)
     where
-        F: FnOnce(Arc<homesmart::hub::Hub>, String) -> Fut + Send + 'static,
+        F: FnOnce(Arc<crate::gui::Hub>, String) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = anyhow::Result<()>> + Send,
     {
         let (hub, toasts, ctx, id, slot) = (self.hub.clone(), self.toasts.clone(), self.ctx.clone(), c.id.clone(), self.cams.protect.tapo.clone());

@@ -384,7 +384,7 @@ impl App {
 
             widgets::section_title(ui, "Au démarrage", None);
             let mut auto = self.autostart;
-            widgets::row(ui, "Lancer à l'ouverture de session", Some("démarre réduit : programmes et garde-fous toujours actifs"), |ui| {
+            widgets::row(ui, "Lancer à l'ouverture de session", Some("ce client, réduit ; le serveur, lui, tourne de son côté"), |ui| {
                 if widgets::toggle(ui, auto, theme::accent(), true).clicked() {
                     auto = !auto;
                 }
@@ -426,10 +426,11 @@ impl App {
             widgets::section_title(ui, "Caméras (vidéo H.265)", None);
             self.ffmpeg_panel(ui);
             ui.add_space(10.0);
-            egui::CollapsingHeader::new(RichText::new("Fichiers").size(13.5).color(theme::muted())).id_salt("prefs-files").show(ui, |ui| {
-                ui.label(RichText::new(format!("Configuration : {}", self.config_path.display())).size(12.0).color(theme::faint()));
-                ui.label(RichText::new(format!("Énergie : {}", self.config_path.with_file_name("energy.json").display())).size(12.0).color(theme::faint()));
-                ui.label(RichText::new(format!("Journal : {}", self.hub.journal_path().display())).size(12.0).color(theme::faint()));
+            egui::CollapsingHeader::new(RichText::new("Fichiers du serveur").size(13.5).color(theme::muted())).id_salt("prefs-files").show(ui, |ui| {
+                let journal = self.hub.journal_path();
+                ui.label(RichText::new(format!("Configuration : {}", journal.with_file_name("homesmart.json").display())).size(12.0).color(theme::faint()));
+                ui.label(RichText::new(format!("Énergie : {}", journal.with_file_name("energy.json").display())).size(12.0).color(theme::faint()));
+                ui.label(RichText::new(format!("Journal : {}", journal.display())).size(12.0).color(theme::faint()));
             });
             });
             ui.add_space(12.0);
@@ -487,7 +488,9 @@ impl App {
 
     /// Fermeture : proposer de réduire si des programmes ou garde-fous sont actifs.
     pub(super) fn close_guard(&mut self, ctx: &egui::Context, devices: &[DeviceView]) {
-        let active = self.hub.schedules().iter().any(|s| s.enabled) || devices.iter().any(|d| d.safety.enabled);
+        // Client léger : programmes et garde-fous tournent sur le serveur, fermer ne les arrête pas.
+        let _ = devices;
+        let active = false;
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && active {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_dialog = true;

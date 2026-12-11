@@ -11,6 +11,7 @@ mod icons;
 mod panel;
 mod png;
 mod problems_ui;
+mod security_ui;
 pub mod theme;
 mod three;
 mod vacuum_ui;
@@ -22,7 +23,9 @@ use eframe::egui::{
     Stroke, StrokeKind, Ui,
 };
 use homesmart::config::{self, DeviceConfig};
-use homesmart::hub::{DevicePatch, DeviceView, DiscoveredView, Hub};
+use homesmart::hub::{DevicePatch, DeviceView, DiscoveredView};
+/// Le serveur, vu avec l'API du hub (client léger).
+pub(crate) type Hub = homesmart::client::Remote;
 use homesmart::kinds::{self, Hsv, Kind};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -50,6 +53,8 @@ pub(crate) enum View {
     Calendar,
     Alerts,
     Problems,
+    /// Compte, sessions, journal des connexions, serveur.
+    Security,
 }
 
 struct Toast {
@@ -151,7 +156,6 @@ pub struct App {
     hub: Arc<Hub>,
     ctx: egui::Context,
     demo: bool,
-    config_path: PathBuf,
     selected: Option<String>,
     overlay: HashMap<DpKey, (Value, Instant)>,
     pending: HashMap<DpKey, Value>,
@@ -195,6 +199,10 @@ pub struct App {
     timer_custom: bool,
     /// Problèmes en cours (relus à chaque image : tuiles, bandeau, page Problèmes).
     problems_now: Vec<homesmart::hub::Problem>,
+    /// Copie du journal reçue du serveur (alertes déjà connues marquées vues).
+    journal_ready: bool,
+    /// Connexion au serveur et page Sécurité.
+    sec: security_ui::SecUi,
     /// Aspirateurs robots : fenêtre d'ajout, réglages, commande en cours d'envoi.
     vac: vacuum_ui::VacUi,
 }
@@ -273,7 +281,6 @@ impl App {
         rt: tokio::runtime::Handle,
         hub: Arc<Hub>,
         demo: bool,
-        config_path: PathBuf,
         notice: Option<String>,
         start_minimized: bool,
     ) -> Self {
@@ -292,20 +299,24 @@ impl App {
         let repaint = ctx.clone();
         let focused = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let focus = focused.clone();
-        let notify_hub = hub.clone();
+        // Alerte critique : notification du système, même fenêtre réduite ou cachée (dès que la
+        // copie du journal la reçoit du serveur).
+        let notify_hub = Arc::downgrade(&hub);
+        hub.set_journal_hook(Arc::new(move |fresh: &[homesmart::hub::Alert]| {
+            let Some(h) = notify_hub.upgrade() else { return };
+            if !h.prefs().os_notifications {
+                return;
+            }
+            for e in fresh.iter().filter(|e| e.level == homesmart::hub::Level::Critical).take(3) {
+                os_notify(e);
+            }
+        }));
         rt.spawn(async move {
             use tokio::sync::broadcast::error::RecvError;
             loop {
                 match rx.recv().await {
-                    Ok(homesmart::hub::Event::Alert(id)) => {
+                    Ok(homesmart::hub::Event::Alert(_)) => {
                         repaint.request_repaint();
-                        // Alerte critique : notification du système, même fenêtre réduite ou cachée.
-                        if notify_hub.prefs().os_notifications {
-                            let entry = notify_hub.alerts_after(id.saturating_sub(1)).into_iter().find(|e| e.id == id);
-                            if let Some(e) = entry.filter(|e| e.level == homesmart::hub::Level::Critical) {
-                                os_notify(&e);
-                            }
-                        }
                     }
                     Ok(_) | Err(RecvError::Lagged(_)) => {
                         // Regroupés : au plus un redessin par 100 ms, même quand le hub en annonce
@@ -334,12 +345,12 @@ impl App {
             requested: false,
         });
 
+        let hub_profile = hub.profile();
         let app = App {
             rt,
             hub,
             ctx,
             demo,
-            config_path,
             selected: None,
             overlay: HashMap::new(),
             pending: HashMap::new(),
@@ -376,6 +387,8 @@ impl App {
             perf: Perf::from_env(),
             timer_custom: false,
             problems_now: Vec::new(),
+            journal_ready: false,
+            sec: security_ui::SecUi::new(&hub_profile),
             vac: vacuum_ui::VacUi::default(),
         };
         let mut app = app;
@@ -608,6 +621,7 @@ impl App {
             (View::Problems, Icon::Alert, "Problèmes"),
             (View::Alerts, Icon::Bell, "Activité"),
             (View::Calendar, Icon::Clock, "Programmes"),
+            (View::Security, Icon::Shield, "Sécurité"),
         ];
         // Problèmes en cours (sans les simples informations), couleur du plus grave.
         let serious: Vec<&homesmart::hub::Problem> = self.problems_now.iter().filter(|p| p.level != homesmart::hub::Level::Info).collect();
@@ -1671,6 +1685,18 @@ impl App {
 
     /// Affiche les nouvelles alertes en notification ; une alerte de sécurité attire l'attention.
     fn notify_alerts(&mut self, ctx: &egui::Context) {
+        // Journal pas encore recopié du serveur : rien à annoncer ; à la première copie, tout ce
+        // qu'elle contient est déjà connu (pas de rafale de notifications à la connexion).
+        if !self.hub.journal_ready() {
+            self.journal_ready = false;
+            return;
+        }
+        if !self.journal_ready {
+            self.journal_ready = true;
+            let (latest, _) = self.hub.alert_stats(0);
+            (self.alerts_seen, self.toasted) = (latest, latest);
+            return;
+        }
         let (latest, _) = self.hub.alert_stats(self.toasted);
         if self.view == View::Alerts {
             self.alerts_seen = latest;
@@ -1723,6 +1749,7 @@ impl App {
                     "alerts" => View::Alerts,
                     "problems" => View::Problems,
                     "house" => View::House,
+                    "security" => View::Security,
                     // « @house+ia » : la maison 3D, l'analyse IA activée sur toutes les caméras (présence).
                     "house+ia" => {
                         for c in self.hub.cameras() {
@@ -1887,6 +1914,18 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let started = Instant::now();
         let ctx = ui.ctx().clone();
+        // Pas de session sur le serveur : écran de connexion, rien d'autre.
+        if self.needs_login() {
+            if std::mem::take(&mut self.start_minimized) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            self.login_screen(ui);
+            self.toasts_ui(&ctx);
+            if self.auto.as_ref().is_some_and(|a| a.select.as_deref() == Some("login")) {
+                self.auto_shot(&ctx, &[]);
+            }
+            return;
+        }
         self.import_dropped(&ctx);
         let devices = self.hub.list();
         self.problems_now = self.hub.problems();
@@ -1918,6 +1957,7 @@ impl eframe::App for App {
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(theme::nav()).inner_margin(Margin { left: pad, right: pad, top: 18, bottom: 14 }).stroke(Stroke::new(1.0, theme::line())))
             .show(ui, |ui| self.sidebar(ui, rail));
+        self.link_banners(ui, rail);
         if self.hub.vision_armed() {
             egui::Panel::top("armed")
                 .show_separator_line(false)
@@ -1939,6 +1979,7 @@ impl eframe::App for App {
                 View::Alerts => self.alerts_view(ui, &devices),
                 View::Problems => self.problems_view(ui, &devices),
                 View::House => self.house_view(ui, &devices),
+                View::Security => self.security_view(ui),
                 }
             });
 

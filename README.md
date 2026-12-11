@@ -3,8 +3,9 @@
 *[Lire en français](README.fr.md)* · HomeSmart's interface is in French for now: on-screen labels are quoted
 as they appear, followed by their English meaning.
 
-A **Windows / Linux** desktop application written in Rust to control your **Tuya / Smart Life** devices
-directly **over Wi-Fi on your local network**: no account, no cloud, no server.
+A **self-hosted server** and a **Windows / Linux desktop client**, written in Rust, to control your
+**Tuya / Smart Life** devices directly **over Wi-Fi on your local network**: no cloud account, no
+third-party service.
 
 - A persistent TCP connection to each device: a command goes out in a few milliseconds,
   and changes made elsewhere (physical switch…) show up live.
@@ -31,6 +32,22 @@ directly **over Wi-Fi on your local network**: no account, no cloud, no server.
   when the window is narrow; clicking a tile turns the device on or off, and its details open in a panel
   laid over the screen; dark or light theme, in Préférences › Apparence (Preferences › Appearance).
 
+## Server and client
+
+HomeSmart is a **server** and a **thin client**:
+
+- `homesmart-server` does all the work (devices, cameras, AI, schedules, log, encrypted secrets,
+  accounts), ideally on a Linux machine that stays on, and speaks **HTTPS only** (port 8130);
+- `homesmart`, the desktop application, signs in to it with an account (**admin / admin** at first,
+  to change right away) and only displays and sends commands: no device, key or password on the PC;
+- a web administration page is served at `https://<server>:8130/admin`;
+- the **mobile app** (Android and iPhone, `mobile/`) is a second thin client: devices, live cameras,
+  log and alerts, same accounts and same certificate check. See **[mobile/README.md](mobile/README.md)**.
+
+Installation on Debian / Ubuntu, RHEL / Rocky / Alma / Fedora and Arch, reverse proxy (nginx,
+Apache), Let's Encrypt, fail2ban, moving your data from the PC, security model:
+**[docs/SERVER.md](docs/SERVER.md)**.
+
 ## Getting started
 
 ```bash
@@ -41,8 +58,12 @@ The executables are in `target/release/`:
 
 | Executable | Role |
 |---|---|
-| `homesmart` (`homesmart.exe`) | the application |
-| `homesmart-cli` | the same thing on the command line, for scripts and shortcuts |
+| `homesmart-server` (`homesmart-server.exe`) | the server: devices, cameras, AI, accounts (HTTPS) |
+| `homesmart` (`homesmart.exe`) | the desktop client; on its first start it launches the server of this PC if there is one next to it |
+| `homesmart-cli` | local tools on the server machine (scripts, shortcuts, terminal interface) |
+
+Server only (Linux, no graphics or sound libraries needed):
+`cargo build --release --no-default-features --features server --bin homesmart-server --bin homesmart-cli`.
 
 To try it without hardware, with simulated devices:
 

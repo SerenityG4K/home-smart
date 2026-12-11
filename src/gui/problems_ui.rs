@@ -8,7 +8,6 @@ use chrono::Local;
 use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, CursorIcon, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use homesmart::hub::{DeviceView, Level, Problem, ProblemKind, Source};
 use homesmart::problems;
-use std::time::Duration;
 
 /// Couleur d'une gravité.
 pub(super) fn level_color(l: Level) -> Color32 {
@@ -257,114 +256,50 @@ impl App {
             ui.label(RichText::new("Simuler une panne (démo)").font(theme::bold(15.0)));
             ui.label(RichText::new("Chaque bouton provoque ce qui arrive aux vraies prises ; la détection, elle, est celle de tous les jours.").size(12.5).color(theme::muted()));
             ui.add_space(8.0);
-            let mut what: Option<(&str, Box<dyn FnOnce() + Send>)> = None;
+            // Les appareils simulés tournent sur le serveur de démonstration : il provoque la panne.
+            let mut what: Option<(&str, String)> = None;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                if let Some(ctl) = tv.as_deref().and_then(homesmart::sim::control) {
-                    let c = ctl.clone();
+                if tv.is_some() {
                     if ui.button("Bouton de la Prise TV").clicked() {
-                        what = Some(("bouton de la Prise TV", Box::new(move || c.press_button())));
+                        what = Some(("bouton de la Prise TV", "tv_button".into()));
                     }
-                    let c = ctl.clone();
                     if ui.button("Coupure de courant (Prise TV, 8 s)").on_hover_text("Prise réglée pour rester éteinte au retour du courant, comme la Multiprise du bureau").clicked() {
-                        what = Some((
-                            "coupure de courant de 8 s sur la Prise TV",
-                            Box::new(move || {
-                                let mut m = serde_json::Map::new();
-                                m.insert("38".into(), serde_json::json!("power_off"));
-                                c.set(m);
-                                tokio::spawn(async move { c.power_cut(8.0).await });
-                            }),
-                        ));
+                        what = Some(("coupure de courant de 8 s sur la Prise TV", "tv_power_cut".into()));
                     }
-                    let c = ctl.clone();
                     if ui.button("Sous-tension signalée (15 s)").clicked() {
-                        what = Some((
-                            "défaut « sous-tension » sur la Prise TV",
-                            Box::new(move || {
-                                c.set_fault(1 << 4);
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(Duration::from_secs(15)).await;
-                                    c.set_fault(0);
-                                });
-                            }),
-                        ));
+                        what = Some(("défaut « sous-tension » sur la Prise TV", "tv_undervoltage".into()));
                     }
-                    let c = ctl.clone();
                     if ui.button("Creux de tension à 185 V (15 s)").clicked() {
-                        what = Some((
-                            "tension de 185 V sur la Prise TV",
-                            Box::new(move || {
-                                c.set_voltage(185.0);
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(Duration::from_secs(15)).await;
-                                    c.set_voltage(230.0);
-                                });
-                            }),
-                        ));
+                        what = Some(("tension de 185 V sur la Prise TV", "tv_voltage_dip".into()));
                     }
                 }
-                if let Some((id, ctl)) = heater.as_deref().and_then(|id| homesmart::sim::control(id).map(|c| (id.to_string(), c))) {
-                    let c = ctl.clone();
+                if heater.is_some() {
                     if ui.button("Chauffage allumé par son bouton").clicked() {
-                        what = Some(("bouton du Chauffage", Box::new(move || c.press_button())));
+                        what = Some(("bouton du Chauffage", "heater_button".into()));
                     }
-                    let (c, hub) = (ctl.clone(), self.hub.clone());
                     if ui.button("Chauffage qui ne chauffe pas (25 W)").clicked() {
-                        what = Some((
-                            "chauffage allumé qui ne tire que 25 W",
-                            Box::new(move || {
-                                c.set_load(25.0);
-                                tokio::spawn(async move {
-                                    let _ = hub.power(&id, true, None, Source::User).await;
-                                    tokio::time::sleep(Duration::from_secs(90)).await;
-                                    c.set_load(1520.0);
-                                });
-                            }),
-                        ));
+                        what = Some(("chauffage allumé qui ne tire que 25 W", "heater_weak".into()));
                     }
                 }
-                if let Some(state) = camera.as_ref().and_then(|c| homesmart::camera::sim::by_port(c.rtsp_port)) {
-                    if ui.button("Caméra Salon sans image (40 s)").clicked() {
-                        what = Some((
-                            "flux de la caméra Salon coupé 40 s",
-                            Box::new(move || {
-                                state.down.store(true, std::sync::atomic::Ordering::Relaxed);
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(Duration::from_secs(40)).await;
-                                    state.down.store(false, std::sync::atomic::Ordering::Relaxed);
-                                });
-                            }),
-                        ));
-                    }
+                if camera.is_some() && ui.button("Caméra Salon sans image (40 s)").clicked() {
+                    what = Some(("flux de la caméra Salon coupé 40 s", "camera_down".into()));
                 }
                 // Aspirateurs simulés : brosse bloquée, robot coincé (réparés au bout de 40 s).
                 for v in self.hub.vacuums() {
-                    let Some(robot) = homesmart::vacuum::sim::robot(&v.id) else { continue };
-                    for (label, kind) in [("brosse bloquée", homesmart::vacuum::ErrorKind::MainBrush), ("robot coincé", homesmart::vacuum::ErrorKind::Stuck)] {
-                        let r = robot.clone();
+                    for (label, action) in [("brosse bloquée", "vacuum_brush"), ("robot coincé", "vacuum_stuck")] {
                         if ui.button(format!("{} : {label} (40 s)", v.name)).clicked() {
-                            what = Some((
-                                if kind == homesmart::vacuum::ErrorKind::MainBrush { "brosse de l'aspirateur bloquée" } else { "aspirateur coincé" },
-                                Box::new(move || {
-                                    r.lock().unwrap().set_error(Some(kind));
-                                    tokio::spawn(async move {
-                                        tokio::time::sleep(Duration::from_secs(40)).await;
-                                        r.lock().unwrap().set_error(None);
-                                    });
-                                }),
-                            ));
+                            what = Some((if action == "vacuum_brush" { "brosse de l'aspirateur bloquée" } else { "aspirateur coincé" }, format!("{action}:{}", v.id)));
                         }
                     }
                 }
-                let hub = self.hub.clone();
                 if ui.button("Coupure de courant de ce PC").on_hover_text("Ce que HomeSmart dit au démarrage qui suit une coupure").clicked() {
-                    what = Some(("coupure de courant de ce PC (constat du redémarrage)", Box::new(move || hub.demo_host_shutdown())));
+                    what = Some(("coupure de courant de ce PC (constat du redémarrage)", "host_shutdown".into()));
                 }
             });
-            if let Some((label, act)) = what {
+            if let Some((label, action)) = what {
                 self.hub.log(Level::Info, Source::User, "", format!("Démo : panne simulée — {label}"));
-                self.rt.spawn(async move { act() });
+                self.hub.demo_action(&action);
             }
         });
     }

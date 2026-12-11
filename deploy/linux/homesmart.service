@@ -1,0 +1,47 @@
+# HomeSmart server: local smart home (devices, cameras, AI), HTTPS only, accounts.
+# Installed by deploy/linux/install.sh, which fills in @BIN@ and @CREDENTIAL@.
+[Unit]
+Description=HomeSmart server (local smart home, HTTPS only)
+Documentation=https://github.com/SerenityG4K/home-smart/blob/main/docs/SERVER.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=homesmart
+Group=homesmart
+ExecStart=@BIN@ --data /var/lib/homesmart --settings /etc/homesmart/server.json --logs /var/log/homesmart run
+# Re-read the TLS certificate (Let's Encrypt renewal) without dropping connections.
+ExecReload=/bin/kill -HUP $MAINPID
+# Encryption key of the data at rest (secrets, accounts, TLS key, face gallery), handed to the
+# service only: encrypted by systemd-creds (TPM2 if present, else the machine key, root only).
+@CREDENTIAL@
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+# Hardening: a dedicated user, no privileges, read-only system, nothing but its own folders.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ReadWritePaths=/var/lib/homesmart /var/log/homesmart
+ReadOnlyPaths=/etc/homesmart
+
+[Install]
+WantedBy=multi-user.target

@@ -5,6 +5,7 @@
 //! oublié. Ne vont au journal que les sons reconnus et, seulement si la transcription est
 //! activée, le texte entendu (avec une alerte si on y entend un appel à l'aide).
 
+use serde::{Deserialize, Serialize};
 use super::{Event, Hub, Level, Source};
 use crate::camera::stream::AudioSink;
 use crate::camera::Quality;
@@ -23,17 +24,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Ce que l'écoute a entendu récemment, pour l'interface.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Listening {
     pub running: bool,
     pub error: Option<String>,
     /// Niveau sonore du moment (dBFS) ; le micro n'a encore rien envoyé : `None`.
     pub level: Option<f32>,
     /// Derniers sons reconnus et phrases entendues (le plus récent d'abord).
+    #[serde(with = "crate::api::instant_age::pairs")]
     pub heard: Vec<(Instant, String)>,
     /// Derniers rires entendus (jamais signalés : ils servent à reconnaître une chamaillerie).
+    #[serde(with = "crate::api::instant_age::opt")]
     pub laughed: Option<Instant>,
     /// Dernier cri ou pleurs entendus.
+    #[serde(with = "crate::api::instant_age::opt")]
     pub distress: Option<Instant>,
 }
 

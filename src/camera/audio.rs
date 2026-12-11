@@ -7,7 +7,9 @@
 //! fondu de 5 ms, sans claquement). Avant la file : son amélioré (voir `enhance`), puis
 //! rééchantillonnage à noyau sinc vers la carte son (plus d'aigus métalliques ni de repliement).
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
+#[cfg(feature = "gui")]
+use anyhow::Context;
 use super::enhance::Enhancer;
 use crate::listen::dsp::Resampler;
 use std::collections::VecDeque;
@@ -151,6 +153,8 @@ fn fade_len(rate: u32) -> usize {
     rate as usize / 200
 }
 
+// Sans interface (serveur), seuls `push` et les réglages servent : la lecture est chez le client.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 impl Output {
     fn new(rate: u32) -> Self {
         Output {
@@ -229,11 +233,14 @@ impl Output {
 }
 
 /// Lecture sur la sortie audio par défaut. À garder sur le fil qui l'a créée (cpal).
+/// Côté client seulement : le serveur n'a pas de haut-parleur.
+#[cfg(feature = "gui")]
 pub struct Player {
     _stream: cpal::Stream,
     pub output: Output,
 }
 
+#[cfg(feature = "gui")]
 impl Player {
     pub fn new() -> Result<Player> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};

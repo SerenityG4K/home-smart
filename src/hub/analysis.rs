@@ -10,6 +10,7 @@
 //! Elle est chiffrée sur le disque (une ancienne galerie en clair l'est à sa première lecture) ;
 //! illisible, elle n'est jamais écrasée.
 
+use serde::{Deserialize, Serialize};
 use super::{Event, Hub, Level, Source};
 use crate::camera::{Frame, Quality};
 use crate::kinds;
@@ -31,7 +32,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// État de l'analyse d'une caméra, pour l'affichage.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Analysis {
     /// Modèles en cours de chargement.
     pub starting: bool,
@@ -49,11 +50,12 @@ pub struct Analysis {
     /// Analyses par seconde réellement faites, et durée moyenne d'une analyse (ms).
     pub rate: f32,
     pub ms: f32,
+    #[serde(with = "crate::api::instant_age::opt")]
     pub updated: Option<Instant>,
 }
 
 /// Installation des modèles.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ModelInstall {
     pub running: bool,
     /// Étape en cours (« Téléchargement de sface… 40 % »).
@@ -62,7 +64,7 @@ pub struct ModelInstall {
 }
 
 /// Vue d'ensemble pour l'interface.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct VisionStatus {
     pub models_ready: bool,
     /// Mégaoctets encore à télécharger.
@@ -73,7 +75,7 @@ pub struct VisionStatus {
 }
 
 /// Une personne connue (sans ses empreintes).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KnownFaceView {
     pub id: String,
     pub name: String,

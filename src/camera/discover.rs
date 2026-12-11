@@ -10,7 +10,7 @@
 //! - un sondage du port RTSP 554 sur le sous-réseau, pour les caméras qui ne s'annoncent pas.
 
 use super::Brand;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::BTreeMap;
@@ -25,8 +25,16 @@ const DH_PORT: u16 = 37810;
 const WSD_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const WSD_PORT: u16 = 3702;
 
+/// Méthodes de découverte (relues du serveur par le client).
+const VIA: [&str; 5] = ["Dahua/Imou", "ONVIF", "RTSP", "mDNS", "TP-Link"];
+
+fn via_from_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<&'static str>, D::Error> {
+    let v = Vec::<String>::deserialize(d)?;
+    Ok(v.iter().map(|s| VIA.iter().copied().find(|x| x == s).unwrap_or("?")).collect())
+}
+
 /// Caméra trouvée sur le réseau.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Found {
     pub ip: String,
     pub brand: Brand,
@@ -41,6 +49,7 @@ pub struct Found {
     pub onvif_port: Option<u16>,
     pub rtsp: bool,
     /// Méthodes qui l'ont trouvée.
+    #[serde(deserialize_with = "via_from_text")]
     pub via: Vec<&'static str>,
     /// Autres adresses de la même caméra (les Dahua / Imou gardent aussi leur IP d'usine 192.168.1.108).
     pub aliases: Vec<String>,

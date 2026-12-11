@@ -931,8 +931,10 @@ impl App {
             f.found.lock().unwrap().take();
             let slot = f.found.clone();
             self.hub.log(Level::Info, Source::User, "", "Recherche d'aspirateurs robots sur le réseau (Valetudo, miIO)");
+            let hub = self.hub.clone();
             self.rt.spawn(async move {
-                let list = vacuum::scan::scan(Duration::from_secs(4)).await;
+                // La recherche se fait depuis le serveur : c'est lui qui parle aux appareils.
+                let list = hub.vacuum_scan(Duration::from_secs(4)).await;
                 *slot.lock().unwrap() = Some(list);
             });
         }
@@ -944,8 +946,9 @@ impl App {
                     f.testing = true;
                     f.test.lock().unwrap().take();
                     let slot = f.test.clone();
+                    let hub = self.hub.clone();
                     self.rt.spawn(async move {
-                        let r = homesmart::hub::test_vacuum_link(&link).await.map_err(|e| format!("{e:#}"));
+                        let r = hub.test_vacuum_link(&link).await.map_err(|e| format!("{e:#}"));
                         *slot.lock().unwrap() = Some(r);
                     });
                 }

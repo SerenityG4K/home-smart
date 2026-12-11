@@ -150,7 +150,7 @@ pub struct IdentityVotes {
 }
 
 /// Verdict stable pour une piste.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Verdict {
     Undecided,
     Person { id: String, name: String, similarity: f32 },

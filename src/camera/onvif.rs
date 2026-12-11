@@ -44,7 +44,7 @@ pub struct Profile {
 }
 
 /// Réglages d'image du capteur (ONVIF Imaging). `None` : réglage absent sur cette caméra.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ImagingSettings {
     pub brightness: Option<f32>,
     pub contrast: Option<f32>,
@@ -60,7 +60,7 @@ pub struct ImagingSettings {
 }
 
 /// Valeurs possibles de chaque réglage d'image.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ImagingOptions {
     pub brightness: Option<(f32, f32)>,
     pub contrast: Option<(f32, f32)>,
@@ -108,7 +108,7 @@ pub fn parse_imaging_options(body: &str) -> ImagingOptions {
 }
 
 /// Réglage d'encodage vidéo d'un flux (ONVIF Media).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EncoderConfig {
     pub token: String,
     pub name: String,
@@ -123,7 +123,7 @@ pub struct EncoderConfig {
 }
 
 /// Valeurs acceptées par la caméra pour un réglage d'encodage.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EncoderOptions {
     pub resolutions: Vec<(u32, u32)>,
     pub fps: (u32, u32),

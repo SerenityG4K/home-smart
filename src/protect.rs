@@ -6,6 +6,11 @@
 //! - **Linux** : une clé AES-256 tirée au hasard est rangée dans le trousseau de la session
 //!   (Secret Service : GNOME Keyring, KWallet, KeePassXC…) ; les données sont chiffrées en
 //!   AES-256-GCM avec cette clé.
+//! - **Serveur (service systemd)** : une clé AES-256 donnée par systemd au démarrage du service
+//!   (`LoadCredentialEncrypted=homesmart.key:…`, chiffrée par `systemd-creds` avec la puce TPM2
+//!   ou la clé de la machine, lisible par root seul), ou le fichier nommé par
+//!   `HOMESMART_KEY_FILE`. Elle passe avant les deux autres : une sauvegarde du dossier de données
+//!   ne se relit pas sans la machine.
 //! - **Sans trousseau, ou ailleurs** : rien n'est chiffré, et l'appelant le dit. Une clé posée à
 //!   côté du fichier ne protégerait de rien : on ne fait pas semblant.
 
@@ -22,6 +27,8 @@ pub enum Protection {
     Dpapi,
     /// AES-256-GCM, clé dans le trousseau de la session (Secret Service, Linux).
     SecretService,
+    /// AES-256-GCM, clé du service donnée par systemd (serveur).
+    ServiceKey,
 }
 
 impl Protection {
@@ -30,11 +37,12 @@ impl Protection {
         match self {
             Protection::Dpapi => "dpapi",
             Protection::SecretService => "secret-service",
+            Protection::ServiceKey => "service-key",
         }
     }
 
     pub fn from_id(id: &str) -> Option<Protection> {
-        [Protection::Dpapi, Protection::SecretService].into_iter().find(|p| p.id() == id)
+        [Protection::Dpapi, Protection::SecretService, Protection::ServiceKey].into_iter().find(|p| p.id() == id)
     }
 
     /// Pour le journal.
@@ -42,6 +50,7 @@ impl Protection {
         match self {
             Protection::Dpapi => "DPAPI, liée à ton compte Windows",
             Protection::SecretService => "AES-256-GCM, clé dans le trousseau de ta session",
+            Protection::ServiceKey => "AES-256-GCM, clé du service (systemd, TPM2 ou clé de la machine)",
         }
     }
 }
@@ -49,6 +58,9 @@ impl Protection {
 /// Chiffre `plain` avec la protection de ce système. `what` nomme les données (« faces ») et
 /// sépare leur clé de celle d'autres données. `Ok(None)` : aucune protection disponible.
 pub fn seal(what: &str, plain: &[u8]) -> Result<Option<(Protection, Vec<u8>)>> {
+    if let Some(key) = service_key::get()? {
+        return aead::encrypt(&key, what, plain).map(|c| Some((Protection::ServiceKey, c)));
+    }
     #[cfg(windows)]
     return dpapi::protect(what, plain).map(|c| Some((Protection::Dpapi, c)));
     #[cfg(target_os = "linux")]
@@ -67,6 +79,11 @@ pub fn open(protection: Protection, what: &str, sealed: &[u8]) -> Result<Vec<u8>
         Protection::Dpapi => dpapi::unprotect(what, sealed),
         #[cfg(target_os = "linux")]
         Protection::SecretService => keyring::open(what, sealed),
+        Protection::ServiceKey => {
+            let key = service_key::get()?.ok_or_else(|| anyhow!("données chiffrées par la clé du service HomeSmart, absente : lance le serveur par son service systemd (ou indique HOMESMART_KEY_FILE)"))?;
+            aead::decrypt(&key, what, sealed)
+        }
+        #[allow(unreachable_patterns)]
         p => {
             let _ = (what, sealed);
             bail!("données chiffrées par « {} », qui n'existe pas sur ce système", p.id())
@@ -91,6 +108,19 @@ pub(crate) struct SealedFile {
     pub data: String,
 }
 
+/// Enveloppe d'un contenu rangé en clair qui n'est pas du JSON (clé TLS en PEM, jeton) : sans
+/// elle, `read_file` le prendrait pour un fichier abîmé.
+const CLEAR_ID: &str = "none";
+
+/// Contenu écrit quand aucune protection n'existe : le JSON tel quel (lisible, et ancien format),
+/// le reste dans une enveloppe `none` en base64.
+fn clear_bytes(plain: &[u8]) -> Result<Vec<u8>> {
+    if serde_json::from_slice::<serde::de::IgnoredAny>(plain).is_ok() {
+        return Ok(plain.to_vec());
+    }
+    Ok(serde_json::to_vec(&SealedFile { protection: CLEAR_ID.to_string(), data: B64.encode(plain) })?)
+}
+
 /// Lit un fichier écrit par `write_file` : son contenu en clair et comment il était rangé, `None`
 /// s'il n'existe pas. Un JSON qui n'est pas une enveloppe chiffrée est rendu tel quel (`Clear` :
 /// ancien format en clair). Un fichier abîmé, ou chiffré par un autre compte ou sur un autre PC,
@@ -106,6 +136,9 @@ pub fn read_file(path: &Path, what: &str) -> Result<Option<(Vec<u8>, Stored)>> {
         return Ok(Some((bytes, Stored::Clear)));
     }
     let f: SealedFile = serde_json::from_value(v).context("enveloppe chiffrée abîmée")?;
+    if f.protection == CLEAR_ID {
+        return Ok(Some((B64.decode(f.data.as_bytes()).context("contenu abîmé (base64)")?, Stored::Clear)));
+    }
     let p = Protection::from_id(&f.protection).ok_or_else(|| anyhow!("protection inconnue « {} »", f.protection))?;
     let sealed = B64.decode(f.data.as_bytes()).context("contenu chiffré abîmé (base64)")?;
     Ok(Some((open(p, what, &sealed)?, Stored::Sealed(p))))
@@ -119,7 +152,7 @@ pub fn write_file(path: &Path, what: &str, plain: &[u8]) -> Result<Stored> {
     }
     let (bytes, stored) = match seal(what, plain)? {
         Some((p, sealed)) => (serde_json::to_vec(&SealedFile { protection: p.id().to_string(), data: B64.encode(sealed) })?, Stored::Sealed(p)),
-        None => (plain.to_vec(), Stored::Clear),
+        None => (clear_bytes(plain)?, Stored::Clear),
     };
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
@@ -198,9 +231,52 @@ mod dpapi {
     }
 }
 
+/// Clé du service : `$CREDENTIALS_DIRECTORY/homesmart.key` (systemd), sinon `HOMESMART_KEY_FILE`.
+/// 32 octets bruts, ou leur écriture hexadécimale. Lue une fois.
+pub mod service_key {
+    use anyhow::{anyhow, bail, Context, Result};
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    /// Nom de la « credential » systemd.
+    pub const NAME: &str = "homesmart.key";
+
+    /// Où chercher la clé, s'il y a lieu.
+    pub fn location() -> Option<PathBuf> {
+        if let Some(dir) = std::env::var_os("CREDENTIALS_DIRECTORY").filter(|d| !d.is_empty()) {
+            let p = PathBuf::from(dir).join(NAME);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        std::env::var_os("HOMESMART_KEY_FILE").filter(|p| !p.is_empty()).map(PathBuf::from)
+    }
+
+    /// La clé du service, si ce processus en a une.
+    pub fn get() -> Result<Option<Vec<u8>>> {
+        static KEY: OnceLock<std::result::Result<Option<Vec<u8>>, String>> = OnceLock::new();
+        KEY.get_or_init(|| location().map(|p| read(&p)).transpose().map_err(|e| format!("{e:#}"))).clone().map_err(|e| anyhow!(e))
+    }
+
+    /// Lit une clé : 32 octets bruts, ou 64 chiffres hexadécimaux.
+    pub fn read(path: &Path) -> Result<Vec<u8>> {
+        let bytes = std::fs::read(path).with_context(|| format!("clé du service ({})", path.display()))?;
+        if bytes.len() == 32 {
+            return Ok(bytes);
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.trim();
+        if text.len() == 64 {
+            if let Ok(k) = hex::decode(text) {
+                return Ok(k);
+            }
+        }
+        bail!("clé du service ({}) invalide : 32 octets attendus, ou 64 chiffres hexadécimaux", path.display())
+    }
+}
+
 /// AES-256-GCM : nonce aléatoire de 12 octets en tête, `what` authentifié avec le contenu.
-#[cfg(any(target_os = "linux", test))]
-mod aead {
+pub(crate) mod aead {
     use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
     use aes_gcm::{Aes256Gcm, Nonce};
     use anyhow::{anyhow, bail, Result};
@@ -212,6 +288,7 @@ mod aead {
         format!("HomeSmart/{what}/1").into_bytes()
     }
 
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub fn new_key() -> Vec<u8> {
         Aes256Gcm::generate_key(OsRng).to_vec()
     }
@@ -235,6 +312,7 @@ mod aead {
     }
 
     /// Essaie chaque clé : le contenu, authentifié, ne s'ouvre qu'avec celle qui l'a chiffré.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub fn decrypt_any(keys: &[Vec<u8>], what: &str, sealed: &[u8]) -> Result<Vec<u8>> {
         let mut last = anyhow!("aucune clé");
         for key in keys {
@@ -346,6 +424,24 @@ mod keyring {
 mod tests {
     use super::*;
 
+    /// Sans protection (serveur lancé hors systemd, Linux sans trousseau) : du JSON reste lisible
+    /// tel quel, le reste (PEM, jeton) se relit aussi.
+    #[test]
+    fn clear_storage_reads_back_json_and_text() {
+        let dir = std::env::temp_dir().join(format!("hs-clear-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for plain in [&b"{\"devices\":{\"a\":\"0123456789abcdef\"}}"[..], b"-----BEGIN PRIVATE KEY-----\nMIGH\n-----END PRIVATE KEY-----\n", b"jeton-de-session", b""] {
+            let bytes = clear_bytes(plain).unwrap();
+            if plain.starts_with(b"{") {
+                assert_eq!(bytes, plain, "JSON en clair : tel quel");
+            }
+            let f = dir.join("f.json");
+            std::fs::write(&f, &bytes).unwrap();
+            assert_eq!(read_file(&f, "t").unwrap(), Some((plain.to_vec(), Stored::Clear)), "{}", String::from_utf8_lossy(plain));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn aead_round_trip_and_tamper() {
         let key = aead::new_key();
@@ -415,4 +511,27 @@ mod tests {
         assert!(open(p, "homesmart-test", &bad).is_err());
         assert_eq!(Protection::from_id(p.id()), Some(p));
     }
+
+    /// Clé du service (systemd) : 32 octets bruts ou 64 chiffres hexadécimaux ; le reste refusé.
+    #[test]
+    fn service_key_file_formats() {
+        let dir = std::env::temp_dir().join(format!("hs-svckey-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("raw");
+        std::fs::write(&raw, [7u8; 32]).unwrap();
+        assert_eq!(service_key::read(&raw).unwrap(), vec![7u8; 32]);
+        let hex = dir.join("hex");
+        std::fs::write(&hex, format!("{}
+", "ab".repeat(32))).unwrap();
+        assert_eq!(service_key::read(&hex).unwrap(), vec![0xab; 32]);
+        let bad = dir.join("bad");
+        std::fs::write(&bad, b"trop court").unwrap();
+        assert!(service_key::read(&bad).is_err());
+        // Chiffrement avec cette clé, relu avec elle seule.
+        let sealed = aead::encrypt(&[7u8; 32], "accounts", b"comptes").unwrap();
+        assert_eq!(aead::decrypt(&[7u8; 32], "accounts", &sealed).unwrap(), b"comptes");
+        assert!(aead::decrypt(&[8u8; 32], "accounts", &sealed).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

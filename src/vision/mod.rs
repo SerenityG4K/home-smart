@@ -18,6 +18,7 @@ pub mod eval;
 pub mod faces;
 pub mod geom;
 pub mod models;
+pub mod motion;
 pub mod objects;
 pub mod onnx;
 pub mod picture;
@@ -163,7 +164,7 @@ impl Default for CameraVision {
 }
 
 /// Un point du squelette : position (normalisée) et confiance du modèle.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Keypoint {
     pub at: Point,
     pub score: f32,
@@ -171,7 +172,7 @@ pub struct Keypoint {
 
 /// Squelette à 17 points, dans l'ordre COCO : nez, yeux (g, d), oreilles (g, d), épaules,
 /// coudes, poignets, hanches, genoux, chevilles (chaque fois gauche puis droite).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pose {
     pub points: [Keypoint; 17],
 }

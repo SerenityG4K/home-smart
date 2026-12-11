@@ -30,12 +30,14 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::{sleep, sleep_until, Instant, MissedTickBehavior};
 
 mod analysis;
+mod brief;
 mod listening;
 mod problems;
 mod scenarios;
 mod cameras;
 mod vacuums;
 pub use analysis::{Analysis, KnownFaceView, ModelInstall, VisionStatus};
+pub use brief::{BriefKind, DeviceBrief};
 pub use listening::{calls_for_help, missing_mb as listen_missing_mb, Listening, HELP_WORDS};
 pub use cameras::{CameraPatch, CameraView, FfmpegStatus, PlaybackView, TestReport};
 pub use vacuums::{read_link as read_vacuum_link, run_link as run_vacuum_link, test_link as test_vacuum_link, VacuumPatch, VacuumView};
@@ -55,7 +57,7 @@ const METERING_DPS: [u32; 3] = [18, 19, 20];
 
 /// Changement signalé à l'interface, qui relit ensuite l'état du hub.
 /// (Volontairement léger : rien n'est sérialisé ni copié à chaque mesure.)
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     Device(String),
     Removed(String),
@@ -113,7 +115,7 @@ impl DeviceHandle {
     }
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Deserialize)]
 pub struct DeviceView {
     pub id: String,
     pub name: String,
@@ -137,7 +139,7 @@ pub struct DeviceView {
     pub powers_pc: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct DiscoveredView {
     #[serde(flatten)]
     pub device: Discovered,
@@ -148,7 +150,7 @@ pub struct DiscoveredView {
 pub type Alert = Entry;
 
 /// Modification partielle d'un appareil (une chaîne vide efface le champ).
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Serialize)]
 pub struct DevicePatch {
     pub name: Option<String>,
     pub room: Option<String>,
@@ -393,6 +395,15 @@ impl Hub {
 
     pub fn view(&self, id: &str) -> Option<DeviceView> {
         self.handle(id).map(|h| view_of(&h))
+    }
+
+    /// Appareils déjà interprétés (sorties, mesures, consommation du jour) : pour les clients
+    /// légers, qui n'ont pas à connaître les DP Tuya.
+    pub fn devices_brief(&self) -> Vec<DeviceBrief> {
+        let list = self.list();
+        let today = chrono::Local::now().date_naive();
+        let energy = self.energy.lock().unwrap();
+        list.iter().map(|d| brief::brief_of(d, Some(energy.day_wh(&d.id, today)))).collect()
     }
 
     /// Identifiant à partir d'un identifiant ou d'un nom.

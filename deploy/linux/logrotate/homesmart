@@ -1,0 +1,11 @@
+# HomeSmart server: connection log (the server reopens the file for every line, no copytruncate).
+/var/log/homesmart/connections.log {
+    weekly
+    rotate 26
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 homesmart homesmart
+    su homesmart homesmart
+}

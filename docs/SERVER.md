@@ -1,0 +1,334 @@
+# HomeSmart server
+
+HomeSmart is split in two:
+
+| Program | Runs on | Does |
+|---|---|---|
+| `homesmart-server` | a Linux machine that stays on (Debian / Ubuntu, RHEL / Rocky / Alma / Fedora, Arch); Windows works too | everything: Tuya / TP-Link devices, vacuums, cameras, local AI, schedules, safeguards, the log, the encrypted secrets, the accounts |
+| `homesmart` | your PC (Windows / Linux) | nothing but display: it signs in to the server with an account, shows the house and sends your commands. No device, key or password is kept on it |
+
+The server speaks **HTTPS only** (a plain HTTP connection is cut without a reply, and logged), on port
+**8130** by default. It also serves a **web administration page** at `https://<server>:8130/admin`.
+
+First start: account **admin / admin**. Both the client and the web page show a permanent warning
+until you change it, and **admin / admin is refused from the Internet** (only accepted from your
+local network) as long as it is in use.
+
+## External dependencies
+
+| Need | Debian / Ubuntu | RHEL / Rocky / Alma / Fedora | Arch |
+|---|---|---|---|
+| systemd ≥ 250 (for `systemd-creds`; older works with a root-only key file) | built in (Debian 12, Ubuntu 22.04+) | built in (RHEL 9, Fedora) | built in |
+| CA certificates | `ca-certificates` | `ca-certificates` | `ca-certificates` |
+| H.265 cameras, recordings export (optional) | `ffmpeg` | `ffmpeg` (RPM Fusion; RHEL: EPEL + RPM Fusion) | `ffmpeg` |
+| Firewall ban after repeated failed logins (optional) | `fail2ban` | `fail2ban` (EPEL on RHEL) | `fail2ban` |
+| Internet access through a reverse proxy (optional) | `nginx` or `apache2` | `nginx` or `httpd` + `mod_ssl` | `nginx` or `apache` |
+| Let's Encrypt certificate (optional) | `certbot python3-certbot-nginx` (or `-apache`) | `certbot python3-certbot-nginx` | `certbot certbot-nginx` |
+| To build: Rust ([rustup](https://rustup.rs)), a C/C++ compiler | `build-essential pkg-config` | `gcc gcc-c++ make` | `base-devel` |
+
+`install.sh` installs `ca-certificates`, and `ffmpeg` / `fail2ban` when asked (`--with-ffmpeg`,
+`--with-fail2ban`). The reverse proxy and certbot are yours to install (sections below).
+
+## Build
+
+The server is built without the desktop interface (no graphics or sound libraries needed):
+
+```bash
+cargo build --release --no-default-features --features server --bin homesmart-server --bin homesmart-cli
+```
+
+For a Raspberry Pi / ARM board: the same on the board, or cross-build for `aarch64-unknown-linux-gnu`.
+
+## Install
+
+### With the script (any of the three families)
+
+```bash
+sudo deploy/linux/install.sh target/release/homesmart-server target/release/homesmart-cli --with-ffmpeg --with-fail2ban
+# behind nginx / Apache on the same machine:
+sudo deploy/linux/install.sh target/release/homesmart-server --listen 127.0.0.1:8130
+```
+
+It creates:
+
+- the system user `homesmart` (no shell, no home);
+- `/etc/homesmart` (0750, settings `server.json` and the data key);
+- `/var/lib/homesmart` (0700, devices configuration, encrypted secrets, accounts, certificate, AI models);
+- `/var/log/homesmart` (connection log, rotated weekly by logrotate);
+- the **data key**, encrypted by `systemd-creds` (bound to the TPM2 chip when there is one, otherwise
+  to the machine key, readable by root only) and handed to the service only;
+- the hardened unit `homesmart.service` (no privileges, read-only system, nothing but its folders);
+- `homesmart-admin` (see below);
+- the fail2ban filter and jail, if fail2ban is installed.
+
+It starts the service and prints the address and the **certificate fingerprint**. It never opens
+your firewall itself: it prints the command (`ufw allow 8130/tcp` or `firewall-cmd …`).
+
+### With a package
+
+```bash
+# Debian / Ubuntu (cargo install cargo-deb)
+cargo build --release --no-default-features --features server --bin homesmart-server --bin homesmart-cli
+cargo deb --no-build && sudo apt install ./target/debian/homesmart-server_*.deb
+# RHEL / Rocky / Alma / Fedora (cargo install cargo-generate-rpm)
+cargo generate-rpm && sudo dnf install ./target/generate-rpm/homesmart-server-*.rpm
+# Arch
+cd deploy/linux/arch && makepkg -si
+```
+
+The package runs `/usr/share/homesmart/install.sh --package` after installing (same steps, binaries
+in `/usr/bin`; its dependencies come with the package). Removing it stops the service and keeps your
+data. The package needs at least the C library of the machine that built it: build it on the oldest
+release you install it on (or on that machine).
+
+## First connection
+
+1. On the PC, start `homesmart` (the client) and enter the server address, e.g.
+   `https://192.168.1.10:8130`, identifier `admin`, password `admin`.
+2. The client shows the **certificate fingerprint** of the server: compare it with the one printed by
+   the installer (or `sudo homesmart-admin fingerprint`). Same: accept. The client remembers it and
+   refuses any other certificate afterwards (red warning if it ever changes).
+3. Change the identifier and password right away: **Sécurité** (Security) page, or the web page
+   `https://<server>:8130/admin`. At least 10 characters. Your other sessions are closed.
+
+A client whose server runs on the same machine (`https://127.0.0.1:8130`) trusts its certificate
+without asking, and starts `homesmart-server` itself if it is not running (Windows convenience).
+
+## Administration
+
+```bash
+sudo systemctl status homesmart        # state
+sudo journalctl -u homesmart -f        # server log (devices, cameras, connections)
+sudo tail -f /var/log/homesmart/connections.log
+sudo homesmart-admin fingerprint       # certificate fingerprint
+sudo homesmart-admin reset-admin       # lost password: back to admin / admin, admin sessions closed
+                                       # (the service is stopped meanwhile, then started again)
+sudo systemctl reload homesmart        # re-read the TLS certificate (renewal)
+```
+
+`homesmart-admin` runs `homesmart-server` commands the way the service does (same user, folders and
+data key): the encrypted files cannot be opened otherwise.
+
+Settings, `/etc/homesmart/server.json`:
+
+```json
+{
+  "listen": ["0.0.0.0:8130"],
+  "tls": { "mode": "auto" },
+  "trusted_proxies": ["127.0.0.1", "::1"],
+  "public_url": "https://maison.example.com"
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `listen` | HTTPS listening addresses. `127.0.0.1:8130` behind a proxy on the same machine; `[::]:8130` for IPv6 |
+| `tls` | `{"mode": "auto"}`: self-signed certificate created on first start (pinned by the clients). `{"mode": "files", "cert": "…/fullchain.pem", "key": "…/privkey.pem"}`: your certificate |
+| `trusted_proxies` | the only addresses whose `X-Forwarded-For` is believed (real client address for the logs and the login throttling) |
+| `public_url` | your public address, accepted as origin of the web page behind a proxy |
+
+Restart after editing: `sudo systemctl restart homesmart`.
+
+## Access from outside (like Home Assistant)
+
+Two ways; in both cases **change admin / admin first** (it is refused from the Internet anyway).
+
+- **Reverse proxy (recommended)**: nginx or Apache on port 443 with a Let's Encrypt certificate,
+  forwarding to the server over HTTPS on `127.0.0.1:8130`. Only 443 is open on your router.
+- **Direct**: forward port 8130 of your router to the server. The client pins the self-signed
+  certificate; a browser will warn about it (or use `"tls": {"mode": "files"}` with a real certificate).
+
+Even safer: a VPN (WireGuard) and no open port at all.
+
+### nginx
+
+The server's certificate is pinned by nginx (copy it where nginx can read it, again after a reinstall):
+
+```bash
+sudo install -m 0644 /var/lib/homesmart/tls/cert.pem /etc/nginx/homesmart-upstream.pem
+sudo certbot --nginx -d maison.example.com      # Let's Encrypt, renewed automatically
+```
+
+```nginx
+map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name maison.example.com;
+    ssl_certificate     /etc/letsencrypt/live/maison.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/maison.example.com/privkey.pem;
+    client_max_body_size 16m;
+
+    location / {
+        proxy_pass https://127.0.0.1:8130;
+        # HTTPS to the server too, with its certificate pinned.
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate /etc/nginx/homesmart-upstream.pem;
+        proxy_ssl_name homesmart;
+        proxy_ssl_server_name on;
+        # Real-time channel of the client (WebSocket).
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        # $http_host keeps the port (the web page is refused if it does not match its origin).
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 1h;
+        proxy_buffering off;
+    }
+}
+```
+
+Then in `server.json`: `"listen": ["127.0.0.1:8130"]`, `"public_url": "https://maison.example.com"`.
+In the client: server address `https://maison.example.com` (the Let's Encrypt certificate is
+recognised, nothing to compare).
+
+### Apache (2.4.47+)
+
+```bash
+sudo a2enmod ssl proxy proxy_http headers     # Debian / Ubuntu (RHEL: httpd + mod_ssl, modules on by default)
+sudo install -m 0644 /var/lib/homesmart/tls/cert.pem /etc/apache2/homesmart-upstream.pem
+sudo certbot --apache -d maison.example.com
+```
+
+```apache
+<VirtualHost *:443>
+    ServerName maison.example.com
+    SSLEngine on
+    SSLCertificateFile    /etc/letsencrypt/live/maison.example.com/fullchain.pem
+    SSLCertificateKeyFile /etc/letsencrypt/live/maison.example.com/privkey.pem
+
+    # HTTPS to the server, its certificate pinned: it is the only one accepted. Its names are not
+    # the public one, which ProxyPreserveHost makes Apache check: name check off.
+    SSLProxyEngine on
+    SSLProxyVerify require
+    SSLProxyCACertificateFile /etc/apache2/homesmart-upstream.pem
+    SSLProxyCheckPeerName off
+
+    ProxyPreserveHost On
+    RequestHeader set X-Forwarded-Proto "https"
+    ProxyPass        / https://127.0.0.1:8130/ upgrade=websocket timeout=3600
+    ProxyPassReverse / https://127.0.0.1:8130/
+</VirtualHost>
+```
+
+Apache adds `X-Forwarded-For` by itself.
+
+### Let's Encrypt certificate directly on the server (no proxy)
+
+Let's Encrypt files are readable by root only: copy them for the service at each renewal.
+
+```bash
+sudo tee /etc/letsencrypt/renewal-hooks/deploy/homesmart.sh >/dev/null <<'EOF'
+#!/bin/sh
+install -d -m 0750 -o root -g homesmart /etc/homesmart/tls
+install -m 0640 -o root -g homesmart "$RENEWED_LINEAGE/fullchain.pem" /etc/homesmart/tls/fullchain.pem
+install -m 0640 -o root -g homesmart "$RENEWED_LINEAGE/privkey.pem" /etc/homesmart/tls/privkey.pem
+systemctl reload homesmart
+EOF
+sudo chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/homesmart.sh
+```
+
+and `"tls": {"mode": "files", "cert": "/etc/homesmart/tls/fullchain.pem", "key": "/etc/homesmart/tls/privkey.pem"}`.
+
+### fail2ban
+
+The server already slows down repeated failures (after 5 failures in 15 minutes, each try waits 2,
+4, 8… seconds) and blocks an address for one hour after 20 failures. fail2ban adds a firewall ban in
+front of everything (1 day after 10 failures in 10 minutes): filter
+`deploy/linux/fail2ban/filter.d/homesmart.conf`, jail `deploy/linux/fail2ban/jail.d/homesmart.local`,
+installed by `install.sh` when fail2ban is present. Behind a proxy, the log holds the real client
+address, so fail2ban bans the right one.
+
+## Moving from the Windows PC
+
+The secrets are encrypted by the machine (DPAPI on Windows): they cannot be read elsewhere. Export
+them in clear inside a file encrypted by a passphrase, then import on the server, which re-encrypts
+them with its own key:
+
+```powershell
+# on the PC (HomeSmart closed)
+homesmart-server export maison.hstransfer
+```
+
+```bash
+# on the server
+scp maison.hstransfer server:/tmp/
+sudo chown homesmart:homesmart /tmp/maison.hstransfer && sudo chmod 0600 /tmp/maison.hstransfer
+sudo systemctl stop homesmart
+sudo homesmart-admin import /tmp/maison.hstransfer      # --force to replace an existing configuration
+sudo shred -u /tmp/maison.hstransfer
+sudo systemctl start homesmart
+```
+
+The configuration (devices, cameras, vacuums, schedules, house), their keys and passwords, the energy
+history, the log, the presence history and the face gallery move. The accounts do not: the server
+keeps its own (admin / admin until changed).
+
+## Security model
+
+- **Transport**: TLS 1.3 / 1.2 only (rustls). A connection that does not start with a TLS handshake
+  is cut without a reply and logged (`PLAIN_HTTP`). No HTTP port, not even for a redirect.
+- **Server identity**: self-signed certificate (ECDSA P-256) pinned by the client on first
+  connection; any other certificate is refused with a red warning. A certificate from a recognised
+  authority (Let's Encrypt behind a proxy) is accepted for its name.
+- **Passwords**: Argon2id (19 MiB, 2 passes: OWASP settings), never stored in clear; at least 10
+  characters, not the identifier nor « admin ». At most two hashes computed at once.
+- **Sessions**: 256-bit random token, only its SHA-256 kept by the server; 30 days of inactivity
+  ("stay connected"), 12 h otherwise and for the web page, 90 days at most; listed and revocable;
+  changing the password closes every other session. The client keeps its token encrypted
+  (DPAPI / Secret Service).
+- **Brute force**: throttling per address and per account, one-hour block, alerts in the log,
+  fail2ban filter. Same answer time for unknown accounts.
+- **Default credentials**: permanent warning; refused from the Internet.
+- **Web page**: cookie `Secure; HttpOnly; SameSite=Strict`, custom header required on every change
+  (CSRF), strict Content-Security-Policy (no inline or external script), `X-Frame-Options: DENY`,
+  HSTS. The real-time channel refuses pages from other sites (`Origin`).
+- **Reverse proxy**: `X-Forwarded-For` believed only from `trusted_proxies`.
+- **Secrets never leave the server**: Tuya local keys, camera and vacuum passwords, pairing secrets
+  and the TP-Link password hashes are masked in everything sent to a client, and the client sends the
+  mask back to mean "unchanged". The Smart Life import runs on the server.
+- **At rest**: secrets, accounts, TLS private key and face gallery are encrypted (AES-256-GCM with the
+  service key from `systemd-creds`; DPAPI when the server runs on Windows).
+- **Permissions**: every call requires one of five rights (view, control devices, cameras, settings,
+  security), checked by the server. Today the administrator has all of them; accounts with fewer
+  rights come next.
+- **Traceability**: every action of a client is written to the log with its account, address and
+  client name; every connection, failure, logout, revocation, password change and refused attempt
+  goes to `connections.log` (and journald), readable in the client and on the web page.
+- **Service**: dedicated user, no capability, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`,
+  `NoNewPrivileges`, writes limited to its two folders.
+
+## Checklist before opening to the Internet
+
+- [ ] admin / admin changed (no red banner left in the client)
+- [ ] reverse proxy with Let's Encrypt, the server listening on `127.0.0.1:8130`
+- [ ] only 443 forwarded by the router
+- [ ] fail2ban active (`sudo fail2ban-client status homesmart`)
+- [ ] `sudo homesmart-admin fingerprint` matches what your clients accepted
+- [ ] system updates enabled (`unattended-upgrades`, `dnf-automatic`…)
+- [ ] backups of `/var/lib/homesmart` **and** of the key (`/etc/homesmart/homesmart.key.cred` is
+      bound to this machine: keep an `export` file too, it is what restores on new hardware)
+
+## What has been tested
+
+On Ubuntu 26.04 (WSL2, systemd 259), with the desktop client on Windows connecting over the network:
+
+- `install.sh` (first install, upgrade over it, `--with-fail2ban`), `systemd-creds` with the machine
+  key (no TPM2 there), the hardened unit (`systemd-analyze security`: 3.1 "OK"; no capability,
+  seccomp, user `homesmart`), data encrypted at rest (accounts, TLS key, imported secrets);
+- plain HTTP cut and logged, TLS 1.1 refused, CSRF and origin checks, throttling, `homesmart-admin`
+  (`fingerprint`, `reset-admin` with the service running), moving a configuration from Windows
+  (`export` / `import`, wrong passphrase refused);
+- fail2ban: 10 failed logins from the PC → address banned (nftables), connection refused;
+- nginx 1.28 and Apache 2.4.66 in front, with the configurations above (self-signed front
+  certificate instead of Let's Encrypt): web page, login, real client address in the log, default
+  credentials refused for a forged Internet address, the client's real-time channel;
+- the `.deb` package (install, remove keeping the data, reinstall);
+- the whole test suite on Linux.
+
+Not tested yet: RHEL / Rocky / Fedora and Arch (`dnf` / `pacman` paths, `.rpm`, `PKGBUILD`), a TPM2
+chip, Let's Encrypt itself (needs a public domain), a real exposure to the Internet: report what
+breaks.

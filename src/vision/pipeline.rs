@@ -10,6 +10,7 @@
 //! ensuite (simple vérification). Les modèles sont derrière des traits : le moteur réel (ONNX)
 //! et des imitations pour les tests s'y branchent de la même façon.
 
+use serde::{Deserialize, Serialize};
 use super::actions::{ActionEngine, ActionEvent};
 use super::faces::{FaceGallery, IdentityVotes, Verdict};
 use super::geom::{BBox, Point};
@@ -21,7 +22,7 @@ use std::collections::HashMap;
 
 /// Visage détecté : boîte et 5 points (œil droit, œil gauche, nez, coin droit puis gauche de la
 /// bouche — droite et gauche de la personne, donc de gauche à droite sur l'image), normalisés.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FaceBox {
     pub bbox: BBox,
     pub landmarks: [Point; 5],
@@ -104,7 +105,7 @@ impl Default for FaceRules {
 }
 
 /// Ce que la chaîne sait d'une personne suivie.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PersonView {
     pub track: u32,
     pub bbox: BBox,

@@ -8,7 +8,7 @@ use clap::Subcommand;
 use homesmart::camera::{self, discover, onvif::Onvif, playback, stream, Brand, CameraConfig, Quality, TamperConfig, TamperSensitivity};
 use homesmart::config::Config;
 use homesmart::journal::Level;
-use homesmart::tplink::camera::{AlarmConfig, TapoCam, TapoSecret};
+use homesmart::tplink::camera::{TapoCam, TapoSecret};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1209,34 +1209,11 @@ async fn tamper(path: &Path, c: &CameraConfig, image: Option<String>, cam_side: 
 }
 
 async fn recordings(c: &CameraConfig, date: Option<String>) -> Result<()> {
+    playback::ensure_sd_playback_supported(c)?;
     let date = match date {
         Some(d) => NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").with_context(|| format!("date attendue AAAA-MM-JJ (reçu : {d})"))?,
         None => Local::now().date_naive(),
     };
-    // Tapo : la caméra donne l'index de sa carte SD (jours et séquences). La lecture et l'export
-    // de ces séquences passent par son flux propriétaire, que HomeSmart ne sait pas ouvrir.
-    if c.brand == Brand::Tapo {
-        let (c2, d) = (c.clone(), date);
-        let clips = blocking(move || {
-            let mut t = tapo_cam(&c2)?;
-            t.login()?;
-            t.recordings(d)
-        })
-        .await?;
-        println!("{} — enregistrements du {} (carte SD, index Tapo) :", c.display_name(), date);
-        if clips.is_empty() {
-            println!("  → aucune vidéo ce jour-là");
-        } else {
-            let total: i64 = clips.iter().map(|(a, b)| (*b - *a).max(0)).sum();
-            println!("  → {} séquence(s), {} de vidéo :", clips.len(), homesmart::kinds::fmt_secs(total as u64));
-            for (a, b) in &clips {
-                let (s, e) = (chrono::DateTime::from_timestamp(*a, 0).unwrap_or_default().with_timezone(&Local), chrono::DateTime::from_timestamp(*b, 0).unwrap_or_default().with_timezone(&Local));
-                println!("     {} → {}  ({} s)", s.format("%H:%M:%S"), e.format("%H:%M:%S"), (b - a).max(0));
-            }
-            println!("  (lecture et export indisponibles sur Tapo : le flux de relecture est propriétaire et chiffré)");
-        }
-        return Ok(());
-    }
     println!("{} — enregistrements du {} (carte SD, lecture seule) :", c.display_name(), date);
     let t0 = Instant::now();
     let day = playback::scan_day_detail(c, date, None, &|_| {}).await;

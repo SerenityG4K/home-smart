@@ -6,6 +6,7 @@
 //! l'appairage, d'où vient aussi le mot de passe RTSP. Appels bloquants (à lancer hors de
 //! l'interface et de la boucle async).
 
+use serde::{Deserialize, Serialize};
 use super::{AgentLink, Brand, CameraConfig};
 use anyhow::{anyhow, bail, Context, Result};
 use homesmart_cam_proto::{self as proto, ApiError, HubPairing, Info, PairChallenge, Paired, Settings, Status};
@@ -145,7 +146,7 @@ fn signed(c: &CameraConfig, method: &str, path: &str, body: Option<Vec<u8>>) -> 
 }
 
 /// Ce que montre l'interface d'une caméra HomeSmart : présentation, réglages, état.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentState {
     pub info: Info,
     pub settings: Settings,

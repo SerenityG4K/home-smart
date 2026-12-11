@@ -1,0 +1,6 @@
+#!/bin/sh
+# .deb: stop the service on removal. The data (/var/lib/homesmart) and the key are kept.
+set -e
+if [ "$1" = "remove" ]; then
+    systemctl disable --now homesmart.service >/dev/null 2>&1 || true
+fi

@@ -1,11 +1,12 @@
 //! Animaux et véhicules : les sortes d'objets suivies (parmi les 80 du jeu COCO), et leur suivi
 //! d'une analyse à l'autre — une piste par sorte (un chat qui bouge ne devient pas un chien).
 
+use serde::{Deserialize, Serialize};
 use super::geom::BBox;
 use super::track::{Detection, TrackChange, Tracker};
 use std::collections::HashMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ObjectKind {
     Cat,
     Dog,
@@ -113,7 +114,7 @@ pub fn from_raw(raw: &[(usize, BBox, f32)]) -> Vec<ObjectDetection> {
 }
 
 /// Un objet suivi, pour l'affichage.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ObjectView {
     pub kind: ObjectKind,
     pub track: u32,

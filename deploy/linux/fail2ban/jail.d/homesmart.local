@@ -1,0 +1,10 @@
+# fail2ban: ban an address for 1 day after 10 failed logins within 10 minutes.
+[homesmart]
+enabled  = true
+port     = 8130,443
+filter   = homesmart
+logpath  = /var/log/homesmart/connections.log
+backend  = auto
+maxretry = 10
+findtime = 10m
+bantime  = 1d

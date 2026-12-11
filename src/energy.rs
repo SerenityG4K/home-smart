@@ -59,6 +59,16 @@ impl EnergyStore {
         &self.path
     }
 
+    /// L'historique seul, à envoyer au client (serveur).
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(&self.data).unwrap_or_default()
+    }
+
+    /// Copie de l'historique reçue du serveur (client) : lecture seule, jamais enregistrée.
+    pub fn from_json(v: serde_json::Value) -> EnergyStore {
+        EnergyStore { path: PathBuf::new(), data: serde_json::from_value(v).unwrap_or_default(), last: HashMap::new(), dirty: false }
+    }
+
     /// Enregistre une mesure de puissance.
     pub fn record(&mut self, id: &str, now: DateTime<Local>, watts: f64) {
         let watts = watts.max(0.0);

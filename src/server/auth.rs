@@ -1,0 +1,819 @@
+//! Comptes, mots de passe et sessions du serveur.
+//!
+//! - Mots de passe hachés en **Argon2id** (19 Mio, 2 passes : réglages OWASP), jamais gardés en
+//!   clair ; au plus deux calculs à la fois (un essai coûte de la mémoire : pas de saturation).
+//! - Sessions : jeton aléatoire de 256 bits remis au client ; le serveur n'en garde que
+//!   l'empreinte SHA-256. Inactivité maximale : 30 jours (« se souvenir de moi »), 12 h sinon ;
+//!   90 jours au plus dans tous les cas.
+//! - Essais en série : au-delà de 5 échecs en 15 min (par adresse, et par compte), chaque essai
+//!   attend 2, 4, 8… s ; 20 échecs dans l'heure bloquent l'adresse une heure.
+//! - Identifiants par défaut (admin/admin) : signalés à chaque connexion (avertissement permanent
+//!   chez le client) et refusés depuis Internet.
+//!
+//! Comptes et sessions vivent dans `accounts.json`, chiffré au repos par `protect` (clé du
+//! service sous Linux, DPAPI sous Windows).
+
+use super::connlog::{ConnEvent, ConnLog, ConnRecord};
+pub use crate::server_types::SessionView;
+use crate::api::{Perm, DEFAULT_PASSWORD, DEFAULT_USER};
+use anyhow::{anyhow, bail, Context, Result};
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
+use chrono::{DateTime, Duration as Span, Utc};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const WHAT: &str = "accounts";
+const IDLE_REMEMBER: i64 = 30 * 24 * 3600;
+const IDLE_SHORT: i64 = 12 * 3600;
+const ABSOLUTE: i64 = 90 * 24 * 3600;
+/// Sessions gardées par compte (les plus anciennes partent).
+const MAX_SESSIONS: usize = 50;
+const MIN_PASSWORD: usize = 10;
+/// `last_seen` écrit sur le disque au plus toutes les 5 min.
+const TOUCH_SAVE: Duration = Duration::from_secs(300);
+
+/// Un compte.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Account {
+    pub name: String,
+    /// Empreinte Argon2id au format PHC.
+    pub hash: String,
+    pub perms: Vec<Perm>,
+    /// Encore les identifiants par défaut (admin/admin).
+    #[serde(default)]
+    pub default_credentials: bool,
+    pub created: DateTime<Utc>,
+    #[serde(default)]
+    pub changed: Option<DateTime<Utc>>,
+}
+
+/// Une session ouverte.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Session {
+    /// SHA-256 du jeton, en hexadécimal.
+    hash: String,
+    user: String,
+    client: String,
+    ip: String,
+    created: DateTime<Utc>,
+    last_seen: DateTime<Utc>,
+    remember: bool,
+    #[serde(default)]
+    web: bool,
+}
+
+impl Session {
+    fn short(&self) -> String {
+        self.hash[..8].to_string()
+    }
+
+    fn expired(&self, now: DateTime<Utc>) -> bool {
+        let idle = if self.remember { IDLE_REMEMBER } else { IDLE_SHORT };
+        now - self.last_seen > Span::seconds(idle) || now - self.created > Span::seconds(ABSOLUTE)
+    }
+}
+
+
+#[derive(Serialize, Deserialize, Default)]
+struct Store {
+    accounts: Vec<Account>,
+    #[serde(default)]
+    sessions: Vec<Session>,
+}
+
+/// D'où vient une demande.
+#[derive(Clone, Debug)]
+pub struct Origin {
+    /// Adresse réelle du client.
+    pub ip: IpAddr,
+    /// Proxy de confiance par lequel il est passé.
+    pub via: Option<IpAddr>,
+    /// Nom du client (« HomeSmart (Bureau) ») ou du navigateur.
+    pub client: String,
+}
+
+impl Origin {
+    pub fn local(client: &str) -> Origin {
+        Origin { ip: IpAddr::from([127, 0, 0, 1]), via: None, client: client.to_string() }
+    }
+
+    fn record(&self, ev: ConnEvent) -> ConnRecord {
+        ConnRecord::new(ev, self.ip).client(&self.client).via(self.via)
+    }
+}
+
+/// Session acceptée.
+#[derive(Clone, Debug)]
+pub struct Granted {
+    pub user: String,
+    pub perms: Vec<Perm>,
+    pub default_credentials: bool,
+    /// Jeton (seulement à la connexion par mot de passe).
+    pub token: String,
+    /// Empreinte du jeton : identifie la session côté serveur.
+    pub session_hash: String,
+}
+
+impl Granted {
+    pub fn short(&self) -> String {
+        self.session_hash[..8.min(self.session_hash.len())].to_string()
+    }
+
+    pub fn can(&self, p: Perm) -> bool {
+        self.perms.contains(&p)
+    }
+}
+
+/// Refus, avec le délai avant le prochain essai s'il y en a un.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Denied {
+    pub reason: String,
+    pub retry_after: Option<Duration>,
+}
+
+impl Denied {
+    fn new(reason: impl Into<String>) -> Denied {
+        Denied { reason: reason.into(), retry_after: None }
+    }
+}
+
+impl std::fmt::Display for Denied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+pub struct Auth {
+    path: PathBuf,
+    store: Mutex<Store>,
+    throttle: Mutex<Throttle>,
+    hashing: tokio::sync::Semaphore,
+    log: std::sync::Arc<ConnLog>,
+    last_touch_save: Mutex<Instant>,
+    /// Message pour le journal habituel du hub (essais en série, blocages, mot de passe changé).
+    alert: Box<dyn Fn(crate::journal::Level, String) + Send + Sync>,
+    /// Réglages d'Argon2 (allégés dans les essais).
+    params: Params,
+}
+
+/// Réglages OWASP d'Argon2id : 19 Mio, 2 passes, 1 fil.
+fn owasp() -> Params {
+    Params::new(19 * 1024, 2, 1, None).expect("réglages Argon2")
+}
+
+fn hasher(params: &Params) -> Argon2<'static> {
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone())
+}
+
+fn hash_password(params: &Params, password: &str) -> Result<String> {
+    let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
+    Ok(hasher(params).hash_password(password.as_bytes(), &salt).map_err(|e| anyhow!("Argon2 : {e}"))?.to_string())
+}
+
+fn verify_password(params: &Params, hash: &str, password: &str) -> bool {
+    match PasswordHash::new(hash) {
+        Ok(h) => hasher(params).verify_password(password.as_bytes(), &h).is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn token_hash(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn new_token() -> String {
+    let mut b = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    B64URL.encode(b)
+}
+
+/// Adresse du réseau local (ou de la machine) : les seules d'où admin/admin est accepté.
+pub fn is_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_local(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Nom de compte : 1 à 32 caractères simples.
+pub fn valid_name(name: &str) -> bool {
+    (1..=32).contains(&name.chars().count()) && name.chars().all(|c| c.is_alphanumeric() || "._-@".contains(c))
+}
+
+/// Règles d'un nouveau mot de passe (`None` : accepté).
+pub fn password_problem(name: &str, password: &str) -> Option<String> {
+    if password.chars().count() < MIN_PASSWORD {
+        return Some(format!("au moins {MIN_PASSWORD} caractères"));
+    }
+    if password.eq_ignore_ascii_case(name) || password.eq_ignore_ascii_case(DEFAULT_PASSWORD) {
+        return Some("trop facile à deviner (identique à l'identifiant ou à « admin »)".into());
+    }
+    if password.chars().all(|c| c == password.chars().next().unwrap_or(' ')) {
+        return Some("un seul caractère répété".into());
+    }
+    None
+}
+
+impl Auth {
+    /// Ouvre le fichier des comptes ; le crée avec admin/admin s'il n'existe pas. Un fichier
+    /// illisible (abîmé, ou chiffré sur une autre machine) est une erreur : jamais écrasé.
+    pub fn open(path: PathBuf, log: std::sync::Arc<ConnLog>, alert: Box<dyn Fn(crate::journal::Level, String) + Send + Sync>) -> Result<Auth> {
+        Self::open_with(path, log, alert, owasp())
+    }
+
+    fn open_with(path: PathBuf, log: std::sync::Arc<ConnLog>, alert: Box<dyn Fn(crate::journal::Level, String) + Send + Sync>, params: Params) -> Result<Auth> {
+        let store = match crate::protect::read_file(&path, WHAT)? {
+            Some((bytes, _)) => serde_json::from_slice::<Store>(&bytes).context("comptes du serveur illisibles")?,
+            None => Store::default(),
+        };
+        let auth = Auth {
+            path,
+            store: Mutex::new(store),
+            throttle: Mutex::default(),
+            hashing: tokio::sync::Semaphore::new(2),
+            log,
+            last_touch_save: Mutex::new(Instant::now()),
+            alert,
+            params,
+        };
+        let created = {
+            let mut s = auth.store.lock().unwrap();
+            let now = Utc::now();
+            s.sessions.retain(|x| !x.expired(now));
+            if s.accounts.is_empty() {
+                s.accounts.push(Account {
+                    name: DEFAULT_USER.into(),
+                    hash: hash_password(&auth.params, DEFAULT_PASSWORD)?,
+                    perms: Perm::ALL.to_vec(),
+                    default_credentials: true,
+                    created: now,
+                    changed: None,
+                });
+                true
+            } else {
+                false
+            }
+        };
+        auth.save()?;
+        if created {
+            (auth.alert)(crate::journal::Level::Warning, "Compte administrateur créé avec les identifiants par défaut admin / admin : change-les".into());
+        }
+        Ok(auth)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn save(&self) -> Result<()> {
+        let bytes = serde_json::to_vec(&*self.store.lock().unwrap())?;
+        match crate::protect::write_file(&self.path, WHAT, &bytes)? {
+            crate::protect::Stored::Sealed(_) => {}
+            _ => tracing::warn!("comptes du serveur écrits SANS chiffrement : aucune clé du service ni trousseau sur ce système"),
+        }
+        Ok(())
+    }
+
+    /// Les identifiants par défaut sont-ils encore en service ?
+    pub fn default_credentials(&self) -> bool {
+        self.store.lock().unwrap().accounts.iter().any(|a| a.default_credentials)
+    }
+
+    /// Connexion par mot de passe.
+    pub async fn login(&self, user: &str, password: &str, from: &Origin, remember: bool, web: bool) -> std::result::Result<Granted, Denied> {
+        let user = user.trim();
+        let rec = |ev: ConnEvent| from.record(ev).user(user);
+        if let Err(d) = self.throttle.lock().unwrap().check(from.ip, user, Instant::now()) {
+            let ev = if d.reason.contains("bloquée") { ConnEvent::Blocked } else { ConnEvent::Throttled };
+            self.log.record(rec(ev).detail(d.reason.clone()));
+            return Err(d);
+        }
+        if password.len() > 1024 || user.len() > 64 {
+            return Err(Denied::new("identifiant ou mot de passe trop long"));
+        }
+        let account = self.store.lock().unwrap().accounts.iter().find(|a| a.name.eq_ignore_ascii_case(user)).cloned();
+        // Compte inconnu : on vérifie quand même un mot de passe (même durée de réponse).
+        let hash = account.as_ref().map(|a| a.hash.clone()).unwrap_or_else(|| DUMMY.get_or_init(|| hash_password(&self.params, "inconnu-inconnu").unwrap_or_default()).clone());
+        let ok = {
+            let _slot = self.hashing.acquire().await.map_err(|_| Denied::new("serveur en cours d'arrêt"))?;
+            let (params, hash, password) = (self.params.clone(), hash.clone(), password.to_string());
+            tokio::task::spawn_blocking(move || verify_password(&params, &hash, &password)).await.unwrap_or(false)
+        };
+        let Some(account) = account.filter(|_| ok) else {
+            let blocked = self.throttle.lock().unwrap().fail(from.ip, user, Instant::now());
+            self.log.record(rec(ConnEvent::LoginFailed).detail("identifiant ou mot de passe incorrect"));
+            if blocked {
+                self.log.record(rec(ConnEvent::Blocked).detail("20 échecs dans l'heure : adresse bloquée 1 h"));
+                (self.alert)(crate::journal::Level::Critical, format!("Connexions refusées en série depuis {} : adresse bloquée 1 h", from.ip));
+            }
+            return Err(Denied::new("identifiant ou mot de passe incorrect"));
+        };
+        if account.default_credentials && !is_local(from.ip) {
+            self.log.record(rec(ConnEvent::DefaultRefused).detail("identifiants par défaut depuis Internet"));
+            (self.alert)(crate::journal::Level::Warning, format!("Connexion avec admin/admin refusée depuis Internet ({}) : change les identifiants par défaut", from.ip));
+            return Err(Denied::new("les identifiants par défaut (admin/admin) ne sont acceptés que depuis le réseau local : change-les d'abord"));
+        }
+        self.throttle.lock().unwrap().success(from.ip, &account.name);
+        let token = new_token();
+        let hash = token_hash(&token);
+        let now = Utc::now();
+        {
+            let mut s = self.store.lock().unwrap();
+            s.sessions.push(Session { hash: hash.clone(), user: account.name.clone(), client: from.client.clone(), ip: from.ip.to_string(), created: now, last_seen: now, remember, web });
+            let mine: Vec<usize> = s.sessions.iter().enumerate().filter(|(_, x)| x.user == account.name).map(|(i, _)| i).collect();
+            if mine.len() > MAX_SESSIONS {
+                let oldest = mine[0];
+                s.sessions.remove(oldest);
+            }
+        }
+        if let Err(e) = self.save() {
+            tracing::error!("comptes du serveur : {e:#}");
+        }
+        let g = Granted { user: account.name.clone(), perms: account.perms.clone(), default_credentials: account.default_credentials, token, session_hash: hash };
+        self.log.record(from.record(ConnEvent::LoginOk).user(&g.user).session(&g.short()).detail(if web { "page web" } else if remember { "se souvenir" } else { "" }));
+        Ok(g)
+    }
+
+    /// Reprise d'une session par son jeton.
+    pub fn resume(&self, token: &str, from: &Origin) -> std::result::Result<Granted, Denied> {
+        if let Err(d) = self.throttle.lock().unwrap().check(from.ip, "", Instant::now()) {
+            self.log.record(from.record(ConnEvent::Blocked).detail(d.reason.clone()));
+            return Err(d);
+        }
+        let hash = token_hash(token);
+        let now = Utc::now();
+        let found = {
+            let mut s = self.store.lock().unwrap();
+            let pos = s.sessions.iter().position(|x| x.hash == hash);
+            match pos {
+                Some(i) if s.sessions[i].expired(now) => {
+                    let gone = s.sessions.remove(i);
+                    let short = gone.short();
+                    Err((ConnEvent::SessionExpired, gone.user, short))
+                }
+                Some(i) => {
+                    let sess = &mut s.sessions[i];
+                    sess.last_seen = now;
+                    sess.ip = from.ip.to_string();
+                    sess.client = from.client.clone();
+                    let user = sess.user.clone();
+                    match s.accounts.iter().find(|a| a.name == user) {
+                        Some(a) => Ok(Granted { user, perms: a.perms.clone(), default_credentials: a.default_credentials, token: String::new(), session_hash: hash.clone() }),
+                        None => Err((ConnEvent::TokenRefused, user, String::new())),
+                    }
+                }
+                None => Err((ConnEvent::TokenRefused, String::new(), String::new())),
+            }
+        };
+        match found {
+            Ok(g) => {
+                self.save_touch();
+                self.log.record(from.record(ConnEvent::Resumed).user(&g.user).session(&g.short()));
+                Ok(g)
+            }
+            Err((ev, user, short)) => {
+                if ev == ConnEvent::SessionExpired {
+                    let _ = self.save();
+                } else {
+                    self.throttle.lock().unwrap().fail(from.ip, "", Instant::now());
+                }
+                self.log.record(from.record(ev).user(&user).session(&short));
+                Err(Denied::new(if ev == ConnEvent::SessionExpired { "session expirée : reconnecte-toi" } else { "session inconnue ou révoquée : reconnecte-toi" }))
+            }
+        }
+    }
+
+    /// La session est-elle toujours valable ? (vérifiée régulièrement pendant une connexion)
+    pub fn still_valid(&self, session_hash: &str) -> bool {
+        let now = Utc::now();
+        let mut s = self.store.lock().unwrap();
+        match s.sessions.iter_mut().find(|x| x.hash == session_hash) {
+            Some(x) if !x.expired(now) => {
+                x.last_seen = now;
+                drop(s);
+                self.save_touch();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Session de la page web, par son jeton (cookie), sans rien noter : chaque requête passe ici.
+    pub fn by_token(&self, token: &str) -> Option<Granted> {
+        let hash = token_hash(token);
+        if !self.still_valid(&hash) {
+            return None;
+        }
+        self.refresh(&hash)
+    }
+
+    /// Droits et avertissement à jour d'une session (après un changement d'identifiants).
+    pub fn refresh(&self, session_hash: &str) -> Option<Granted> {
+        let s = self.store.lock().unwrap();
+        let sess = s.sessions.iter().find(|x| x.hash == session_hash)?;
+        let a = s.accounts.iter().find(|a| a.name == sess.user)?;
+        Some(Granted { user: a.name.clone(), perms: a.perms.clone(), default_credentials: a.default_credentials, token: String::new(), session_hash: session_hash.to_string() })
+    }
+
+    fn save_touch(&self) {
+        let mut last = self.last_touch_save.lock().unwrap();
+        if last.elapsed() >= TOUCH_SAVE {
+            *last = Instant::now();
+            drop(last);
+            if let Err(e) = self.save() {
+                tracing::error!("comptes du serveur : {e:#}");
+            }
+        }
+    }
+
+    pub fn logout(&self, session_hash: &str, from: &Origin) {
+        let gone = {
+            let mut s = self.store.lock().unwrap();
+            let pos = s.sessions.iter().position(|x| x.hash == session_hash);
+            pos.map(|i| s.sessions.remove(i))
+        };
+        if let Some(g) = gone {
+            let _ = self.save();
+            self.log.record(from.record(ConnEvent::Logout).user(&g.user).session(&g.short()));
+        }
+    }
+
+    /// Sessions d'un compte.
+    pub fn sessions(&self, user: &str, current: &str) -> Vec<SessionView> {
+        let now = Utc::now();
+        let mut v: Vec<SessionView> = self
+            .store
+            .lock()
+            .unwrap()
+            .sessions
+            .iter()
+            .filter(|x| x.user == user && !x.expired(now))
+            .map(|x| SessionView { id: x.short(), user: x.user.clone(), client: x.client.clone(), ip: x.ip.clone(), created: x.created, last_seen: x.last_seen, remember: x.remember, web: x.web, current: x.hash == current })
+            .collect();
+        v.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+        v
+    }
+
+    /// Révoque une session du compte (par son identifiant abrégé).
+    pub fn revoke(&self, user: &str, id: &str, from: &Origin) -> Result<()> {
+        let gone = {
+            let mut s = self.store.lock().unwrap();
+            let pos = s.sessions.iter().position(|x| x.user == user && x.short() == id).ok_or_else(|| anyhow!("session introuvable"))?;
+            s.sessions.remove(pos)
+        };
+        self.save()?;
+        self.log.record(from.record(ConnEvent::SessionRevoked).user(user).session(&gone.short()).detail(format!("{} depuis {}", gone.client, gone.ip)));
+        Ok(())
+    }
+
+    /// Change l'identifiant et/ou le mot de passe. Vérifie l'ancien mot de passe ; ferme toutes
+    /// les autres sessions du compte.
+    pub async fn change_credentials(&self, user: &str, current: &str, new_name: &str, new_password: &str, keep: &str, from: &Origin) -> Result<String> {
+        let new_name = new_name.trim();
+        if !valid_name(new_name) {
+            bail!("identifiant invalide : 1 à 32 lettres, chiffres ou « . _ - @ »");
+        }
+        if let Some(p) = password_problem(new_name, new_password) {
+            bail!("mot de passe refusé : {p}");
+        }
+        let account = self.store.lock().unwrap().accounts.iter().find(|a| a.name == user).cloned().ok_or_else(|| anyhow!("compte introuvable"))?;
+        let (params, hash, cur, newp) = (self.params.clone(), account.hash.clone(), current.to_string(), new_password.to_string());
+        let new_hash = {
+            let _slot = self.hashing.acquire().await?;
+            tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+                if !verify_password(&params, &hash, &cur) {
+                    return Ok(None);
+                }
+                hash_password(&params, &newp).map(Some)
+            })
+            .await??
+        };
+        let Some(new_hash) = new_hash else {
+            self.throttle.lock().unwrap().fail(from.ip, user, Instant::now());
+            self.log.record(from.record(ConnEvent::LoginFailed).user(user).detail("mot de passe actuel incorrect (changement d'identifiants)"));
+            bail!("mot de passe actuel incorrect");
+        };
+        let closed = {
+            let mut s = self.store.lock().unwrap();
+            if !new_name.eq_ignore_ascii_case(user) && s.accounts.iter().any(|a| a.name.eq_ignore_ascii_case(new_name)) {
+                bail!("l'identifiant « {new_name} » est déjà pris");
+            }
+            let a = s.accounts.iter_mut().find(|a| a.name == user).ok_or_else(|| anyhow!("compte introuvable"))?;
+            a.name = new_name.to_string();
+            a.hash = new_hash;
+            a.default_credentials = false;
+            a.changed = Some(Utc::now());
+            let before = s.sessions.len();
+            s.sessions.retain(|x| x.user != user || x.hash == keep);
+            for x in s.sessions.iter_mut().filter(|x| x.user == user) {
+                x.user = new_name.to_string();
+            }
+            before - s.sessions.len()
+        };
+        self.save()?;
+        let renamed = if new_name != user { format!(" (identifiant « {user} » devenu « {new_name} »)") } else { String::new() };
+        self.log.record(from.record(ConnEvent::PasswordChanged).user(new_name).detail(format!("{closed} autre(s) session(s) fermée(s){renamed}")));
+        (self.alert)(crate::journal::Level::Info, format!("Identifiants du compte « {new_name} » changés{renamed} ; {closed} autre(s) session(s) fermée(s)"));
+        Ok(new_name.to_string())
+    }
+}
+
+static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Remet le compte administrateur à admin/admin et ferme toutes ses sessions, depuis la machine
+/// du serveur (`homesmart-server reset-admin`).
+pub fn reset_admin(path: &Path, log: &ConnLog) -> Result<()> {
+    let mut store = match crate::protect::read_file(path, WHAT)? {
+        Some((bytes, _)) => serde_json::from_slice::<Store>(&bytes).context("comptes du serveur illisibles")?,
+        None => Store::default(),
+    };
+    let hash = hash_password(&owasp(), DEFAULT_PASSWORD)?;
+    let now = Utc::now();
+    match store.accounts.iter_mut().find(|a| a.perms.contains(&Perm::Security)) {
+        Some(a) => {
+            store.sessions.retain(|x| x.user != a.name);
+            a.name = DEFAULT_USER.into();
+            a.hash = hash;
+            a.default_credentials = true;
+            a.changed = Some(now);
+        }
+        None => store.accounts.push(Account { name: DEFAULT_USER.into(), hash, perms: Perm::ALL.to_vec(), default_credentials: true, created: now, changed: None }),
+    }
+    crate::protect::write_file(path, WHAT, &serde_json::to_vec(&store)?)?;
+    log.record(ConnRecord::new(ConnEvent::AdminReset, IpAddr::from([127, 0, 0, 1])).user(DEFAULT_USER).client("homesmart-server reset-admin"));
+    Ok(())
+}
+
+/// Freinage des essais ratés.
+#[derive(Default)]
+struct Throttle {
+    by_ip: HashMap<IpAddr, Failures>,
+    by_user: HashMap<String, Failures>,
+}
+
+#[derive(Default)]
+struct Failures {
+    recent: VecDeque<Instant>,
+    blocked_until: Option<Instant>,
+}
+
+const WINDOW: Duration = Duration::from_secs(15 * 60);
+const BLOCK_WINDOW: Duration = Duration::from_secs(3600);
+const FREE_TRIES: usize = 5;
+const BLOCK_AFTER: usize = 20;
+const BLOCK_FOR: Duration = Duration::from_secs(3600);
+const MAX_DELAY_IP: u64 = 15 * 60;
+const MAX_DELAY_USER: u64 = 60;
+const MAX_TRACKED: usize = 10_000;
+
+impl Failures {
+    fn prune(&mut self, now: Instant) {
+        while self.recent.front().is_some_and(|t| now.duration_since(*t) > BLOCK_WINDOW) {
+            self.recent.pop_front();
+        }
+        if self.blocked_until.is_some_and(|b| b <= now) {
+            self.blocked_until = None;
+        }
+    }
+
+    /// Délai encore à attendre avant le prochain essai.
+    fn wait(&self, now: Instant, cap: u64) -> Option<Duration> {
+        if let Some(b) = self.blocked_until {
+            return Some(b - now);
+        }
+        let n = self.recent.iter().filter(|t| now.duration_since(**t) <= WINDOW).count();
+        if n < FREE_TRIES {
+            return None;
+        }
+        let delay = Duration::from_secs((1u64 << (n - FREE_TRIES + 1).min(20)).min(cap));
+        let last = *self.recent.back()?;
+        let ready = last + delay;
+        (ready > now).then(|| ready - now)
+    }
+}
+
+impl Throttle {
+    fn check(&mut self, ip: IpAddr, user: &str, now: Instant) -> std::result::Result<(), Denied> {
+        if let Some(f) = self.by_ip.get_mut(&ip) {
+            f.prune(now);
+            if f.blocked_until.is_some() {
+                let left = f.wait(now, MAX_DELAY_IP).unwrap_or_default();
+                return Err(Denied { reason: format!("adresse bloquée après trop d'essais ratés : réessaie dans {} min", left.as_secs().div_ceil(60).max(1)), retry_after: Some(left) });
+            }
+            if let Some(left) = f.wait(now, MAX_DELAY_IP) {
+                return Err(Denied { reason: format!("trop d'essais ratés : réessaie dans {} s", left.as_secs().max(1)), retry_after: Some(left) });
+            }
+        }
+        if !user.is_empty() {
+            if let Some(f) = self.by_user.get_mut(&user.to_lowercase()) {
+                f.prune(now);
+                if let Some(left) = f.wait(now, MAX_DELAY_USER) {
+                    return Err(Denied { reason: format!("trop d'essais ratés sur ce compte : réessaie dans {} s", left.as_secs().max(1)), retry_after: Some(left) });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Note un échec ; `true` si l'adresse vient d'être bloquée.
+    fn fail(&mut self, ip: IpAddr, user: &str, now: Instant) -> bool {
+        if self.by_ip.len() > MAX_TRACKED {
+            self.by_ip.retain(|_, f| f.recent.back().is_some_and(|t| now.duration_since(*t) <= BLOCK_WINDOW) || f.blocked_until.is_some());
+        }
+        let f = self.by_ip.entry(ip).or_default();
+        f.prune(now);
+        f.recent.push_back(now);
+        let blocked = f.blocked_until.is_none() && f.recent.len() >= BLOCK_AFTER;
+        if blocked {
+            f.blocked_until = Some(now + BLOCK_FOR);
+        }
+        if !user.is_empty() {
+            if self.by_user.len() > MAX_TRACKED {
+                self.by_user.clear();
+            }
+            let u = self.by_user.entry(user.to_lowercase()).or_default();
+            u.prune(now);
+            u.recent.push_back(now);
+        }
+        blocked
+    }
+
+    fn success(&mut self, ip: IpAddr, user: &str) {
+        self.by_ip.remove(&ip);
+        self.by_user.remove(&user.to_lowercase());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// Argon2 allégé pour les essais (même algorithme).
+    fn light() -> Params {
+        Params::new(256, 1, 1, None).unwrap()
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("hs-auth-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn open(dir: &Path) -> (Auth, Arc<ConnLog>, Arc<Mutex<Vec<String>>>) {
+        let log = Arc::new(ConnLog::open(None));
+        let alerts = Arc::new(Mutex::new(Vec::new()));
+        let a = alerts.clone();
+        let auth = Auth::open_with(dir.join("accounts.json"), log.clone(), Box::new(move |_, m| a.lock().unwrap().push(m)), light()).unwrap();
+        (auth, log, alerts)
+    }
+
+    fn lan(client: &str) -> Origin {
+        Origin { ip: "192.168.1.20".parse().unwrap(), via: None, client: client.into() }
+    }
+
+    #[tokio::test]
+    async fn default_admin_then_change_and_revocation() {
+        let dir = temp("change");
+        let (auth, log, alerts) = open(&dir);
+        assert!(auth.default_credentials());
+        assert!(alerts.lock().unwrap()[0].contains("admin / admin"));
+        let g = auth.login("admin", "admin", &lan("Bureau"), true, false).await.unwrap();
+        assert!(g.default_credentials && g.can(Perm::Security));
+        assert_eq!(g.token.len(), 43, "256 bits en base64url");
+        let other = auth.login("ADMIN", "admin", &lan("Portable"), true, false).await.unwrap();
+        // Pas de mot de passe trop faible.
+        let e = auth.change_credentials("admin", "admin", "admin", "admin", &g.session_hash, &lan("Bureau")).await.unwrap_err();
+        assert!(format!("{e}").contains("10 caractères"), "{e}");
+        let e = auth.change_credentials("admin", "mauvais", "admin", "Un-vrai-mot-de-passe", &g.session_hash, &lan("Bureau")).await.unwrap_err();
+        assert!(format!("{e}").contains("actuel incorrect"));
+        let name = auth.change_credentials("admin", "admin", "maison", "Un-vrai-mot-de-passe", &g.session_hash, &lan("Bureau")).await.unwrap();
+        assert_eq!(name, "maison");
+        assert!(!auth.default_credentials());
+        // Ma session reste, l'autre est fermée ; l'ancien mot de passe ne marche plus.
+        assert!(auth.still_valid(&g.session_hash));
+        assert!(!auth.still_valid(&other.session_hash));
+        assert!(auth.resume(&other.token, &lan("Portable")).is_err());
+        assert_eq!(auth.refresh(&g.session_hash).unwrap().user, "maison");
+        assert!(auth.login("admin", "admin", &lan("Bureau"), false, false).await.is_err());
+        let g2 = auth.login("maison", "Un-vrai-mot-de-passe", &lan("Bureau"), false, false).await.unwrap();
+        // Rechargé depuis le disque (chiffré) : tout est là.
+        drop(auth);
+        let (auth, _, _) = open(&dir);
+        assert!(auth.resume(&g2.token, &lan("Bureau")).is_ok());
+        let list = auth.sessions("maison", &g2.session_hash);
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().any(|s| s.current));
+        auth.revoke("maison", &g.short(), &lan("Bureau")).unwrap();
+        assert!(!auth.still_valid(&g.session_hash));
+        let events: Vec<ConnEvent> = log.query(&Default::default()).iter().map(|r| r.event).collect();
+        assert!(events.contains(&ConnEvent::PasswordChanged) && events.contains(&ConnEvent::LoginFailed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn default_credentials_refused_from_internet() {
+        let dir = temp("internet");
+        let (auth, log, _) = open(&dir);
+        let net = Origin { ip: "203.0.113.9".parse().unwrap(), via: Some("127.0.0.1".parse().unwrap()), client: "x".into() };
+        let d = auth.login("admin", "admin", &net, false, false).await.unwrap_err();
+        assert!(d.reason.contains("réseau local"), "{d}");
+        assert_eq!(log.query(&Default::default())[0].event, ConnEvent::DefaultRefused);
+        assert_eq!(log.query(&Default::default())[0].via, "127.0.0.1");
+        assert!(auth.login("admin", "admin", &Origin::local("x"), false, false).await.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_addresses() {
+        for ip in ["127.0.0.1", "10.0.0.2", "192.168.1.90", "172.20.0.1", "169.254.1.1", "::1", "fd00::1", "fe80::1", "::ffff:192.168.1.2"] {
+            assert!(is_local(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["203.0.113.9", "8.8.8.8", "100.64.0.1", "2001:db8::1", "::ffff:8.8.8.8"] {
+            assert!(!is_local(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn throttle_delays_then_blocks() {
+        let mut t = Throttle::default();
+        let ip: IpAddr = "203.0.113.5".parse().unwrap();
+        let t0 = Instant::now();
+        for i in 0..5 {
+            assert!(t.check(ip, "admin", t0).is_ok(), "essai {i} libre");
+            t.fail(ip, "admin", t0);
+        }
+        let d = t.check(ip, "", t0).unwrap_err();
+        assert_eq!(d.retry_after, Some(Duration::from_secs(2)));
+        assert!(t.check(ip, "", t0 + Duration::from_secs(3)).is_ok());
+        // Une autre adresse sur le même compte est freinée aussi (attaque répartie).
+        let other: IpAddr = "198.51.100.1".parse().unwrap();
+        assert!(t.check(other, "admin", t0).is_err());
+        assert!(t.check(other, "bob", t0).is_ok());
+        // 20 échecs : bloquée une heure.
+        let mut blocked = false;
+        for _ in 5..20 {
+            blocked |= t.fail(ip, "", t0);
+        }
+        assert!(blocked);
+        let d = t.check(ip, "", t0 + Duration::from_secs(1800)).unwrap_err();
+        assert!(d.reason.contains("bloquée"), "{d}");
+        assert!(t.check(ip, "", t0 + Duration::from_secs(3601)).is_ok() || t.check(ip, "", t0 + Duration::from_secs(4000)).is_ok());
+        t.success(ip, "admin");
+        assert!(t.check(ip, "admin", t0).is_ok());
+    }
+
+    #[tokio::test]
+    async fn login_is_throttled_and_logged() {
+        let dir = temp("throttle");
+        let (auth, log, _) = open(&dir);
+        let from = lan("x");
+        for _ in 0..5 {
+            assert!(auth.login("admin", "faux", &from, false, false).await.is_err());
+        }
+        // Même le bon mot de passe attend son tour : rien n'est vérifié pendant le délai.
+        let d = auth.login("admin", "admin", &from, false, false).await.unwrap_err();
+        assert!(d.retry_after.is_some(), "{d}");
+        assert_eq!(log.query(&Default::default())[0].event, ConnEvent::Throttled);
+        assert!(auth.login("inconnu", "x", &Origin { ip: "10.0.0.9".parse().unwrap(), via: None, client: "x".into() }, false, false).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_admin_restores_defaults() {
+        let dir = temp("reset");
+        let path = dir.join("accounts.json");
+        let log = ConnLog::open(None);
+        reset_admin(&path, &log).unwrap();
+        let bytes = crate::protect::read_file(&path, WHAT).unwrap().unwrap().0;
+        let s: Store = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(s.accounts[0].name, "admin");
+        assert!(s.accounts[0].default_credentials);
+        assert_eq!(log.query(&Default::default())[0].event, ConnEvent::AdminReset);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn password_rules() {
+        assert!(password_problem("admin", "court").is_some());
+        assert!(password_problem("admin", "aaaaaaaaaaaa").is_some());
+        assert!(password_problem("maisonmaison", "MaisonMaison").is_some());
+        assert!(password_problem("admin", "Cheval-Batterie-42").is_none());
+        assert!(valid_name("admin") && valid_name("jean.dupont@maison") && !valid_name("") && !valid_name("a b"));
+    }
+}

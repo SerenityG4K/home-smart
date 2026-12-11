@@ -2,8 +2,9 @@
 
 *[Read in English](README.md)*
 
-Application de bureau **Windows / Linux** en Rust pour piloter tes appareils **Tuya / Smart Life**
-directement **en Wi-Fi sur ton réseau local** : pas de compte, pas de cloud, pas de serveur.
+Un **serveur auto-hébergé** et un **client de bureau Windows / Linux**, en Rust, pour piloter tes
+appareils **Tuya / Smart Life** directement **en Wi-Fi sur ton réseau local** : pas de compte dans le
+cloud, pas de service tiers.
 
 - Connexion TCP permanente à chaque appareil : une commande part en quelques millisecondes,
   et les changements faits ailleurs (interrupteur physique…) s'affichent en direct.
@@ -30,6 +31,25 @@ directement **en Wi-Fi sur ton réseau local** : pas de compte, pas de cloud, pa
   allume ou éteint, le détail s'ouvre dans un panneau posé par-dessus l'écran ; thème sombre ou
   clair (Préférences › Apparence).
 
+## Serveur et client
+
+HomeSmart est un **serveur** et un **client léger** :
+
+- `homesmart-server` fait tout le travail (appareils, caméras, IA, programmes, journal, secrets
+  chiffrés, comptes), de préférence sur une machine Linux toujours allumée, et ne parle qu'en
+  **HTTPS** (port 8130) ;
+- `homesmart`, l'application de bureau, s'y connecte avec un compte (**admin / admin** au départ, à
+  changer aussitôt) et ne fait qu'afficher et envoyer des commandes : aucun appareil, aucune clé ni
+  aucun mot de passe sur le PC ;
+- une page web d'administration est servie sur `https://<serveur>:8130/admin` ;
+- l'**app mobile** (Android et iPhone, `mobile/`) est un deuxième client léger : appareils, caméras en
+  direct, journal et alertes, mêmes comptes et même vérification du certificat. Voir
+  **[mobile/README.md](mobile/README.md)** (en anglais).
+
+Installation sur Debian / Ubuntu, RHEL / Rocky / Alma / Fedora et Arch, reverse proxy (nginx,
+Apache), Let's Encrypt, fail2ban, déménagement des données du PC, modèle de sécurité :
+**[docs/SERVER.md](docs/SERVER.md)** (en anglais).
+
 ## Démarrer
 
 ```bash
@@ -40,8 +60,12 @@ Les exécutables sont dans `target/release/` :
 
 | Exécutable | Rôle |
 |---|---|
-| `homesmart` (`homesmart.exe`) | l'application |
-| `homesmart-cli` | la même chose en ligne de commande, pour les scripts et raccourcis |
+| `homesmart-server` (`homesmart-server.exe`) | le serveur : appareils, caméras, IA, comptes (HTTPS) |
+| `homesmart` (`homesmart.exe`) | le client de bureau ; à son premier lancement, il démarre le serveur de ce PC s'il est à côté de lui |
+| `homesmart-cli` | outils locaux sur la machine du serveur (scripts, raccourcis, interface en terminal) |
+
+Serveur seul (Linux, sans bibliothèque graphique ni son) :
+`cargo build --release --no-default-features --features server --bin homesmart-server --bin homesmart-cli`.
 
 Pour essayer sans matériel, avec des appareils simulés :
 

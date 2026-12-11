@@ -146,6 +146,7 @@ async fn audit(path: &Path, camera: &str, date: Option<String>, until: Option<St
     use std::sync::{mpsc, Arc, Mutex};
 
     let c = super::cam::find(path, camera)?;
+    playback::ensure_sd_playback_supported(&c)?;
     let day = match date {
         Some(d) => chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d")?,
         None => chrono::Local::now().date_naive(),

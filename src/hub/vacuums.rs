@@ -17,7 +17,7 @@ use crate::kinds::{self, Kind};
 use crate::problems::{self, OfflineInfo, ProblemKind};
 use crate::vacuum::{miio, tuya, valetudo::Valetudo, Activity, Caps, Command, Family, Link, Status, VacuumConfig};
 use anyhow::{anyhow, bail, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -66,7 +66,7 @@ pub(super) struct VacWatch {
 }
 
 /// Un aspirateur robot, quelle que soit sa famille.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, Deserialize)]
 pub struct VacuumView {
     pub id: String,
     pub name: String,
@@ -118,7 +118,7 @@ impl VacuumView {
 }
 
 /// Modification d'un robot hors Tuya (`None` : inchangé ; texte vide : effacé).
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct VacuumPatch {
     pub name: Option<String>,
     pub room: Option<String>,

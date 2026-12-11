@@ -37,7 +37,7 @@ pub const EVENT_TTL_H: i64 = 24;
 /// Préfixe de la clé des entrées du journal qui décrivent un problème.
 pub const KEY_PREFIX: &str = "probleme:";
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub enum ProblemKind {
     UnexpectedOff,
     UnexpectedOn,
@@ -160,7 +160,7 @@ fn rank(l: Level) -> u8 {
 }
 
 /// Un problème en cours.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Problem {
     pub id: u64,
     pub kind: ProblemKind,

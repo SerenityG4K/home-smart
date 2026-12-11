@@ -3,7 +3,8 @@
 //! Les caméras Imou / Dahua servent la vidéo déjà enregistrée sur leur carte SD par un flux RTSP
 //! spécial : `/cam/playback?channel=1&subtype=0&starttime=…&endtime=…`. **Lecture seule :** on lit
 //! la carte, on n'y écrit rien (le formatage, la suppression et la rétention passent par une API
-//! verrouillée par Imou, impossible en local sur ce modèle).
+//! verrouillée par Imou, impossible en local sur ce modèle). Tapo n'expose pas ses archives SD avec
+//! le compte caméra local.
 //!
 //! Deux pièges vérifiés sur la vraie caméra (Imou Ranger 2C) :
 //! - **les horodatages sont en UTC** : la caméra indexe ses enregistrements sur son horloge UTC,
@@ -18,8 +19,9 @@
 //!
 //! Le décodage (relecture) et l'export passent par FFmpeg (les enregistrements sont en H.265).
 
+use serde::{Deserialize, Serialize};
 use super::stream::{AudioSink, FrameSink};
-use super::{ffmpeg, CameraConfig, Frame};
+use super::{ffmpeg, Brand, CameraConfig, Frame};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
 use md5::{Digest, Md5};
@@ -42,6 +44,16 @@ const RTSP_IDLE_US: &str = "4000000";
 /// Secours si FFmpeg ne s'arrête pas de lui-même : silence au-delà duquel on l'arrête.
 const END_IDLE: Duration = Duration::from_secs(12);
 
+const TAPO_SD_UNSUPPORTED: &str = "lecture des archives SD Tapo indisponible avec le seul compte local de la caméra : RTSP/ONVIF permettent le direct, mais n'exposent pas les enregistrements";
+
+/// Vérifie que le protocole de relecture SD est disponible pour le type de caméra.
+pub fn ensure_sd_playback_supported(cfg: &CameraConfig) -> Result<()> {
+    if cfg.brand == Brand::Tapo {
+        bail!(TAPO_SD_UNSUPPORTED);
+    }
+    Ok(())
+}
+
 /// Position de lecture partagée : secondes écoulées depuis la première image (`f64` en bits),
 /// `NaN` tant qu'aucune image n'est sortie.
 pub type Clock = Arc<AtomicU64>;
@@ -55,7 +67,7 @@ pub fn read_clock(c: &Clock) -> Option<f64> {
 }
 
 /// Disponibilité des enregistrements pour une heure (vue par la frise de l'interface).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HourFootage {
     /// Heure locale, 0…23.
     pub hour: u32,
@@ -74,7 +86,7 @@ impl HourFootage {
 }
 
 /// Une séquence enregistrée sur la carte (bornes en UTC, à la seconde près le plus souvent).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Clip {
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
@@ -91,7 +103,7 @@ impl Clip {
 }
 
 /// Enregistrements d'une journée (heure locale), tels que lus sur la carte.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DayFootage {
     pub date: NaiveDate,
     /// Heure par heure : minutes de vidéo (exactes une fois l'analyse terminée).
@@ -655,6 +667,7 @@ pub fn decode_blocking(
     on_open: impl Fn(),
     opts: ReplayOptions,
 ) -> Result<()> {
+    ensure_sd_playback_supported(cfg)?;
     let ffmpeg = ffmpeg::find().ok_or_else(|| anyhow!("FFmpeg est nécessaire pour relire les enregistrements (H.265) et reste introuvable"))?;
     let job = Decode { ffmpeg: &ffmpeg, cfg, start, end, width, height, cancel: &cancel, sink: &sink, on_open: &on_open, opts: &opts };
     if opts.audio.is_some() && job.run(true)? == Attempt::Done {
@@ -702,9 +715,9 @@ impl Decode<'_> {
         // Le son sort par un port local (une seule sortie standard, déjà prise par l'image).
         let listener = if with_audio { Some(std::net::TcpListener::bind("127.0.0.1:0").context("port local pour le son")?) } else { None };
         let mut cmd = ffmpeg_command(self.ffmpeg);
-        cmd.args(["-hide_banner", "-nostats", "-loglevel", if timed { "info" } else { "error" }, "-rtsp_transport", "tcp", "-timeout", RTSP_IDLE_US, "-i"])
-            .arg(&url)
-            .args(["-map", "0:v:0", "-vf"])
+        cmd.args(["-hide_banner", "-nostats", "-loglevel", if timed { "info" } else { "error" }]);
+        cmd.args(["-rtsp_transport", "tcp", "-timeout", RTSP_IDLE_US, "-i"]).arg(&url);
+        cmd.args(["-map", "0:v:0", "-vf"])
             .arg(&vf)
             // Cadence d'origine, sans images dupliquées : aux trous, l'horodatage saute ; forcer une
             // cadence fixe ferait recopier des milliers d'images pour combler chaque trou.
@@ -954,6 +967,7 @@ impl AudioPump {
 /// Le son est copié lui aussi (AAC chez Imou) ; un son que le .mp4 refuse (G.711 de certaines
 /// caméras) est converti en AAC.
 pub fn export_blocking(cfg: &CameraConfig, start: DateTime<Utc>, end: DateTime<Utc>, out: &Path, cancel: Arc<AtomicBool>, progress: &dyn Fn(f64)) -> Result<()> {
+    ensure_sd_playback_supported(cfg)?;
     let ffmpeg = ffmpeg::find().ok_or_else(|| anyhow!("FFmpeg est nécessaire pour exporter et reste introuvable"))?;
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("création de {}", dir.display()))?;
@@ -1061,6 +1075,7 @@ fn export_once(ffmpeg: &Path, url: &str, max_secs: i64, out: &Path, cancel: &Arc
 /// Vignette d'une séquence : la première image relue à partir de `at`, en `width`×`height` RGBA.
 /// Bloquant (une connexion RTSP, une image H.265 décodée) ; abandonne au bout de 20 s.
 pub fn thumbnail_blocking(cfg: &CameraConfig, at: DateTime<Utc>, width: u32, height: u32) -> Result<Frame> {
+    ensure_sd_playback_supported(cfg)?;
     let ffmpeg = ffmpeg::find().ok_or_else(|| anyhow!("FFmpeg introuvable"))?;
     let url = playback_url_with_creds(cfg, at, at + ChronoDuration::seconds(120));
     let vf = format!("scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}");

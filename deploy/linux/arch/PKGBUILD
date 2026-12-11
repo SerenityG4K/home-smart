@@ -1,0 +1,35 @@
+# Arch Linux: makepkg -si (from this folder). Builds the server without the desktop client.
+pkgname=homesmart-server
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="HomeSmart server: local smart home (Tuya, TP-Link, cameras, local AI), HTTPS with accounts"
+arch=('x86_64' 'aarch64')
+url="https://github.com/SerenityG4K/home-smart"
+license=('MIT')
+depends=('systemd' 'ca-certificates' 'gcc-libs')
+makedepends=('cargo' 'git')
+optdepends=('ffmpeg: H.265 cameras and recordings export'
+            'fail2ban: firewall ban after repeated failed logins'
+            'nginx: reverse proxy for Internet access')
+install=homesmart.install
+source=("git+${url}.git")
+sha256sums=('SKIP')
+
+build() {
+    cd home-smart
+    cargo build --release --locked --no-default-features --features server --bin homesmart-server --bin homesmart-cli
+}
+
+package() {
+    cd home-smart
+    install -Dm755 target/release/homesmart-server "$pkgdir/usr/bin/homesmart-server"
+    install -Dm755 target/release/homesmart-cli "$pkgdir/usr/bin/homesmart-cli"
+    install -Dm755 deploy/linux/install.sh "$pkgdir/usr/share/homesmart/install.sh"
+    install -Dm644 deploy/linux/homesmart.service "$pkgdir/usr/share/homesmart/homesmart.service"
+    install -Dm644 deploy/linux/homesmart-admin "$pkgdir/usr/share/homesmart/homesmart-admin"
+    install -Dm644 deploy/linux/logrotate/homesmart "$pkgdir/usr/share/homesmart/logrotate/homesmart"
+    install -Dm644 deploy/linux/fail2ban/filter.d/homesmart.conf "$pkgdir/usr/share/homesmart/fail2ban/filter.d/homesmart.conf"
+    install -Dm644 deploy/linux/fail2ban/jail.d/homesmart.local "$pkgdir/usr/share/homesmart/fail2ban/jail.d/homesmart.local"
+    install -Dm644 docs/SERVER.md "$pkgdir/usr/share/doc/homesmart-server/SERVER.md"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

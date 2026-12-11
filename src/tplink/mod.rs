@@ -7,8 +7,8 @@
 //! - anciennes prises Kasa : protocole TCP 9999 à XOR (`kasa`), sans identifiants ;
 //! - caméras Tapo : la vidéo et l'orientation passent par RTSP et ONVIF (`crate::camera`, marque
 //!   Tapo), avec le « compte de la caméra » créé dans l'application ; leurs autres réglages
-//!   (alarme, suivi des mouvements, carte SD) par leur API locale chiffrée (`camera`), avec le
-//!   mot de passe du compte TP-Link, vérifié par la caméra elle-même sans Internet.
+//!   (alarme et suivi des mouvements) par leur API locale chiffrée (`camera`). Les archives de
+//!   leur carte SD ne sont pas exposées par RTSP/ONVIF avec le compte caméra local.
 
 pub mod camera;
 pub mod camera_sim;

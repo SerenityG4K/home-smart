@@ -2,13 +2,14 @@
 //! (annonce mDNS `_valetudo._tcp`, confirmée par leur API) et appareils miIO (poignée de main en
 //! diffusion sur UDP 54321). Les robots Tuya, eux, sont trouvés par la découverte habituelle.
 
+use serde::{Deserialize, Serialize};
 use super::{miio, valetudo::Valetudo, Family};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 
 /// Un robot trouvé.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Found {
     pub family: Family,
     pub host: String,

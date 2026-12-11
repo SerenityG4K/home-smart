@@ -116,6 +116,15 @@ impl App {
         if self.cams.vision.hide_overlay {
             return;
         }
+        // Zone en mouvement (détection sans IA), en orange.
+        if let Some(b) = self.hub.camera_motion_region(&c.id) {
+            let r = Rect::from_min_max(pos2(img.left() + b.x0 * img.width(), img.top() + b.y0 * img.height()), pos2(img.left() + b.x1 * img.width(), img.top() + b.y1 * img.height()));
+            p.rect_stroke(r, CornerRadius::same(4), Stroke::new(2.0, theme::alpha(theme::warn(), 0.9)), StrokeKind::Outside);
+            let g = p.layout_no_wrap("Mouvement".to_string(), theme::bold(11.0), Color32::WHITE);
+            let pill = Rect::from_min_size(pos2(r.left(), (r.top() - g.size().y - 8.0).max(img.top().max(p.clip_rect().top()))), g.size() + vec2(12.0, 6.0));
+            p.rect_filled(pill, CornerRadius::same(6), theme::alpha(theme::warn(), 0.85));
+            p.galley(pill.min + vec2(6.0, 3.0), g, Color32::WHITE);
+        }
         let Some(a) = self.hub.camera_analysis(&c.id).filter(|a| a.running && a.updated.is_some_and(|t| t.elapsed() < Duration::from_secs(2))) else { return };
         let at = |x: f32, y: f32| pos2(img.left() + x * img.width(), img.top() + y * img.height());
         // Haut de la partie visible (une fois zoomée, `img` la dépasse) : les noms restent lisibles.

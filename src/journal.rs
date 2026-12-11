@@ -53,6 +53,8 @@ pub enum Source {
     Listen,
     /// Un scénario (appareil commandé par ce que voient ou entendent les caméras).
     Scenario,
+    /// Comptes et connexions au serveur (mot de passe changé, essais en série, blocages).
+    Security,
 }
 
 impl Source {
@@ -67,10 +69,11 @@ impl Source {
             Source::Vision => "Vision IA",
             Source::Listen => "Écoute IA",
             Source::Scenario => "Scénario",
+            Source::Security => "Sécurité",
         }
     }
 
-    pub const ALL: [Source; 9] = [Source::User, Source::Cli, Source::Schedule, Source::Guard, Source::Device, Source::System, Source::Vision, Source::Listen, Source::Scenario];
+    pub const ALL: [Source; 10] = [Source::User, Source::Cli, Source::Schedule, Source::Guard, Source::Device, Source::System, Source::Vision, Source::Listen, Source::Scenario, Source::Security];
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -92,6 +95,21 @@ pub struct Entry {
     /// Processus auteur, pour ne pas relire ses propres lignes.
     #[serde(default)]
     pub pid: u32,
+    /// Qui a demandé l'action sur le serveur : compte, adresse et client
+    /// (« admin · 192.168.1.20 · HomeSmart (Bureau) »). Vide hors du serveur.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub by: String,
+}
+
+tokio::task_local! {
+    /// Auteur des appels en cours (serveur) : rempli par le répartiteur autour de chaque appel
+    /// d'un client, et recopié dans `Entry::by` de tout ce qui est journalisé pendant l'appel.
+    pub static ACTOR: String;
+}
+
+/// Auteur des appels en cours, s'il y en a un.
+pub fn current_actor() -> String {
+    ACTOR.try_with(|a| a.clone()).unwrap_or_default()
 }
 
 impl Entry {
@@ -106,6 +124,7 @@ impl Entry {
             message: message.into(),
             key: String::new(),
             pid: std::process::id(),
+            by: current_actor(),
         }
     }
 

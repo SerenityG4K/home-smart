@@ -243,6 +243,31 @@ pub struct CameraConfig {
     /// Détection de sabotage (objectif masqué, caméra détournée, image floutée).
     #[serde(default, skip_serializing_if = "TamperConfig::is_default")]
     pub tamper: TamperConfig,
+    /// Détection et suivi du mouvement, sans IA (`vision::motion`).
+    #[serde(default, skip_serializing_if = "MotionConfig::is_default")]
+    pub motion: MotionConfig,
+}
+
+/// Mouvement dans l'image, sans IA : détecté par HomeSmart sur le flux fluide.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct MotionConfig {
+    /// Signaler les mouvements au journal (le flux fluide reste ouvert : un peu de processeur).
+    #[serde(default)]
+    pub detect: bool,
+    /// Caméra motorisée : tourner vers ce qui bouge.
+    #[serde(default)]
+    pub follow: bool,
+}
+
+impl MotionConfig {
+    pub fn is_default(&self) -> bool {
+        *self == MotionConfig::default()
+    }
+
+    /// Faut-il regarder l'image ?
+    pub fn any(&self) -> bool {
+        self.detect || self.follow
+    }
 }
 
 /// Sensibilité de la détection de sabotage.
@@ -345,6 +370,7 @@ impl CameraConfig {
             agent: None,
             tapo: None,
             tamper: TamperConfig::default(),
+            motion: MotionConfig::default(),
         }
     }
 
@@ -430,7 +456,7 @@ pub struct Frame {
 }
 
 /// Mesures d'un flux en cours.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StreamStats {
     pub codec: String,
     pub width: u32,

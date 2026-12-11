@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>HomeSmart · Administration</title>
+<link rel="stylesheet" href="/admin/app.css">
+<script src="/admin/app.js" defer></script>
+</head>
+<body>
+<main id="login" class="center hidden">
+  <div class="brand"><div class="logo">⌂</div><h1>HomeSmart</h1><p class="muted">Administration du serveur</p></div>
+  <form id="login-form" class="card narrow" autocomplete="on">
+    <label>Identifiant<input name="user" autocomplete="username" required value="admin"></label>
+    <label>Mot de passe<input name="password" type="password" autocomplete="current-password" required></label>
+    <p id="login-error" class="error"></p>
+    <div class="actions"><button class="primary" type="submit">Se connecter</button></div>
+    <p class="faint small">Premier démarrage : admin / admin, à changer aussitôt.</p>
+  </form>
+</main>
+
+<div id="app" class="hidden">
+  <header class="top">
+    <div class="brand-row"><div class="logo small">⌂</div><strong>HomeSmart</strong><span class="muted" id="host"></span></div>
+    <div class="who"><span id="who"></span><button id="logout">Se déconnecter</button></div>
+  </header>
+  <div id="defaults" class="banner hidden">Identifiants par défaut (admin / admin) encore en service : n'importe qui sur ton réseau peut prendre la main. Change-les ci-dessous.</div>
+  <div class="page">
+    <section class="card">
+      <h2>Mon compte</h2>
+      <form id="cred-form" class="grid" autocomplete="off">
+        <label>Identifiant<input name="name" autocomplete="username" required></label>
+        <label>Mot de passe actuel<input name="current" type="password" autocomplete="current-password" required></label>
+        <label>Nouveau mot de passe<input name="password" type="password" autocomplete="new-password" minlength="10" placeholder="10 caractères au moins" required></label>
+        <label>Encore une fois<input name="confirm" type="password" autocomplete="new-password" required></label>
+        <p id="cred-msg" class="msg"></p>
+        <div class="actions"><button class="primary" type="submit">Enregistrer</button></div>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>Sessions ouvertes</h2>
+      <table id="sessions"><thead><tr><th>Client</th><th>Adresse</th><th>Vue</th><th>Ouverte</th><th></th></tr></thead><tbody></tbody></table>
+    </section>
+
+    <section class="card" id="conn-card">
+      <h2>Journal des connexions</h2>
+      <form id="conn-filter" class="filters">
+        <label class="check"><input type="checkbox" name="failures_only"> Échecs seulement</label>
+        <input name="user" placeholder="compte">
+        <input name="ip" placeholder="adresse">
+        <button type="submit">Actualiser</button>
+      </form>
+      <div class="scroll"><table id="conns"><thead><tr><th>Date</th><th>Événement</th><th>Compte</th><th>Adresse</th><th>Client</th><th>Détail</th></tr></thead><tbody></tbody></table></div>
+    </section>
+
+    <section class="card" id="perm-card">
+      <h2>Comptes et permissions</h2>
+      <p class="muted">Pour l'instant, un seul compte administrateur. La création de comptes aux droits limités arrive ensuite ; chaque appel au serveur vérifie déjà l'un de ces droits.</p>
+      <table id="perms"><thead><tr><th>Droit</th><th>Ce qu'il permet</th><th id="perm-user">Ton compte</th></tr></thead><tbody></tbody></table>
+    </section>
+
+    <section class="card" id="server-card">
+      <h2>Serveur</h2>
+      <dl id="server"></dl>
+    </section>
+  </div>
+</div>
+</body>
+</html>

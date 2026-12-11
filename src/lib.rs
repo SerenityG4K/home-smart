@@ -1,7 +1,10 @@
 //! HomeSmart : contrôle local en Wi-Fi des appareils Tuya / Smart Life, sans compte ni cloud.
 
+pub mod api;
 pub mod automation;
 pub mod camera;
+#[cfg(feature = "client")]
+pub mod client;
 pub mod cloud;
 pub mod config;
 pub mod demo;
@@ -17,6 +20,9 @@ pub mod listen;
 pub mod protect;
 pub mod protocol;
 pub mod problems;
+#[cfg(feature = "server")]
+pub mod server;
+pub mod server_types;
 pub mod sim;
 pub mod tplink;
 pub mod vacuum;

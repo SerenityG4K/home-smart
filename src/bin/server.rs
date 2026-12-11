@@ -1,0 +1,226 @@
+//! `homesmart-server` : le serveur HomeSmart, sans fenêtre (Linux de préférence, Windows possible).
+//!
+//! Il pilote les appareils, les caméras et l'IA, garde le journal et les secrets, et ne parle
+//! qu'en HTTPS. Le client de bureau (`homesmart`) et la page web (`https://…:8130/admin`) s'y
+//! connectent avec un compte (admin / admin au départ : à changer).
+//!
+//! Service Linux : `deploy/linux/install.sh` (utilisateur dédié, dossiers, clé du service, unité
+//! systemd durcie). Voir `docs/SERVER.md`.
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use homesmart::server::{ServerPaths, ServerSettings};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "homesmart-server", version, about = "Serveur HomeSmart : appareils, caméras et IA en local, accès HTTPS avec comptes")]
+struct Args {
+    /// Dossier des données (configuration, secrets, comptes, certificat, modèles d'IA).
+    /// Linux (service) : /var/lib/homesmart. Par défaut : celui de l'utilisateur.
+    #[arg(long, global = true, env = "HOMESMART_DATA")]
+    data: Option<PathBuf>,
+    /// Réglages du serveur (server.json). Linux (service) : /etc/homesmart/server.json.
+    #[arg(long, global = true, env = "HOMESMART_SETTINGS")]
+    settings: Option<PathBuf>,
+    /// Dossier du journal des connexions. Linux (service) : /var/log/homesmart.
+    #[arg(long, global = true, env = "HOMESMART_LOGS")]
+    logs: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Lance le serveur (par défaut).
+    Run {
+        /// Appareils et caméras simulés (essais, démonstration).
+        #[arg(long)]
+        demo: bool,
+        /// Adresse d'écoute, à la place de celle des réglages (ex. 127.0.0.1:8130).
+        #[arg(long)]
+        listen: Vec<String>,
+    },
+    /// Remet le compte administrateur à admin / admin (identifiant ou mot de passe perdu).
+    /// Ferme ses sessions. À lancer sur la machine du serveur, avec le compte du service.
+    ResetAdmin,
+    /// Affiche l'empreinte du certificat, à comparer à celle que montre le client à la première
+    /// connexion.
+    Fingerprint,
+    /// Prépare le déménagement vers un autre serveur : un seul fichier, chiffré par une phrase
+    /// secrète, avec la configuration, les clés, l'énergie, le journal et les visages.
+    Export {
+        /// Fichier à écrire.
+        out: PathBuf,
+    },
+    /// Installe un fichier `export` sur ce serveur (les secrets sont rechiffrés ici).
+    Import {
+        file: PathBuf,
+        /// Remplace la configuration existante.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+fn paths(args: &Args) -> ServerPaths {
+    let mut p = ServerPaths::user_default();
+    if let Some(d) = &args.data {
+        p.data = d.clone();
+        p.settings = d.join("server.json");
+        p.logs = d.clone();
+    }
+    if let Some(s) = &args.settings {
+        p.settings = s.clone();
+    }
+    if let Some(l) = &args.logs {
+        p.logs = l.clone();
+    }
+    p
+}
+
+/// Dossier de données explicite : tout y est rangé (configuration, modèles, captures, exports),
+/// rien dans le dossier personnel du compte du service.
+fn use_data_dir(dir: &std::path::Path) {
+    let set = |k: &str, v: PathBuf| {
+        if std::env::var_os(k).is_none_or(|x| x.is_empty()) {
+            std::env::set_var(k, v);
+        }
+    };
+    set("HOMESMART_CONFIG", dir.join("homesmart.json"));
+    set("HOMESMART_MODELS", dir.join("models"));
+    set("HOMESMART_CAPTURES", dir.join("captures"));
+    set("HOMESMART_RECORDINGS", dir.join("recordings"));
+}
+
+fn passphrase(confirm: bool) -> Result<String> {
+    if let Ok(p) = std::env::var("HOMESMART_TRANSFER_PASSPHRASE") {
+        return Ok(p);
+    }
+    let p = rpassword::prompt_password("Phrase secrète du transfert : ").context("saisie de la phrase secrète")?;
+    if confirm && rpassword::prompt_password("Encore une fois : ")? != p {
+        bail!("les deux saisies diffèrent");
+    }
+    Ok(p)
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")))
+        .with_target(false)
+        .init();
+    let paths = paths(&args);
+    if args.data.is_some() {
+        use_data_dir(&paths.data);
+    }
+    std::fs::create_dir_all(&paths.data).with_context(|| format!("dossier de données {}", paths.data.display()))?;
+    let config_path = homesmart::config::default_path();
+    match args.command.unwrap_or(Cmd::Run { demo: false, listen: Vec::new() }) {
+        Cmd::ResetAdmin => {
+            let _lock = paths.lock()?;
+            let log = homesmart::server::connlog::ConnLog::open(Some(paths.connections_log()));
+            homesmart::server::auth::reset_admin(&paths.accounts(), &log)?;
+            homesmart::journal::append_to_file(
+                &config_path.with_file_name("journal.jsonl"),
+                &homesmart::journal::Entry::new(homesmart::hub::Level::Warning, homesmart::hub::Source::Security, "", "", "Identifiants remis à admin / admin depuis la machine du serveur (homesmart-server reset-admin) : toutes les sessions de l'administrateur sont fermées"),
+            );
+            println!("Compte administrateur remis à admin / admin. Change-le dès la prochaine connexion.");
+            Ok(())
+        }
+        Cmd::Fingerprint => {
+            let settings = ServerSettings::load_or_create(&paths.settings)?;
+            println!("{}", homesmart::server::tls::fingerprint_of(&settings.tls, &paths.data)?);
+            Ok(())
+        }
+        Cmd::Export { out } => {
+            let p = passphrase(true)?;
+            let n = homesmart::server::transfer::export(&config_path, &out, &p)?;
+            println!("Données de {} rangées dans {} ({n} secret(s)), chiffrées par ta phrase secrète.", config_path.display(), out.display());
+            let name = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            println!("Sur le nouveau serveur Linux : sudo homesmart-admin import /tmp/{name} (docs/SERVER.md, « Moving from the Windows PC »)");
+            Ok(())
+        }
+        Cmd::Import { file, force } => {
+            let _lock = paths.lock()?;
+            let p = passphrase(false)?;
+            let n = homesmart::server::transfer::import(&file, &config_path, &p, force)?;
+            println!("Configuration installée dans {} ({n} secret(s) rechiffré(s) sur cette machine).", config_path.display());
+            Ok(())
+        }
+        Cmd::Run { demo, listen } => run(paths, config_path, demo, listen),
+    }
+}
+
+fn run(paths: ServerPaths, config_path: PathBuf, demo: bool, listen: Vec<String>) -> Result<()> {
+    let _lock = paths.lock()?;
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    rt.block_on(async move {
+        let mut settings = ServerSettings::load_or_create(&paths.settings)?;
+        if !listen.is_empty() {
+            settings.listen = listen;
+        }
+        let config_path = if demo { homesmart::demo::prepare().await? } else { config_path };
+        // Une seule instance sur les vrais appareils (ils refusent souvent une deuxième connexion).
+        let _instance = if demo { None } else { homesmart::instance::acquire() };
+        if !demo && _instance.is_none() {
+            tracing::warn!("{}", homesmart::instance::ALREADY_RUNNING);
+        }
+        let hub = homesmart::hub::Hub::new(config_path).context("configuration du hub")?;
+        if demo {
+            homesmart::demo::seed_energy(&hub);
+            hub.set_fast_detection(true);
+        }
+        hub.start(true);
+        if demo {
+            homesmart::demo::seed_schedules(&hub);
+            if std::env::var_os("HOMESMART_DEMO_PANNES").is_some() {
+                tokio::spawn(homesmart::demo::incidents(hub.clone()));
+            }
+        }
+        let server = homesmart::server::Server::new(hub.clone(), settings, paths, demo)?;
+        let info = server.security_info();
+        println!("HomeSmart {} : https://{} — empreinte du certificat {}", info.version, info.listen.join(", https://"), info.fingerprint);
+        if info.default_credentials {
+            println!("ATTENTION : identifiants par défaut admin / admin encore en service ; change-les depuis le client ou https://…/admin");
+        }
+        tokio::spawn(signals(server.clone()));
+        let serve = server.clone();
+        tokio::select! {
+            r = serve.serve() => {
+                hub.shutdown();
+                r
+            }
+            _ = shutdown_signal() => {
+                hub.shutdown();
+                Ok(())
+            }
+        }
+    })
+}
+
+/// SIGHUP : relire le certificat (renouvellement Let's Encrypt).
+async fn signals(server: std::sync::Arc<homesmart::server::Server>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let Ok(mut hup) = signal(SignalKind::hangup()) else { return };
+        while hup.recv().await.is_some() {
+            server.reload_certificate();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = server;
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("SIGTERM");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}

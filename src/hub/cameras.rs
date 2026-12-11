@@ -14,7 +14,7 @@ use crate::tplink;
 use crate::vision::tamper::{TamperDetector, TamperEvent};
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Local, NaiveDate, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -43,6 +43,8 @@ pub struct CameraHandle {
     frame: Mutex<Option<Arc<Frame>>>,
     /// Dernière demande de chaque flux par l'interface : [fluide, HD].
     want: Mutex<[Option<Instant>; 2]>,
+    /// Qui regarde (serveur : compte, adresse, client), pour le journal des ouvertures du flux.
+    want_by: Mutex<String>,
     /// Flux demandé en continu par l'analyse IA (sans délai d'expiration), en plus de l'interface.
     vision_want: Mutex<Option<Quality>>,
     wake: Notify,
@@ -71,6 +73,11 @@ pub struct CameraHandle {
     tamper_want: AtomicBool,
     /// Arrête la (les) tâche(s) de surveillance du sabotage en cours.
     tamper_stop: Mutex<Option<Arc<AtomicBool>>>,
+    /// Détection du mouvement (sans IA) : garde le flux fluide ouvert tant qu'elle tourne.
+    motion_want: AtomicBool,
+    motion_stop: Mutex<Option<Arc<AtomicBool>>>,
+    /// Zone en mouvement à la dernière image jugée (0…1), et quand.
+    motion_region: Mutex<Option<(crate::vision::geom::BBox, Instant)>>,
     tx: mpsc::Sender<CamCmd>,
 }
 
@@ -105,7 +112,7 @@ struct PlaybackState {
 }
 
 /// État de la relecture, pour l'affichage.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PlaybackView {
     /// Une relecture est en cours.
     pub active: bool,
@@ -154,7 +161,7 @@ struct CamState {
 }
 
 /// État d'une caméra, pour l'affichage.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CameraView {
     pub id: String,
     pub name: String,
@@ -184,7 +191,7 @@ pub struct CameraView {
 }
 
 /// Modification partielle d'une caméra (`None` = inchangé).
-#[derive(Deserialize, Default, Clone)]
+#[derive(Deserialize, Default, Clone, Serialize)]
 pub struct CameraPatch {
     pub name: Option<String>,
     pub room: Option<String>,
@@ -201,7 +208,7 @@ pub struct CameraPatch {
 }
 
 /// FFmpeg, nécessaire aux flux H.265 (flux HD des Imou) : présence et installation.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FfmpegStatus {
     /// La recherche a eu lieu (sinon les autres champs ne sont pas encore connus).
     pub checked: bool,
@@ -220,7 +227,7 @@ pub struct FfmpegStatus {
 }
 
 /// Résultat d'un test de connexion.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TestReport {
     pub video: Option<StreamStats>,
     pub video_error: Option<String>,
@@ -243,7 +250,7 @@ impl CameraHandle {
     fn target(&self) -> Option<Quality> {
         let w = *self.want.lock().unwrap();
         let v = *self.vision_want.lock().unwrap();
-        let tamper = self.tamper_want.load(Ordering::Relaxed);
+        let tamper = self.tamper_want.load(Ordering::Relaxed) || self.motion_want.load(Ordering::Relaxed);
         let fresh = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() < WANT_TTL);
         let main_ok = !self.state.read().unwrap().main_unavailable;
         if (fresh(w[1]) || v == Some(Quality::Main)) && main_ok {
@@ -369,6 +376,7 @@ impl Hub {
             state: RwLock::default(),
             frame: Mutex::default(),
             want: Mutex::default(),
+            want_by: Mutex::default(),
             vision_want: Mutex::default(),
             wake: Notify::new(),
             onvif: Mutex::default(),
@@ -385,6 +393,9 @@ impl Hub {
             playback_audio: RwLock::default(),
             tamper_want: AtomicBool::new(false),
             tamper_stop: Mutex::default(),
+            motion_want: AtomicBool::new(false),
+            motion_stop: Mutex::default(),
+            motion_region: Mutex::default(),
             tx,
         });
         if let Some(old) = self.cameras.write().unwrap().insert(id, h.clone()) {
@@ -392,6 +403,7 @@ impl Hub {
         }
         tokio::spawn(run_camera(self.clone(), h.clone(), rx));
         self.restart_tamper(&h);
+        self.restart_motion(&h);
         h
     }
 
@@ -438,6 +450,10 @@ impl Hub {
     pub fn camera_want(&self, id: &str, q: Quality) {
         let Some(h) = self.cameras.read().unwrap().get(id).cloned() else { return };
         h.want.lock().unwrap()[q as usize] = Some(Instant::now());
+        let by = crate::journal::current_actor();
+        if !by.is_empty() {
+            *h.want_by.lock().unwrap() = by;
+        }
         if h.state.read().unwrap().streaming != h.target() {
             h.wake.notify_one();
         }
@@ -555,12 +571,14 @@ impl Hub {
     /// intermédiaires. Lecture de la carte (non journalisée : c'est une consultation, pas une action).
     pub async fn camera_scan_day(&self, id: &str, date: NaiveDate, prev: Option<DayFootage>, progress: impl Fn(&DayFootage) + Send + Sync) -> Result<DayFootage> {
         let cfg = self.playback_config(id)?;
+        playback::ensure_sd_playback_supported(&cfg)?;
         Ok(playback::scan_day_detail(&cfg, date, prev.as_ref(), &progress).await)
     }
 
     /// Jours qui ont de la vidéo sur la carte (un sondage par jour). Lecture (non journalisée).
     pub async fn camera_recording_days(&self, id: &str, dates: Vec<NaiveDate>) -> Result<Vec<(NaiveDate, Option<bool>)>> {
         let cfg = self.playback_config(id)?;
+        playback::ensure_sd_playback_supported(&cfg)?;
         Ok(playback::scan_days(&cfg, &dates).await)
     }
 
@@ -576,6 +594,7 @@ impl Hub {
     pub fn camera_play_recording(self: &Arc<Self>, id: &str, start: DateTime<Local>, end: DateTime<Local>, origin: DateTime<Local>, source: Source) -> Result<()> {
         let h = self.camera_handle(id)?;
         let cfg = self.playback_config(id)?;
+        playback::ensure_sd_playback_supported(&cfg)?;
         if end <= start {
             bail!("période invalide");
         }
@@ -986,6 +1005,9 @@ impl Hub {
         self.stop_worker(id);
         if let Ok(h) = self.camera_handle(id) {
             if let Some(stop) = h.tamper_stop.lock().unwrap().take() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            if let Some(stop) = h.motion_stop.lock().unwrap().take() {
                 stop.store(true, Ordering::Relaxed);
             }
         }
@@ -1674,18 +1696,65 @@ impl Hub {
         self.with_tapo(id, |c| c.sd_card()).await
     }
 
-    /// Index des enregistrements d'un jour sur la carte SD d'une Tapo (bornes locales). La lecture
-    /// et l'export de ces séquences passent par le flux propriétaire de la caméra, que HomeSmart
-    /// ne sait pas ouvrir : seule la liste est disponible.
-    pub async fn camera_tapo_recordings(&self, id: &str, date: NaiveDate) -> Result<Vec<(DateTime<Local>, DateTime<Local>)>> {
-        let clips = self.with_tapo(id, move |c| c.recordings(date)).await?;
-        Ok(clips
-            .into_iter()
-            .filter_map(|(a, b)| Some((DateTime::from_timestamp(a, 0)?.with_timezone(&Local), DateTime::from_timestamp(b, 0)?.with_timezone(&Local))))
-            .collect())
+    /// Les archives SD Tapo ne sont pas accessibles avec le compte caméra local.
+    pub async fn camera_tapo_recordings(&self, _id: &str, _date: NaiveDate) -> Result<Vec<(DateTime<Local>, DateTime<Local>)>> {
+        bail!("lecture des archives SD Tapo indisponible avec le seul compte local de la caméra : RTSP/ONVIF permettent le direct, mais n'exposent pas les enregistrements")
     }
 
     // ---- Détection de sabotage -----------------------------------------------------------------
+
+    pub fn camera_motion(&self, id: &str) -> Option<camera::MotionConfig> {
+        self.camera_config(id).map(|c| c.motion)
+    }
+
+    /// Zone en mouvement à l'instant (moins d'une seconde), pour la dessiner sur la vidéo.
+    pub fn camera_motion_region(&self, id: &str) -> Option<crate::vision::geom::BBox> {
+        let h = self.camera_handle(id).ok()?;
+        let r = *h.motion_region.lock().unwrap();
+        r.filter(|(_, t)| t.elapsed() < Duration::from_secs(1)).map(|(b, _)| b)
+    }
+
+    /// Détection du mouvement (sans IA) et suivi par la caméra motorisée.
+    pub fn set_camera_motion(self: &Arc<Self>, id: &str, m: camera::MotionConfig, source: Source) -> Result<()> {
+        let h = self.camera_handle(id)?;
+        let before = h.cfg.read().unwrap().motion;
+        if before == m {
+            return Ok(());
+        }
+        h.cfg.write().unwrap().motion = m;
+        let onoff = |b: bool| if b { "activé" } else { "coupé" };
+        let mut parts = Vec::new();
+        if m.detect != before.detect {
+            parts.push(format!("détection {}", if m.detect { "activée" } else { "coupée" }));
+        }
+        if m.follow != before.follow {
+            parts.push(format!("suivi par la caméra {}", onoff(m.follow)));
+        }
+        self.log(Level::Info, source, id, format!("Mouvement (sans IA) : {}", parts.join(", ")));
+        self.persist_cameras();
+        self.restart_motion(&h);
+        self.emit(Event::Cameras);
+        Ok(())
+    }
+
+    /// (Re)démarre la détection du mouvement d'une caméra selon ses réglages.
+    pub(super) fn restart_motion(self: &Arc<Self>, h: &Arc<CameraHandle>) {
+        if let Some(stop) = h.motion_stop.lock().unwrap().take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        *h.motion_region.lock().unwrap() = None;
+        let m = h.cfg.read().unwrap().motion;
+        let was = h.motion_want.swap(m.any(), Ordering::Relaxed);
+        if m.any() != was {
+            let _ = h.tx.try_send(CamCmd::Restart);
+        }
+        if !m.any() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        *h.motion_stop.lock().unwrap() = Some(stop.clone());
+        tokio::spawn(motion_monitor(self.clone(), h.clone(), stop, m));
+    }
 
     pub fn camera_tamper(&self, id: &str) -> Option<camera::TamperConfig> {
         self.camera_config(id).map(|c| c.tamper)
@@ -1958,6 +2027,75 @@ async fn tamper_image_monitor(hub: Arc<Hub>, h: Arc<CameraHandle>, stop: Arc<Ato
     }
 }
 
+/// Suivi du mouvement par une caméra motorisée : vitesse d'orientation, glissement de l'image à la
+/// vitesse 1 (largeurs d'image par seconde, Imou Ranger 2C), zone morte autour du centre, et pause
+/// après une orientation commandée à la main.
+const MOTION_SPEED: f32 = 0.3;
+const MOTION_PAN_RATE: f32 = 0.9;
+const MOTION_DEAD_ZONE: f32 = 0.15;
+const MOTION_MANUAL_PAUSE: Duration = Duration::from_secs(10);
+
+/// Détection du mouvement, sans IA : cinq images par seconde du flux fluide (gardé ouvert par
+/// `motion_want`). Début et fin de chaque mouvement au journal ; si demandé, la caméra motorisée
+/// tourne vers la zone en mouvement par un mouvement chronométré, puis le fond est réappris.
+async fn motion_monitor(hub: Arc<Hub>, h: Arc<CameraHandle>, stop: Arc<AtomicBool>, m: camera::MotionConfig) {
+    use crate::vision::motion::{MotionDetector, MotionEvent, MotionSettings};
+    let id = h.id();
+    let mut d = MotionDetector::new(MotionSettings::default());
+    let t0 = Instant::now();
+    let mut last_frame: Option<Arc<Frame>> = None;
+    let mut last_manual = *h.manual_move.lock().unwrap();
+    while !stop.load(Ordering::Relaxed) {
+        sleep(Duration::from_millis(200)).await;
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let now = t0.elapsed().as_secs_f64();
+        // Caméra orientée à la main : tout le décor a glissé, le fond est à réapprendre.
+        let manual = *h.manual_move.lock().unwrap();
+        if manual != last_manual {
+            last_manual = manual;
+            d.moved(now);
+        }
+        let Some(frame) = h.frame.lock().unwrap().clone() else { continue };
+        if last_frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, &frame)) {
+            continue;
+        }
+        last_frame = Some(frame.clone());
+        let events = d.update(now, &frame);
+        *h.motion_region.lock().unwrap() = d.region.map(|b| (b, Instant::now()));
+        for e in events {
+            if !m.detect {
+                continue;
+            }
+            match e {
+                MotionEvent::Started { .. } => hub.log_keyed(Level::Info, Source::Vision, &id, &format!("cam:{id}:motion"), "Mouvement détecté"),
+                MotionEvent::Ended { duration } => hub.log_keyed(Level::Info, Source::Vision, &id, &format!("cam:{id}:motion"), format!("Mouvement terminé (pendant {})", crate::kinds::fmt_secs(duration.round().max(1.0) as u64))),
+            }
+            hub.emit(Event::Cameras);
+        }
+        // Suivi : la zone en mouvement est loin du centre, la caméra est orientable et personne ne
+        // la pilote à la main depuis un moment.
+        let Some(region) = d.region.filter(|_| m.follow && d.active()) else { continue };
+        let ptz = h.state.read().unwrap().ptz == Some(true);
+        let manual_recently = manual.is_some_and(|t| t.elapsed() < MOTION_MANUAL_PAUSE);
+        let dx = region.center().x - 0.5;
+        if !ptz || manual_recently || dx.abs() < MOTION_DEAD_ZONE {
+            continue;
+        }
+        let pan = dx.signum() * MOTION_SPEED;
+        let secs = (dx.abs() / (MOTION_PAN_RATE * MOTION_SPEED)).clamp(0.2, 2.0);
+        if hub.camera_move(&id, pan, 0.0, Source::Vision).await.is_ok() {
+            sleep(Duration::from_secs_f32(secs)).await;
+            let _ = hub.camera_stop(&id, Source::Vision).await;
+        }
+        // Le décor a glissé : on réapprend le fond une fois la caméra arrêtée.
+        d.moved(t0.elapsed().as_secs_f64());
+        *h.motion_region.lock().unwrap() = None;
+    }
+    *h.motion_region.lock().unwrap() = None;
+}
+
 /// Surveillance du sabotage par les alertes de la caméra (ONVIF) : abonnement aux événements et
 /// attente en boucle. L'abonnement est renouvelé avant son échéance ; une coupure est retentée.
 async fn tamper_events_monitor(hub: Arc<Hub>, h: Arc<CameraHandle>, stop: Arc<AtomicBool>) {
@@ -2067,7 +2205,9 @@ async fn run_camera(hub: Arc<Hub>, h: Arc<CameraHandle>, mut rx: mpsc::Receiver<
         } else {
             (Source::System, "Flux ouvert pour l'analyse IA", "Flux de l'analyse IA fermé")
         };
-        hub.log_keyed(Level::Info, who, &id, &key, format!("{opened_msg} (flux {})", q.label()));
+        // Auteur de l'ouverture : celui qui regarde (client du serveur), noté avec elle.
+        let by = if who == Source::User { h.want_by.lock().unwrap().clone() } else { String::new() };
+        crate::journal::ACTOR.sync_scope(by.clone(), || hub.log_keyed(Level::Info, who, &id, &key, format!("{opened_msg} (flux {})", q.label())));
 
         let sink: stream::FrameSink = {
             let (h, hub) = (h.clone(), hub.clone());
@@ -2119,14 +2259,14 @@ async fn run_camera(hub: Arc<Hub>, h: Arc<CameraHandle>, mut rx: mpsc::Receiver<
             cmd = rx.recv() => match cmd {
                 Some(CamCmd::Restart) => None,
                 Some(CamCmd::Shutdown) | None => {
-                    hub.log(Level::Info, who, &id, format!("{closed_msg} (flux {}, {})", q.label(), kinds::fmt_secs(opened.elapsed().as_secs())));
+                    crate::journal::ACTOR.sync_scope(by.clone(), || hub.log(Level::Info, who, &id, format!("{closed_msg} (flux {}, {})", q.label(), kinds::fmt_secs(opened.elapsed().as_secs()))));
                     return;
                 }
             },
         };
         h.state.write().unwrap().streaming = None;
         let had_frames = h.got_frame.load(Ordering::Relaxed);
-        hub.log(Level::Info, who, &id, format!("{closed_msg} (flux {}, {})", q.label(), kinds::fmt_secs(opened.elapsed().as_secs())));
+        crate::journal::ACTOR.sync_scope(by.clone(), || hub.log(Level::Info, who, &id, format!("{closed_msg} (flux {}, {})", q.label(), kinds::fmt_secs(opened.elapsed().as_secs()))));
         if had_frames {
             backoff = Duration::from_secs(2);
             last_error = None;

@@ -1196,7 +1196,8 @@ impl App {
         widgets::section_title(ui, "Son", None);
         self.enhance_toggle(ui);
         ui.add_space(12.0);
-        // Détection de sabotage (toutes les caméras) et réglages Tapo (alarme, suivi, carte SD).
+        // Mouvement (sans IA), détection de sabotage (toutes les caméras) et réglages Tapo.
+        self.motion_section(ui, c);
         self.protect_section(ui, c);
         if c.brand == Brand::Tapo {
             self.tapo_section(ui, c);

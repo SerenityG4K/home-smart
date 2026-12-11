@@ -559,7 +559,7 @@ pub struct DeviceInfo {
 }
 
 /// Alarme de la caméra : sirène (son) et lumière, déclenchées par sa propre détection.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AlarmConfig {
     /// Alarme déclenchée par la détection de la caméra.
     pub enabled: bool,
@@ -607,7 +607,7 @@ pub struct VideoQuality {
     pub smart_codec: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SdCard {
     /// « normal », « unformatted », « offline »…
     pub status: String,

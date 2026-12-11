@@ -150,3 +150,69 @@ pub fn seed_schedules(hub: &Hub) {
     };
     let _ = hub.add_scenario(s, crate::hub::Source::User);
 }
+
+/// Panne simulée demandée par le client de démonstration (page Problèmes, « Simuler une panne ») :
+/// ce qui arrive aux vraies prises, la détection restant celle de tous les jours.
+pub fn action(hub: &std::sync::Arc<crate::hub::Hub>, what: &str) -> anyhow::Result<()> {
+    use crate::hub::Source;
+    let by_name = |n: &str| hub.list().into_iter().find(|d| d.name == n).map(|d| d.id);
+    let plug = |n: &str| by_name(n).and_then(|id| sim::control(&id).map(|c| (id, c))).ok_or_else(|| anyhow::anyhow!("« {n} » simulée introuvable"));
+    let (name, arg) = what.split_once(':').unwrap_or((what, ""));
+    match name {
+        "tv_button" => plug("Prise TV")?.1.press_button(),
+        "tv_power_cut" => {
+            let (_, c) = plug("Prise TV")?;
+            let mut m = serde_json::Map::new();
+            m.insert("38".into(), json!("power_off"));
+            c.set(m);
+            tokio::spawn(async move { c.power_cut(8.0).await });
+        }
+        "tv_undervoltage" => {
+            let (_, c) = plug("Prise TV")?;
+            c.set_fault(1 << 4);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                c.set_fault(0);
+            });
+        }
+        "tv_voltage_dip" => {
+            let (_, c) = plug("Prise TV")?;
+            c.set_voltage(185.0);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                c.set_voltage(230.0);
+            });
+        }
+        "heater_button" => plug("Chauffage")?.1.press_button(),
+        "heater_weak" => {
+            let (id, c) = plug("Chauffage")?;
+            c.set_load(25.0);
+            let hub = hub.clone();
+            tokio::spawn(async move {
+                let _ = hub.power(&id, true, None, Source::User).await;
+                tokio::time::sleep(Duration::from_secs(90)).await;
+                c.set_load(1520.0);
+            });
+        }
+        "camera_down" => {
+            let state = hub.cameras().into_iter().find(|c| c.name == "Salon").and_then(|c| crate::camera::sim::by_port(c.rtsp_port)).ok_or_else(|| anyhow::anyhow!("caméra Salon simulée introuvable"))?;
+            state.down.store(true, std::sync::atomic::Ordering::Relaxed);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(40)).await;
+                state.down.store(false, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+        "vacuum_brush" | "vacuum_stuck" => {
+            let robot = crate::vacuum::sim::robot(arg).ok_or_else(|| anyhow::anyhow!("aspirateur simulé {arg} introuvable"))?;
+            let kind = if name == "vacuum_brush" { crate::vacuum::ErrorKind::MainBrush } else { crate::vacuum::ErrorKind::Stuck };
+            robot.lock().unwrap().set_error(Some(kind));
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(40)).await;
+                robot.lock().unwrap().set_error(None);
+            });
+        }
+        "host_shutdown" => hub.demo_host_shutdown(),
+        _ => anyhow::bail!("action de démonstration inconnue : {what}"),
+    }
+    Ok(())
+}

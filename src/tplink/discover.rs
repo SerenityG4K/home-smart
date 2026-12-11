@@ -7,7 +7,7 @@
 //! - UDP 9999 (anciennes Kasa) : `get_sysinfo` chiffré par XOR (`kasa`).
 
 use super::kasa;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -22,7 +22,7 @@ pub const TDP_PORT: u16 = 20002;
 const RSA_KEY: &str = "-----BEGIN PUBLIC KEY-----\nMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDM+uRjTXjXcY2BOJ9x6NVgfy63\nPk3w3u1svz9BbPI9xh0bhKvvjfMngfoOmdMg4sOZCqPIAEAfUZnnxQNYSrbdET4p\nm8msd1BAznpa+/UP8+e8UT9+P3P2OXy99ystsBf0sOayvAGTv7+LliUWoxrvf7LC\n3N18q//VM//i2bsSnQIDAQAB\n-----END PUBLIC KEY-----\n";
 
 /// Sorte d'appareil TP-Link.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Default, Deserialize)]
 pub enum TpKind {
     Plug,
     Strip,
@@ -69,7 +69,7 @@ impl TpKind {
 }
 
 /// Gamme : Tapo (application Tapo) ou Kasa.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Default, Deserialize)]
 pub enum Family {
     #[default]
     Tapo,
@@ -77,7 +77,7 @@ pub enum Family {
 }
 
 /// Appareil TP-Link trouvé sur le réseau.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Found {
     pub ip: String,
     pub family: Family,
