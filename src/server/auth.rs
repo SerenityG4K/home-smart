@@ -296,6 +296,10 @@ impl Auth {
     /// Connexion par mot de passe.
     pub async fn login(&self, user: &str, password: &str, from: &Origin, remember: bool, web: bool) -> std::result::Result<Granted, Denied> {
         let user = user.trim();
+        // Avant tout (même le freinage, qui garde le nom) : rien de démesuré n'est retenu.
+        if password.len() > 1024 || user.len() > 64 {
+            return Err(Denied::new("identifiant ou mot de passe trop long"));
+        }
         let rec = |ev: ConnEvent| from.record(ev).user(user);
         let account = self.store.lock().unwrap().accounts.iter().find(|a| a.name.eq_ignore_ascii_case(user)).cloned();
         // L'essai est compté dès maintenant, dans le même verrou que la vérification : des essais
@@ -308,9 +312,6 @@ impl Auth {
                 return Err(d);
             }
         };
-        if password.len() > 1024 || user.len() > 64 {
-            return Err(Denied::new("identifiant ou mot de passe trop long"));
-        }
         // Compte inconnu : on vérifie quand même un mot de passe (même durée de réponse).
         let hash = account.as_ref().map(|a| a.hash.clone()).unwrap_or_else(|| DUMMY.get_or_init(|| hash_password(&self.params, "inconnu-inconnu").unwrap_or_default()).clone());
         let ok = {
@@ -626,6 +627,12 @@ impl Failures {
     }
 }
 
+/// Nom d'un compte tel que le freinage le retient : en minuscules, 64 caractères au plus (un nom
+/// démesuré ne remplit pas la mémoire, même si un appelant oubliait de le refuser avant).
+fn user_key(user: &str) -> String {
+    user.to_lowercase().chars().take(64).collect()
+}
+
 /// Entrée suivie pour `key`. Table pleine : d'abord les entrées sans échec récent sont oubliées,
 /// puis, s'il le faut, la plus ancienne (une adresse bloquée en dernier), jamais le nom d'un compte
 /// qui existe. Jamais toute la table : des milliers de noms inventés n'effacent pas le freinage
@@ -657,7 +664,7 @@ impl Throttle {
             }
         }
         if !user.is_empty() {
-            if let Some(f) = self.by_user.get_mut(&user.to_lowercase()) {
+            if let Some(f) = self.by_user.get_mut(&user_key(user)) {
                 f.prune(now);
                 if let Some(left) = f.wait(now, MAX_DELAY_USER) {
                     return Err(Denied { reason: format!("trop d'essais ratés sur ce compte : réessaie dans {} s", left.as_secs().max(1)), retry_after: Some(left) });
@@ -685,7 +692,7 @@ impl Throttle {
             f.blocked_until = Some(now + BLOCK_FOR);
         }
         if !user.is_empty() {
-            let u = tracked(&mut self.by_user, user.to_lowercase(), now);
+            let u = tracked(&mut self.by_user, user_key(user), now);
             u.prune(now);
             u.recent.push_back(now);
             u.known |= known;
@@ -695,7 +702,7 @@ impl Throttle {
 
     fn success(&mut self, ip: IpAddr, user: &str) {
         self.by_ip.remove(&ip);
-        self.by_user.remove(&user.to_lowercase());
+        self.by_user.remove(&user_key(user));
     }
 }
 
@@ -886,6 +893,20 @@ mod tests {
         assert!(t.by_user.len() <= MAX_TRACKED);
         let fresh: IpAddr = "203.0.113.200".parse().unwrap();
         assert!(t.check(fresh, "admin", later).is_err(), "le compte reste freiné");
+        // Un nom démesuré n'est retenu que sur 64 caractères.
+        t.fail(fresh, &"x".repeat(100_000), false, later);
+        assert!(t.by_user.keys().all(|k| k.chars().count() <= 64));
+    }
+
+    /// Un nom démesuré est refusé avant tout, sans être retenu par le freinage.
+    #[tokio::test]
+    async fn oversized_name_is_refused_before_throttling() {
+        let dir = temp("oversized");
+        let (auth, _, _) = open(&dir);
+        let d = auth.login(&"y".repeat(10_000), "x", &lan("robot"), false, false).await.unwrap_err();
+        assert!(d.reason.contains("trop long"), "{d}");
+        assert!(auth.throttle.lock().unwrap().by_user.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
