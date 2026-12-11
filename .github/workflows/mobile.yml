@@ -21,7 +21,7 @@ jobs:
   ios:
     name: iPhone (simulateur)
     runs-on: macos-latest
-    timeout-minutes: 75
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -50,6 +50,7 @@ jobs:
 
       - name: Parcours sur un iPhone simulé, avec captures
         working-directory: mobile
+        timeout-minutes: 50
         env:
           HOMESMART_SHOTS: ${{ runner.temp }}/screenshots
         run: |
@@ -67,8 +68,29 @@ jobs:
           xcrun simctl boot "$UDID"
           xcrun simctl bootstatus "$UDID" -b
           echo "$UDID" > "$RUNNER_TEMP/simulator"
-          flutter drive -d "$UDID" --keep-app-running --driver test_driver/integration_test.dart --target integration_test/app_test.dart \
-            --dart-define=HOMESMART_TEST_SERVER="$HOMESMART_TEST_SERVER"
+          # Il arrive que l'outil Flutter ne trouve jamais l'app lancée sur le simulateur (écran
+          # blanc, attente sans fin) : chaque essai est coupé au bout de 15 min (SIGALRM, code 142)
+          # et relancé, 3 fois au plus. Un vrai échec du parcours n'est pas relancé. L'app part
+          # d'un profil vide à chaque essai (MemoryProfileStore).
+          for attempt in 1 2 3; do
+            echo "::group::essai $attempt"
+            set +e
+            perl -e 'alarm shift; exec @ARGV' 900 \
+              flutter drive -d "$UDID" --keep-app-running --driver test_driver/integration_test.dart --target integration_test/app_test.dart \
+                --dart-define=HOMESMART_TEST_SERVER="$HOMESMART_TEST_SERVER"
+            rc=$?
+            set -e
+            echo "::endgroup::"
+            [ "$rc" -eq 0 ] && exit 0
+            if [ "$rc" -ne 142 ]; then
+              echo "parcours en échec (code $rc)"
+              exit "$rc"
+            fi
+            echo "::warning::essai $attempt : l'app n'a pas répondu en 15 min, nouvel essai"
+            xcrun simctl terminate "$UDID" io.github.serenityg4k.homesmartMobile || true
+            pkill -f "flutter_tools" || true
+          done
+          exit 1
 
       - name: Capture du simulateur à la fin (diagnostic)
         if: always()
