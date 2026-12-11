@@ -1,0 +1,831 @@
+/// Client du serveur HomeSmart : connexion, session, appels, lectures groupées (avec empreinte),
+/// journal, images et son des caméras, téléchargements, reconnexion par jeton.
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+
+import 'connection.dart';
+import 'models.dart';
+import 'profile.dart';
+import 'protocol.dart';
+
+/// Étape du lien avec le serveur.
+enum LinkPhase {
+  /// Pas de session : écran de connexion.
+  loggedOut,
+  connecting,
+  online,
+
+  /// Session gardée, serveur injoignable : on réessaie.
+  offline,
+
+  /// Certificat inconnu : empreinte à comparer.
+  untrusted,
+
+  /// Certificat différent de celui retenu.
+  changed,
+
+  /// Identifiants refusés, trop d'essais…
+  denied,
+}
+
+@immutable
+class LinkState {
+  const LinkState(this.phase, {this.reason, this.fingerprint, this.expected, this.retryAfterS});
+  final LinkPhase phase;
+  final String? reason;
+
+  /// Empreinte vue (inconnue ou différente).
+  final String? fingerprint;
+
+  /// Empreinte retenue (certificat changé).
+  final String? expected;
+  final int? retryAfterS;
+}
+
+/// Appel refusé ou échoué (message du serveur, en français).
+class CallError implements Exception {
+  CallError(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+class _Pending {
+  _Pending(this.completer, this.timer);
+  final Completer<Object?> completer;
+  final Timer timer;
+}
+
+class _Download {
+  _Download(this.file, this.path);
+  final RandomAccessFile file;
+  final File path;
+  int? size;
+  int received = 0;
+  final Completer<File> done = Completer<File>();
+}
+
+class HomeSmartClient extends ChangeNotifier {
+  HomeSmartClient({required this.store, required this.clientName, this.pollEvery = const Duration(seconds: 1)});
+
+  final ProfileStore store;
+
+  /// Nom présenté au serveur, noté au journal avec chaque action : « HomeSmart Mobile (…) ».
+  final String clientName;
+  final Duration pollEvery;
+
+  Profile profile = Profile();
+  LinkState state = const LinkState(LinkPhase.loggedOut);
+  Welcome? welcome;
+
+  List<DeviceBrief> devices = const [];
+  List<CameraInfo> cameras = const [];
+  bool devicesLoaded = false;
+  bool camerasLoaded = false;
+
+  /// Journal, le plus récent d'abord (500 entrées au plus).
+  final List<JournalEntry> journal = [];
+  int journalLastId = 0;
+  bool journalLoaded = false;
+
+  /// Dernière entrée vue dans l'onglet Journal (alertes non lues : au-delà).
+  int alertsSeen = 0;
+
+  String? _password;
+  bool _remember = true;
+  String? _token;
+  WebSocket? _ws;
+  StreamSubscription<dynamic>? _sub;
+  bool _paused = false;
+  bool _disposed = false;
+  int _nextId = 1;
+  int _generation = 0;
+  final Map<int, _Pending> _pending = {};
+  final Map<int, _Download> _downloads = {};
+  final Map<String, int> _hashes = {};
+  Timer? _poll;
+  Timer? _retry;
+  Timer? _soon;
+  Duration _backoff = const Duration(milliseconds: 500);
+  bool _polling = false;
+  bool _pollAgain = false;
+  bool _syncing = false;
+  bool _syncAgain = false;
+  final Map<String, List<WatchCam>> _watchers = {};
+  List<WatchCam> _watch = const [];
+  final _frames = StreamController<CameraFrame>.broadcast();
+  final _audio = StreamController<AudioChunk>.broadcast();
+
+  Stream<CameraFrame> get frames => _frames.stream;
+  Stream<AudioChunk> get audio => _audio.stream;
+
+  Endpoint? get endpoint {
+    try {
+      return Endpoint.parse(profile.server);
+    } on EndpointError {
+      return null;
+    }
+  }
+
+  /// Empreinte retenue pour le serveur actuel.
+  String? get pin {
+    final ep = endpoint;
+    return ep == null ? null : profile.pins[ep.key];
+  }
+
+  /// Une session existe (ouverte, ou gardée et en cours de reprise).
+  bool get hasSession => welcome != null || (_token != null && state.phase != LinkPhase.loggedOut);
+
+  bool get online => state.phase == LinkPhase.online;
+
+  bool can(String perm) => welcome?.can(perm) ?? false;
+
+  int get unreadAlerts => journal.where((e) => e.important && e.id > alertsSeen).length;
+
+  // ---- Session -----------------------------------------------------------------------------
+
+  Future<void> start() async {
+    profile = await store.load();
+    _token = await store.loadToken();
+    if (_token != null && endpoint != null) {
+      _connect();
+    } else {
+      _token = null;
+      _notify();
+    }
+  }
+
+  /// Connexion par identifiant et mot de passe. Lance `EndpointError` si l'adresse est refusée.
+  Future<void> login({required String server, required String user, required String password, required bool remember}) async {
+    final ep = Endpoint.parse(server);
+    profile
+      ..server = ep.display
+      ..user = user.trim()
+      ..remember = remember;
+    await store.save(profile);
+    _password = password;
+    _remember = remember;
+    _token = null;
+    _connect();
+  }
+
+  /// Accepte le certificat vu, après comparaison de son empreinte avec celle du serveur.
+  Future<void> trust(String fingerprint) async {
+    final ep = endpoint;
+    if (ep == null) {
+      return;
+    }
+    profile.pins[ep.key] = fingerprint;
+    await store.save(profile);
+    _connect();
+  }
+
+  /// Abandonne la connexion en cours : retour à l'écran de connexion.
+  void cancel() {
+    _password = null;
+    _retry?.cancel();
+    _closeSocket();
+    if (welcome == null) {
+      _token = null;
+    }
+    _setState(const LinkState(LinkPhase.loggedOut));
+  }
+
+  /// Ferme la session : le jeton est révoqué sur le serveur.
+  Future<void> logout() async {
+    if (online) {
+      _sendJson(ClientMsg.logout());
+    }
+    await _endSession(null);
+  }
+
+  /// L'app passe en arrière-plan : la connexion est fermée (batterie), reprise au retour.
+  void pause() {
+    // Sans jeton (connexion par mot de passe en cours, écran de connexion) : rien à reprendre.
+    if (_paused || _token == null) {
+      return;
+    }
+    _paused = true;
+    _retry?.cancel();
+    if (_ws != null || state.phase == LinkPhase.connecting || state.phase == LinkPhase.offline) {
+      _closeSocket();
+      _setState(const LinkState(LinkPhase.offline, reason: 'en pause'));
+    }
+  }
+
+  void resume() {
+    if (!_paused) {
+      return;
+    }
+    _paused = false;
+    if (_token != null && const [LinkPhase.offline, LinkPhase.connecting].contains(state.phase)) {
+      _connect();
+    }
+  }
+
+  Future<void> _endSession(String? reason) async {
+    _retry?.cancel();
+    _closeSocket();
+    _password = null;
+    _token = null;
+    welcome = null;
+    devices = const [];
+    cameras = const [];
+    devicesLoaded = false;
+    camerasLoaded = false;
+    journal.clear();
+    journalLoaded = false;
+    journalLastId = 0;
+    _hashes.clear();
+    await store.saveToken('');
+    _setState(LinkState(LinkPhase.loggedOut, reason: reason));
+  }
+
+  void _connect() {
+    final ep = endpoint;
+    if (ep == null) {
+      _setState(const LinkState(LinkPhase.loggedOut, reason: 'Adresse du serveur invalide'));
+      return;
+    }
+    final password = _password;
+    final token = _token;
+    if (password == null && token == null) {
+      _setState(const LinkState(LinkPhase.loggedOut));
+      return;
+    }
+    _retry?.cancel();
+    _closeSocket();
+    final gen = _generation;
+    if (state.phase != LinkPhase.offline) {
+      _setState(const LinkState(LinkPhase.connecting));
+    }
+    () async {
+      try {
+        final (ws, _) = await openSocket(ep, pin);
+        if (gen != _generation || _disposed) {
+          await ws.close();
+          return;
+        }
+        _ws = ws;
+        final first = Completer<Map<String, Object?>>();
+        _sub = ws.listen(
+          (data) => _onData(gen, data, first),
+          onDone: () => _onClosed(gen, first, ws.closeReason),
+          onError: (Object e) => _onClosed(gen, first, '$e'),
+          cancelOnError: true,
+        );
+        _sendJson(password != null
+            ? ClientMsg.login(profile.user, password, clientName, _remember)
+            : ClientMsg.resume(token!, clientName));
+        final msg = await first.future.timeout(const Duration(seconds: 20));
+        if (gen != _generation) {
+          return;
+        }
+        switch (msg['t']) {
+          case 'welcome':
+            await _onWelcome(Welcome.fromJson(msg), loggedIn: password != null);
+          case 'denied':
+            final reason = msg['reason'] is String ? msg['reason'] as String : 'Accès refusé';
+            final retry = msg['retry_after_s'] is num ? (msg['retry_after_s'] as num).toInt() : null;
+            _closeSocket();
+            if (password == null) {
+              // Jeton refusé (expiré, révoqué) : nouvelle connexion par mot de passe.
+              await _endSession(reason);
+            } else {
+              _password = null;
+              _setState(LinkState(LinkPhase.denied, reason: reason, retryAfterS: retry));
+            }
+          default:
+            throw const NetworkFailure('réponse inattendue du serveur');
+        }
+      } on UntrustedFailure catch (f) {
+        if (gen == _generation) {
+          _setState(LinkState(LinkPhase.untrusted, fingerprint: f.fingerprint));
+        }
+      } on ChangedFailure catch (f) {
+        if (gen == _generation) {
+          _setState(LinkState(LinkPhase.changed, fingerprint: f.seen, expected: f.expected));
+        }
+      } catch (e) {
+        if (gen != _generation) {
+          return;
+        }
+        final reason = e is TimeoutException ? 'pas de réponse du serveur' : '$e';
+        _closeSocket();
+        if (_token != null) {
+          _setState(LinkState(LinkPhase.offline, reason: reason));
+          _scheduleRetry();
+        } else {
+          _password = null;
+          _setState(LinkState(LinkPhase.loggedOut, reason: 'Serveur injoignable : $reason'));
+        }
+      }
+    }();
+  }
+
+  Future<void> _onWelcome(Welcome w, {required bool loggedIn}) async {
+    welcome = w;
+    _token = w.token;
+    _password = null;
+    _backoff = const Duration(milliseconds: 500);
+    _hashes.clear();
+    if (loggedIn) {
+      await store.saveToken(_remember ? w.token : '');
+    }
+    _setState(const LinkState(LinkPhase.online));
+    if (_watch.isNotEmpty) {
+      _sendJson(ClientMsg.watch(_watch));
+    }
+    _poll?.cancel();
+    _poll = Timer.periodic(pollEvery, (_) => refresh());
+    unawaited(refresh());
+    unawaited(syncJournal());
+  }
+
+  void _scheduleRetry() {
+    _retry?.cancel();
+    if (_paused || _disposed) {
+      return;
+    }
+    _retry = Timer(_backoff, _connect);
+    final next = _backoff * 2;
+    _backoff = next > const Duration(seconds: 8) ? const Duration(seconds: 8) : next;
+  }
+
+  void _closeSocket() {
+    _generation++;
+    _poll?.cancel();
+    _soon?.cancel();
+    _soon = null;
+    unawaited(_sub?.cancel());
+    _sub = null;
+    unawaited(_ws?.close());
+    _ws = null;
+    _failInFlight('connexion au serveur fermée');
+  }
+
+  void _failInFlight(String why) {
+    for (final p in _pending.values) {
+      p.timer.cancel();
+      if (!p.completer.isCompleted) {
+        p.completer.completeError(CallError(why));
+      }
+    }
+    _pending.clear();
+    for (final d in _downloads.values) {
+      try {
+        d.file.closeSync();
+      } catch (_) {}
+      if (!d.done.isCompleted) {
+        d.done.completeError(CallError(why));
+      }
+    }
+    _downloads.clear();
+    _polling = false;
+    _syncing = false;
+  }
+
+  void _onClosed(int gen, Completer<Map<String, Object?>> first, String? why) {
+    if (gen != _generation) {
+      return;
+    }
+    if (!first.isCompleted) {
+      first.completeError(NetworkFailure(why?.isNotEmpty == true ? why! : 'connexion fermée par le serveur'));
+      return;
+    }
+    _closeSocket();
+    if (_token != null && !_paused) {
+      _setState(LinkState(LinkPhase.offline, reason: why?.isNotEmpty == true ? why : 'connexion perdue'));
+      _scheduleRetry();
+    }
+  }
+
+  // ---- Réception ---------------------------------------------------------------------------
+
+  void _onData(int gen, Object? data, Completer<Map<String, Object?>> first) {
+    if (gen != _generation) {
+      return;
+    }
+    if (data is String) {
+      final Map<String, Object?> msg;
+      try {
+        msg = (jsonDecode(data) as Map).cast<String, Object?>();
+      } catch (_) {
+        return;
+      }
+      if (!first.isCompleted) {
+        first.complete(msg);
+        return;
+      }
+      _onMessage(msg);
+    } else if (data is List<int>) {
+      final b = data is Uint8List ? data : Uint8List.fromList(data);
+      if (b.isEmpty) {
+        return;
+      }
+      switch (b[0]) {
+        case BinaryKind.liveFrame || BinaryKind.playbackFrame:
+          final f = CameraFrame.parse(b);
+          if (f != null) {
+            _frames.add(f);
+          }
+        case BinaryKind.liveAudio || BinaryKind.playbackAudio:
+          final a = AudioChunk.parse(b);
+          if (a != null) {
+            _audio.add(a);
+          }
+        case BinaryKind.fileChunk:
+          final c = FileChunk.parse(b);
+          if (c != null) {
+            _onChunk(c);
+          }
+      }
+    }
+  }
+
+  void _onMessage(Map<String, Object?> msg) {
+    switch (msg['t']) {
+      case 'reply':
+        final p = _pending.remove(msg['id']);
+        if (p == null) {
+          return;
+        }
+        p.timer.cancel();
+        final err = msg['err'];
+        if (err is String) {
+          p.completer.completeError(CallError(err));
+        } else {
+          p.completer.complete(msg['ok']);
+        }
+      case 'values':
+        final p = _pending.remove(msg['id']);
+        p?.timer.cancel();
+        p?.completer.complete(msg['values']);
+      case 'event':
+        _onEvent(msg['event']);
+      case 'closed':
+        final reason = msg['reason'] is String ? msg['reason'] as String : 'Session terminée';
+        unawaited(_endSession(reason));
+    }
+  }
+
+  void _onEvent(Object? event) {
+    final String kind = switch (event) {
+      String s => s,
+      Map m when m.isNotEmpty => '${m.keys.first}',
+      _ => '',
+    };
+    switch (kind) {
+      case 'Device' || 'Removed' || 'Cameras':
+        _soon ??= Timer(const Duration(milliseconds: 150), () {
+          _soon = null;
+          unawaited(refresh());
+        });
+      case 'Alert':
+        unawaited(syncJournal());
+      case 'AlertsCleared':
+        journalLoaded = false;
+        unawaited(syncJournal());
+    }
+  }
+
+  // ---- Appels et lectures ------------------------------------------------------------------
+
+  void _sendJson(Map<String, Object?> msg) {
+    final ws = _ws;
+    if (ws != null) {
+      ws.add(jsonEncode(msg));
+    }
+  }
+
+  Future<Object?> _request(int id, Map<String, Object?> msg, Duration timeout) {
+    if (_ws == null || !online) {
+      return Future.error(CallError('Pas connecté au serveur'));
+    }
+    final c = Completer<Object?>();
+    _pending[id] = _Pending(
+      c,
+      Timer(timeout, () {
+        final p = _pending.remove(id);
+        if (p != null && !p.completer.isCompleted) {
+          p.completer.completeError(CallError('Pas de réponse du serveur'));
+        }
+      }),
+    );
+    _sendJson(msg);
+    return c.future;
+  }
+
+  /// Appel d'une méthode du serveur (droit vérifié là-bas, auteur noté au journal).
+  Future<Object?> call(String method, [List<Object?> args = const [], Duration timeout = const Duration(seconds: 20)]) {
+    final id = _nextId++;
+    return _request(id, ClientMsg.call(id, method, args), timeout);
+  }
+
+  /// Relit les appareils, les caméras et la session (seules les valeurs changées reviennent).
+  Future<void> refresh() async {
+    if (!online) {
+      return;
+    }
+    if (_polling) {
+      _pollAgain = true;
+      return;
+    }
+    _polling = true;
+    try {
+      final keys = [
+        for (final m in const ['devices_brief', 'cameras', 'session']) GetKey(m, const [], _hashes[m] ?? 0),
+      ];
+      final id = _nextId++;
+      final values = await _request(id, ClientMsg.get(id, keys), const Duration(seconds: 20));
+      var changed = false;
+      for (final v in values is List ? values : const []) {
+        if (v is! Map || v['index'] is! num) {
+          continue;
+        }
+        final key = keys[(v['index'] as num).toInt()].method;
+        final value = v['value'];
+        if (value is Map && value.containsKey('__error')) {
+          continue;
+        }
+        if (v['hash'] is num) {
+          _hashes[key] = (v['hash'] as num).toInt();
+        }
+        changed |= _apply(key, value);
+      }
+      if (changed) {
+        _notify();
+      }
+    } catch (_) {
+      // Connexion perdue : la reconnexion relira tout.
+    } finally {
+      _polling = false;
+      if (_pollAgain) {
+        _pollAgain = false;
+        unawaited(refresh());
+      }
+    }
+  }
+
+  bool _apply(String key, Object? value) {
+    switch (key) {
+      case 'devices_brief':
+        devices = [for (final d in value is List ? value : const []) if (d is Map) DeviceBrief.fromJson(d.cast<String, Object?>())];
+        devicesLoaded = true;
+        return true;
+      case 'cameras':
+        cameras = [for (final c in value is List ? value : const []) if (c is Map) CameraInfo.fromJson(c.cast<String, Object?>())];
+        camerasLoaded = true;
+        return true;
+      case 'session':
+        final w = welcome;
+        if (w == null || value is! Map) {
+          return false;
+        }
+        welcome = w.copyWith(
+          user: value['user'] is String ? value['user'] as String : null,
+          perms: value['perms'] is List ? [for (final p in value['perms'] as List) if (p is String) p] : null,
+          defaultCredentials: value['default_credentials'] is bool ? value['default_credentials'] as bool : null,
+        );
+        return true;
+    }
+    return false;
+  }
+
+  /// Recopie les nouvelles entrées du journal.
+  Future<void> syncJournal() async {
+    if (!online) {
+      return;
+    }
+    if (_syncing) {
+      _syncAgain = true;
+      return;
+    }
+    _syncing = true;
+    try {
+      final r = await call('journal_sync', [
+        {'after': journalLoaded ? journalLastId : 0, 'limit': 300},
+      ]);
+      if (r is! Map) {
+        return;
+      }
+      final d = JournalDelta.fromJson(r.cast<String, Object?>());
+      if (d.reset) {
+        journal
+          ..clear()
+          ..addAll(d.entries);
+        if (!journalLoaded) {
+          // Première copie : ce qu'elle contient est déjà connu (pas de rafale d'alertes).
+          alertsSeen = d.lastId;
+        }
+      } else {
+        final ids = {for (final e in d.entries) e.id};
+        journal.removeWhere((e) => ids.contains(e.id));
+        journal.addAll(d.entries);
+        journal.sort((a, b) => b.id.compareTo(a.id));
+        if (journal.length > 500) {
+          journal.removeRange(500, journal.length);
+        }
+      }
+      journalLastId = d.lastId;
+      journalLoaded = true;
+      _notify();
+    } catch (_) {
+      // Réessayé au prochain événement ou à la reconnexion.
+    } finally {
+      _syncing = false;
+      if (_syncAgain) {
+        _syncAgain = false;
+        unawaited(syncJournal());
+      }
+    }
+  }
+
+  /// L'onglet Journal est affiché : les alertes sont lues.
+  void markAlertsSeen() {
+    if (journalLastId > alertsSeen) {
+      alertsSeen = journalLastId;
+      _notify();
+    }
+  }
+
+  // ---- Appareils ---------------------------------------------------------------------------
+
+  Future<void> power(String id, bool on, String dp) async {
+    await call('power', [id, on, dp]);
+    _refreshSoon();
+  }
+
+  Future<void> setDps(String id, Map<String, Object?> dps) async {
+    await call('set_dps', [id, dps]);
+    _refreshSoon();
+  }
+
+  void _refreshSoon() {
+    _soon ??= Timer(const Duration(milliseconds: 150), () {
+      _soon = null;
+      unawaited(refresh());
+    });
+  }
+
+  // ---- Caméras -----------------------------------------------------------------------------
+
+  /// Caméras regardées par une partie de l'interface (`owner`) ; le serveur reçoit la réunion de
+  /// toutes les demandes (largeur la plus grande, HD si l'une la veut).
+  void setWatch(String owner, List<WatchCam> cams) {
+    if (cams.isEmpty) {
+      _watchers.remove(owner);
+    } else {
+      _watchers[owner] = cams;
+    }
+    final merged = <String, WatchCam>{};
+    for (final list in _watchers.values) {
+      for (final c in list) {
+        final prev = merged[c.id];
+        merged[c.id] = prev == null
+            ? c
+            : WatchCam(
+                c.id,
+                maxWidth: (prev.maxWidth == 0 || c.maxWidth == 0) ? 0 : (prev.maxWidth > c.maxWidth ? prev.maxWidth : c.maxWidth),
+                want: (prev.want == Quality.main || c.want == Quality.main) ? Quality.main : Quality.sub,
+              );
+      }
+    }
+    final next = merged.values.toList();
+    if (listEquals(next, _watch)) {
+      return;
+    }
+    _watch = List.unmodifiable(next);
+    if (online) {
+      _sendJson(ClientMsg.watch(_watch));
+    }
+  }
+
+  /// Image affichée : le serveur peut envoyer la suivante (le débit suit ce que l'app affiche).
+  void ackFrame(String cam, {bool playback = false}) {
+    if (online) {
+      _sendJson(ClientMsg.frameAck(cam, playback));
+    }
+  }
+
+  Future<void> cameraMove(String id, double pan, double tilt) => call('camera_move', [id, pan, tilt]);
+  Future<void> cameraStop(String id) => call('camera_stop', [id]);
+  Future<void> cameraHome(String id) => call('camera_home', [id]);
+  Future<void> cameraGotoPreset(String id, String token) => call('camera_goto_preset', [id, token]);
+
+  /// Son du direct (envoyé sur le canal tant qu'il est demandé).
+  Future<void> listen(String id, bool on) => call('listen', [id, false, on]);
+
+  /// Capture prise par le serveur, téléchargée dans `dir`.
+  Future<File> snapshot(String id, Directory dir) async {
+    final path = await call('camera_snapshot', [id], const Duration(seconds: 30));
+    if (path is! String) {
+      throw CallError('Capture impossible');
+    }
+    return download(path, dir);
+  }
+
+  // ---- Fichiers ----------------------------------------------------------------------------
+
+  /// Télécharge un fichier du serveur (dossiers d'export et de capture seulement).
+  Future<File> download(String serverPath, Directory dir) async {
+    final name = serverPath.split(RegExp(r'[\\/]')).last;
+    await dir.create(recursive: true);
+    var file = File('${dir.path}${Platform.pathSeparator}$name');
+    for (var n = 2; await file.exists(); n++) {
+      final dot = name.lastIndexOf('.');
+      final stem = dot > 0 ? name.substring(0, dot) : name;
+      final ext = dot > 0 ? name.substring(dot) : '';
+      file = File('${dir.path}${Platform.pathSeparator}$stem ($n)$ext');
+    }
+    final raf = await file.open(mode: FileMode.write);
+    // Le client choisit le numéro du transfert : ses morceaux peuvent arriver avant la réponse.
+    final transfer = _nextId++;
+    final dl = _Download(raf, file);
+    _downloads[transfer] = dl;
+    try {
+      final r = await call('download', [serverPath, transfer], const Duration(seconds: 60));
+      dl.size = r is Map && r['size'] is num ? (r['size'] as num).toInt() : 0;
+      _checkDownload(transfer);
+      return await dl.done.future.timeout(const Duration(minutes: 3));
+    } catch (e) {
+      _downloads.remove(transfer);
+      try {
+        raf.closeSync();
+      } catch (_) {}
+      if (await file.exists()) {
+        await file.delete();
+      }
+      rethrow;
+    }
+  }
+
+  void _onChunk(FileChunk c) {
+    final dl = _downloads[c.transfer];
+    if (dl == null) {
+      return;
+    }
+    try {
+      dl.file
+        ..setPositionSync(c.offset)
+        ..writeFromSync(c.data);
+      dl.received += c.data.length;
+    } catch (e) {
+      _downloads.remove(c.transfer);
+      if (!dl.done.isCompleted) {
+        dl.done.completeError(CallError('Écriture de ${dl.path.path} impossible'));
+      }
+      return;
+    }
+    _checkDownload(c.transfer);
+  }
+
+  void _checkDownload(int transfer) {
+    final dl = _downloads[transfer];
+    final size = dl?.size;
+    if (dl == null || size == null || dl.received < size) {
+      return;
+    }
+    _downloads.remove(transfer);
+    dl.file.closeSync();
+    dl.done.complete(dl.path);
+  }
+
+  // ---- Compte ------------------------------------------------------------------------------
+
+  /// Change l'identifiant et le mot de passe (les autres sessions sont fermées).
+  Future<void> changeCredentials(String current, String name, String password) async {
+    await call('change_credentials', [current, name, password]);
+    profile.user = name;
+    await store.save(profile);
+    unawaited(refresh());
+  }
+
+  // ---- Divers ------------------------------------------------------------------------------
+
+  void _setState(LinkState s) {
+    state = s;
+    _notify();
+  }
+
+  void _notify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _retry?.cancel();
+    _closeSocket();
+    unawaited(_frames.close());
+    unawaited(_audio.close());
+    super.dispose();
+  }
+}

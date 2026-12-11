@@ -1,0 +1,23 @@
+name: flutter_secure_storage_windows
+description: >-
+  Remplaçant du module Windows de flutter_secure_storage pour la version Windows de l'app (mise au
+  point et captures seulement) : le module officiel exige l'ATL de Visual Studio. Les valeurs
+  restent en mémoire, la session n'est pas gardée d'un lancement à l'autre.
+version: 4.2.2+homesmart
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+  flutter: '>=3.19.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_secure_storage_platform_interface: ^2.0.0
+
+flutter:
+  plugin:
+    implements: flutter_secure_storage
+    platforms:
+      windows:
+        dartPluginClass: FlutterSecureStorageWindows

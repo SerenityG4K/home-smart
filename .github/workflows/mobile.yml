@@ -1,0 +1,113 @@
+# App mobile : iPhone (simulateur, sur macOS) et Android, chacune essayée contre un vrai serveur
+# HomeSmart de démonstration compilé dans le même travail. Résultats téléchargeables :
+# captures des écrans, .ipa non signé, .apk.
+name: App mobile
+
+on:
+  push:
+    paths: ['mobile/**', 'src/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/mobile.yml']
+  pull_request:
+    paths: ['mobile/**', 'src/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/mobile.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: 3.50.3
+  HOMESMART_TEST_SERVER: https://127.0.0.1:8131
+
+jobs:
+  ios:
+    name: iPhone (simulateur)
+    runs-on: macos-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Flutter ${{ env.FLUTTER_VERSION }}
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$HOME/flutter"
+          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+          "$HOME/flutter/bin/flutter" --disable-analytics
+          "$HOME/flutter/bin/flutter" precache --ios
+
+      - name: Serveur HomeSmart de démonstration (compilé sur macOS)
+        run: |
+          rustup update stable --no-self-update
+          cargo build --no-default-features --features server --bin homesmart-server
+          ./target/debug/homesmart-server --data "$RUNNER_TEMP/demo" run --demo --listen 127.0.0.1:8131 > "$RUNNER_TEMP/server.log" 2>&1 &
+          for i in $(seq 1 60); do [ -f "$RUNNER_TEMP/demo/tls/cert.pem" ] && break; sleep 1; done
+          sleep 3
+          tail -n 5 "$RUNNER_TEMP/server.log"
+
+      - name: Analyse et tests (dont le protocole contre le serveur)
+        working-directory: mobile
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+      - name: Parcours sur un iPhone simulé, avec captures
+        working-directory: mobile
+        env:
+          HOMESMART_SHOTS: ${{ runner.temp }}/screenshots
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          for runtime in sorted(devices, reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devices[runtime]:
+                  if d["name"].startswith("iPhone"):
+                      print(d["udid"]); sys.exit()
+          ')
+          echo "simulateur : $UDID"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          flutter drive -d "$UDID" --driver test_driver/integration_test.dart --target integration_test/app_test.dart \
+            --dart-define=HOMESMART_TEST_SERVER="$HOMESMART_TEST_SERVER"
+
+      - name: App iPhone (.ipa non signé)
+        working-directory: mobile
+        run: |
+          flutter build ios --release --no-codesign
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R build/ios/iphoneos/Runner.app "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qr HomeSmart-non-signe.ipa Payload)
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iphone
+          path: |
+            ${{ runner.temp }}/screenshots
+            ${{ runner.temp }}/ipa/HomeSmart-non-signe.ipa
+            ${{ runner.temp }}/server.log
+          if-no-files-found: warn
+
+  android:
+    name: Android (APK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Flutter ${{ env.FLUTTER_VERSION }}
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$HOME/flutter"
+          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+          "$HOME/flutter/bin/flutter" --disable-analytics
+
+      - name: APK
+        working-directory: mobile
+        run: |
+          flutter pub get
+          flutter build apk --release
+          cp build/app/outputs/flutter-apk/app-release.apk "$RUNNER_TEMP/HomeSmart.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: ${{ runner.temp }}/HomeSmart.apk
