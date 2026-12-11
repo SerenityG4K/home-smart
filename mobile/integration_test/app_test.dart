@@ -47,10 +47,21 @@ void main() {
       final end = DateTime.now().add(timeout);
       while (f.evaluate().isEmpty) {
         if (DateTime.now().isAfter(end)) {
-          fail('pas trouvé : $f');
+          final error = find.byKey(const Key('login-error')).evaluate().map((e) => (e.widget as Text).data).join();
+          fail('pas trouvé : $f — lien ${client.state.phase.name} ${client.state.reason ?? ''} ${error.isEmpty ? '' : '— écran : $error'}');
         }
         await tester.pump(const Duration(milliseconds: 100));
       }
+    }
+
+    // Sur téléphone, le clavier ouvert par la saisie peut cacher le bouton : on le ferme et on
+    // fait défiler jusqu'au bouton avant d'appuyer.
+    Future<void> tapVisible(Finder f) async {
+      FocusManager.instance.primaryFocus?.unfocus();
+      await wait(const Duration(milliseconds: 800));
+      await tester.ensureVisible(f);
+      await tester.pump();
+      await tester.tap(f);
     }
 
     Future<void> shot(String name) async {
@@ -68,10 +79,10 @@ void main() {
     await wait(const Duration(milliseconds: 600));
     await shot('1-connexion');
 
-    await tester.tap(find.byKey(const Key('login')));
+    await tapVisible(find.byKey(const Key('login')));
     await waitFor(find.byKey(const Key('trust')));
     await shot('2-empreinte');
-    await tester.tap(find.byKey(const Key('trust')));
+    await tapVisible(find.byKey(const Key('trust')));
 
     await waitFor(find.byKey(const Key('devices-list')));
     await wait(const Duration(seconds: 2));

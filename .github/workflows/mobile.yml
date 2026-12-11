@@ -66,8 +66,15 @@ jobs:
           echo "simulateur : $UDID"
           xcrun simctl boot "$UDID"
           xcrun simctl bootstatus "$UDID" -b
-          flutter drive -d "$UDID" --driver test_driver/integration_test.dart --target integration_test/app_test.dart \
+          echo "$UDID" > "$RUNNER_TEMP/simulator"
+          flutter drive -d "$UDID" --keep-app-running --driver test_driver/integration_test.dart --target integration_test/app_test.dart \
             --dart-define=HOMESMART_TEST_SERVER="$HOMESMART_TEST_SERVER"
+
+      - name: Capture du simulateur à la fin (diagnostic)
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/screenshots"
+          [ -f "$RUNNER_TEMP/simulator" ] && xcrun simctl io "$(cat "$RUNNER_TEMP/simulator")" screenshot "$RUNNER_TEMP/screenshots/simulateur-fin.png" || true
 
       - name: App iPhone (.ipa non signé)
         working-directory: mobile
