@@ -297,15 +297,20 @@ impl Auth {
     pub async fn login(&self, user: &str, password: &str, from: &Origin, remember: bool, web: bool) -> std::result::Result<Granted, Denied> {
         let user = user.trim();
         let rec = |ev: ConnEvent| from.record(ev).user(user);
-        if let Err(d) = self.throttle.lock().unwrap().check(from.ip, user, Instant::now()) {
-            let ev = if d.reason.contains("bloquée") { ConnEvent::Blocked } else { ConnEvent::Throttled };
-            self.log.record(rec(ev).detail(d.reason.clone()));
-            return Err(d);
-        }
+        let account = self.store.lock().unwrap().accounts.iter().find(|a| a.name.eq_ignore_ascii_case(user)).cloned();
+        // L'essai est compté dès maintenant, dans le même verrou que la vérification : des essais
+        // lancés en parallèle ne passent pas tous avant que le premier échec soit noté.
+        let newly_blocked = match self.throttle.lock().unwrap().attempt(from.ip, user, account.is_some(), Instant::now()) {
+            Ok(b) => b,
+            Err(d) => {
+                let ev = if d.reason.contains("bloquée") { ConnEvent::Blocked } else { ConnEvent::Throttled };
+                self.log.record(rec(ev).detail(d.reason.clone()));
+                return Err(d);
+            }
+        };
         if password.len() > 1024 || user.len() > 64 {
             return Err(Denied::new("identifiant ou mot de passe trop long"));
         }
-        let account = self.store.lock().unwrap().accounts.iter().find(|a| a.name.eq_ignore_ascii_case(user)).cloned();
         // Compte inconnu : on vérifie quand même un mot de passe (même durée de réponse).
         let hash = account.as_ref().map(|a| a.hash.clone()).unwrap_or_else(|| DUMMY.get_or_init(|| hash_password(&self.params, "inconnu-inconnu").unwrap_or_default()).clone());
         let ok = {
@@ -314,9 +319,9 @@ impl Auth {
             tokio::task::spawn_blocking(move || verify_password(&params, &hash, &password)).await.unwrap_or(false)
         };
         let Some(account) = account.filter(|_| ok) else {
-            let blocked = self.throttle.lock().unwrap().fail(from.ip, user, Instant::now());
+            // Échec déjà compté par `attempt`.
             self.log.record(rec(ConnEvent::LoginFailed).detail("identifiant ou mot de passe incorrect"));
-            if blocked {
+            if newly_blocked {
                 self.log.record(rec(ConnEvent::Blocked).detail("20 échecs dans l'heure : adresse bloquée 1 h"));
                 (self.alert)(crate::journal::Level::Critical, format!("Connexions refusées en série depuis {} : adresse bloquée 1 h", from.ip));
             }
@@ -389,7 +394,7 @@ impl Auth {
                 if ev == ConnEvent::SessionExpired {
                     let _ = self.save();
                 } else {
-                    self.throttle.lock().unwrap().fail(from.ip, "", Instant::now());
+                    self.throttle.lock().unwrap().fail(from.ip, "", false, Instant::now());
                 }
                 self.log.record(from.record(ev).user(&user).session(&short));
                 Err(Denied::new(if ev == ConnEvent::SessionExpired { "session expirée : reconnecte-toi" } else { "session inconnue ou révoquée : reconnecte-toi" }))
@@ -491,6 +496,14 @@ impl Auth {
             bail!("mot de passe refusé : {p}");
         }
         let account = self.store.lock().unwrap().accounts.iter().find(|a| a.name == user).cloned().ok_or_else(|| anyhow!("compte introuvable"))?;
+        // Même freinage qu'à la connexion : une session volée ne sert pas à deviner le mot de passe.
+        let newly_blocked = match self.throttle.lock().unwrap().attempt(from.ip, user, true, Instant::now()) {
+            Ok(b) => b,
+            Err(d) => {
+                self.log.record(from.record(ConnEvent::Throttled).user(user).detail(format!("changement d'identifiants : {}", d.reason)));
+                bail!("{}", d.reason);
+            }
+        };
         let (params, hash, cur, newp) = (self.params.clone(), account.hash.clone(), current.to_string(), new_password.to_string());
         let new_hash = {
             let _slot = self.hashing.acquire().await?;
@@ -503,10 +516,15 @@ impl Auth {
             .await??
         };
         let Some(new_hash) = new_hash else {
-            self.throttle.lock().unwrap().fail(from.ip, user, Instant::now());
+            // Échec déjà compté par `attempt`.
             self.log.record(from.record(ConnEvent::LoginFailed).user(user).detail("mot de passe actuel incorrect (changement d'identifiants)"));
+            if newly_blocked {
+                self.log.record(from.record(ConnEvent::Blocked).user(user).detail("20 échecs dans l'heure : adresse bloquée 1 h"));
+                (self.alert)(crate::journal::Level::Critical, format!("Mots de passe faux en série depuis {} (session de « {user} ») : adresse bloquée 1 h", from.ip));
+            }
             bail!("mot de passe actuel incorrect");
         };
+        self.throttle.lock().unwrap().success(from.ip, user);
         let closed = {
             let mut s = self.store.lock().unwrap();
             if !new_name.eq_ignore_ascii_case(user) && s.accounts.iter().any(|a| a.name.eq_ignore_ascii_case(new_name)) {
@@ -569,6 +587,8 @@ struct Throttle {
 struct Failures {
     recent: VecDeque<Instant>,
     blocked_until: Option<Instant>,
+    /// Nom d'un compte qui existe : jamais oublié pour faire de la place (ils sont peu nombreux).
+    known: bool,
 }
 
 const WINDOW: Duration = Duration::from_secs(15 * 60);
@@ -606,6 +626,24 @@ impl Failures {
     }
 }
 
+/// Entrée suivie pour `key`. Table pleine : d'abord les entrées sans échec récent sont oubliées,
+/// puis, s'il le faut, la plus ancienne (une adresse bloquée en dernier), jamais le nom d'un compte
+/// qui existe. Jamais toute la table : des milliers de noms inventés n'effacent pas le freinage
+/// d'un vrai compte attaqué. (Les noms inconnus restent suivis comme les vrais : le freinage ne
+/// dit pas quels comptes existent.)
+fn tracked<K: std::hash::Hash + Eq + Clone>(map: &mut HashMap<K, Failures>, key: K, now: Instant) -> &mut Failures {
+    if !map.contains_key(&key) && map.len() >= MAX_TRACKED {
+        map.retain(|_, f| f.known || f.recent.back().is_some_and(|t| now.duration_since(*t) <= BLOCK_WINDOW) || f.blocked_until.is_some_and(|b| b > now));
+        if map.len() >= MAX_TRACKED {
+            let oldest = map.iter().filter(|(_, f)| !f.known).min_by_key(|(_, f)| (f.blocked_until.is_some(), f.recent.back().copied())).map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                map.remove(&k);
+            }
+        }
+    }
+    map.entry(key).or_default()
+}
+
 impl Throttle {
     fn check(&mut self, ip: IpAddr, user: &str, now: Instant) -> std::result::Result<(), Denied> {
         if let Some(f) = self.by_ip.get_mut(&ip) {
@@ -629,12 +667,17 @@ impl Throttle {
         Ok(())
     }
 
-    /// Note un échec ; `true` si l'adresse vient d'être bloquée.
-    fn fail(&mut self, ip: IpAddr, user: &str, now: Instant) -> bool {
-        if self.by_ip.len() > MAX_TRACKED {
-            self.by_ip.retain(|_, f| f.recent.back().is_some_and(|t| now.duration_since(*t) <= BLOCK_WINDOW) || f.blocked_until.is_some());
-        }
-        let f = self.by_ip.entry(ip).or_default();
+    /// Vérifie puis compte l'essai comme un échec, sous le même verrou (un succès l'efface) : des
+    /// essais lancés en parallèle sont freinés comme s'ils arrivaient l'un après l'autre. `true` si
+    /// l'adresse vient d'être bloquée.
+    fn attempt(&mut self, ip: IpAddr, user: &str, known: bool, now: Instant) -> std::result::Result<bool, Denied> {
+        self.check(ip, user, now)?;
+        Ok(self.fail(ip, user, known, now))
+    }
+
+    /// Note un échec (`known` : le compte existe) ; `true` si l'adresse vient d'être bloquée.
+    fn fail(&mut self, ip: IpAddr, user: &str, known: bool, now: Instant) -> bool {
+        let f = tracked(&mut self.by_ip, ip, now);
         f.prune(now);
         f.recent.push_back(now);
         let blocked = f.blocked_until.is_none() && f.recent.len() >= BLOCK_AFTER;
@@ -642,12 +685,10 @@ impl Throttle {
             f.blocked_until = Some(now + BLOCK_FOR);
         }
         if !user.is_empty() {
-            if self.by_user.len() > MAX_TRACKED {
-                self.by_user.clear();
-            }
-            let u = self.by_user.entry(user.to_lowercase()).or_default();
+            let u = tracked(&mut self.by_user, user.to_lowercase(), now);
             u.prune(now);
             u.recent.push_back(now);
+            u.known |= known;
         }
         blocked
     }
@@ -756,7 +797,7 @@ mod tests {
         let t0 = Instant::now();
         for i in 0..5 {
             assert!(t.check(ip, "admin", t0).is_ok(), "essai {i} libre");
-            t.fail(ip, "admin", t0);
+            t.fail(ip, "admin", true, t0);
         }
         let d = t.check(ip, "", t0).unwrap_err();
         assert_eq!(d.retry_after, Some(Duration::from_secs(2)));
@@ -768,7 +809,7 @@ mod tests {
         // 20 échecs : bloquée une heure.
         let mut blocked = false;
         for _ in 5..20 {
-            blocked |= t.fail(ip, "", t0);
+            blocked |= t.fail(ip, "", false, t0);
         }
         assert!(blocked);
         let d = t.check(ip, "", t0 + Duration::from_secs(1800)).unwrap_err();
@@ -792,6 +833,59 @@ mod tests {
         assert_eq!(log.query(&Default::default())[0].event, ConnEvent::Throttled);
         assert!(auth.login("inconnu", "x", &Origin { ip: "10.0.0.9".parse().unwrap(), via: None, client: "x".into() }, false, false).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Des essais lancés tous ensemble sont freinés comme s'ils arrivaient l'un après l'autre :
+    /// seuls les essais libres sont vérifiés.
+    #[tokio::test]
+    async fn parallel_logins_do_not_bypass_the_throttle() {
+        let dir = temp("parallel");
+        let (auth, log, _) = open(&dir);
+        let from = Origin { ip: "203.0.113.7".parse().unwrap(), via: None, client: "robot".into() };
+        let tries = (0..12).map(|_| auth.login("admin", "faux", &from, false, false));
+        let results = futures::future::join_all(tries).await;
+        assert!(results.iter().all(|r| r.is_err()));
+        let events = log.query(&Default::default());
+        let checked = events.iter().filter(|r| r.event == ConnEvent::LoginFailed).count();
+        let throttled = events.iter().filter(|r| r.event == ConnEvent::Throttled).count();
+        assert_eq!((checked, throttled), (FREE_TRIES, 12 - FREE_TRIES), "seuls les essais libres sont vérifiés");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Une session volée ne sert pas à deviner le mot de passe : changer les identifiants est freiné.
+    #[tokio::test]
+    async fn change_credentials_is_throttled() {
+        let dir = temp("change-throttle");
+        let (auth, _, _) = open(&dir);
+        let from = lan("voleur");
+        let g = auth.login("admin", "admin", &from, false, false).await.unwrap();
+        for _ in 0..FREE_TRIES {
+            let e = auth.change_credentials("admin", "devine", "admin", "Un-vrai-mot-de-passe", &g.session_hash, &from).await.unwrap_err();
+            assert!(format!("{e}").contains("actuel incorrect"), "{e}");
+        }
+        // Même le bon mot de passe attend son tour.
+        let e = auth.change_credentials("admin", "admin", "admin", "Un-vrai-mot-de-passe", &g.session_hash, &from).await.unwrap_err();
+        assert!(format!("{e}").contains("réessaie"), "{e}");
+        assert!(auth.default_credentials());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Des milliers de noms inventés ne font pas oublier le freinage d'un vrai compte attaqué.
+    #[test]
+    fn junk_names_do_not_reset_a_real_account() {
+        let mut t = Throttle::default();
+        let t0 = Instant::now();
+        for i in 0..FREE_TRIES {
+            t.fail(IpAddr::from([198, 51, 100, i as u8]), "admin", true, t0);
+        }
+        let later = t0 + Duration::from_secs(1);
+        for i in 0..(MAX_TRACKED + 50) {
+            let ip = IpAddr::from([10, (i >> 16) as u8, (i >> 8) as u8, i as u8]);
+            t.fail(ip, &format!("robot{i}"), false, later);
+        }
+        assert!(t.by_user.len() <= MAX_TRACKED);
+        let fresh: IpAddr = "203.0.113.200".parse().unwrap();
+        assert!(t.check(fresh, "admin", later).is_err(), "le compte reste freiné");
     }
 
     #[test]

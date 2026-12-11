@@ -92,7 +92,8 @@ release you install it on (or on that machine).
    `https://<server>:8130/admin`. At least 10 characters. Your other sessions are closed.
 
 A client whose server runs on the same machine (`https://127.0.0.1:8130`) trusts its certificate
-without asking, and starts `homesmart-server` itself if it is not running (Windows convenience).
+without asking only if it is the one stored in that server's data folder (any program can listen on
+127.0.0.1), and starts `homesmart-server` itself if it is not running (Windows convenience).
 
 ## Administration
 
@@ -281,7 +282,9 @@ keeps its own (admin / admin until changed).
   changing the password closes every other session. The client keeps its token encrypted
   (DPAPI / Secret Service).
 - **Brute force**: throttling per address and per account, one-hour block, alerts in the log,
-  fail2ban filter. Same answer time for unknown accounts.
+  fail2ban filter. Same answer time for unknown accounts. A try counts as soon as it starts, so tries
+  sent in parallel are throttled like successive ones; changing the credentials (current password)
+  is throttled the same way. Made-up account names never wipe the throttling of a real account.
 - **Default credentials**: permanent warning; refused from the Internet.
 - **Web page**: cookie `Secure; HttpOnly; SameSite=Strict`, custom header required on every change
   (CSRF), strict Content-Security-Policy (no inline or external script), `X-Frame-Options: DENY`,

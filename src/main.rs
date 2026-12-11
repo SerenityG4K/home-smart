@@ -37,9 +37,14 @@ impl Drop for DemoServer {
     }
 }
 
+/// Dossier de données du serveur de démonstration (son certificat y est rangé).
+fn demo_data_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("homesmart-demo-serveur")
+}
+
 fn start_demo_server() -> anyhow::Result<DemoServer> {
     let exe = std::env::current_exe()?.with_file_name(if cfg!(windows) { "homesmart-server.exe" } else { "homesmart-server" });
-    let data = std::env::temp_dir().join("homesmart-demo-serveur");
+    let data = demo_data_dir();
     let _ = std::fs::remove_dir_all(&data);
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(["run", "--demo", "--listen", &format!("127.0.0.1:{DEMO_PORT}"), "--data"]).arg(&data);
@@ -91,6 +96,8 @@ fn main() -> eframe::Result {
     let server = profile.server.clone();
     let remote = Remote::new(rt.handle().clone(), profile);
     if args.demo {
+        // Le certificat du serveur de démonstration, lu dans son dossier : accepté sans question.
+        remote.allow_local_certificate(demo_data_dir().join("tls").join("cert.pem"));
         let _ = remote.login(&server, "admin", "admin", false);
     }
 

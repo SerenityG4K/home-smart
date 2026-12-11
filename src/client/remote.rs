@@ -136,6 +136,10 @@ pub struct Remote {
     journal_hook: RwLock<Option<Arc<dyn Fn(&[Alert]) + Send + Sync>>>,
     energy: Mutex<Option<(u64, Arc<EnergyStore>)>>,
     local_server: Mutex<Option<std::process::Child>>,
+    /// Certificats des serveurs de cette machine (`tls/cert.pem` de leur dossier de données) :
+    /// un serveur local n'est accepté sans question que s'il présente l'un d'eux. N'importe quel
+    /// programme peut écouter sur 127.0.0.1 : l'adresse seule ne prouve rien.
+    local_certs: Mutex<Vec<PathBuf>>,
     /// Toujours télécharger les fichiers, même d'un serveur sur ce PC (essais).
     always_download: AtomicBool,
     me: std::sync::Weak<Remote>,
@@ -174,6 +178,8 @@ impl Remote {
             journal_hook: RwLock::default(),
             energy: Mutex::default(),
             local_server: Mutex::default(),
+            // Le serveur que ce client démarre lui-même range ses données à côté de la configuration.
+            local_certs: Mutex::new(crate::config::default_path().parent().map(|d| d.join("tls").join("cert.pem")).into_iter().collect()),
             always_download: AtomicBool::new(false),
         });
         rt.spawn(r.clone().link_loop());
@@ -225,6 +231,17 @@ impl Remote {
         self.set_state(LinkState::Connecting);
         self.wake.notify_one();
         Ok(())
+    }
+
+    /// Certificat d'un serveur de cette machine (son `tls/cert.pem`) à accepter sans question quand
+    /// il répond sur 127.0.0.1 : serveur de démonstration, essais.
+    pub fn allow_local_certificate(&self, cert_pem: PathBuf) {
+        self.local_certs.lock().unwrap().push(cert_pem);
+    }
+
+    /// L'empreinte vue est celle d'un certificat rangé par un serveur de cette machine.
+    fn is_local_certificate(&self, fp: &str) -> bool {
+        self.local_certs.lock().unwrap().iter().any(|p| crate::client::fingerprint_of_pem_file(p).as_deref() == Some(fp))
     }
 
     /// Accepte le certificat vu (après comparaison de l'empreinte avec celle du serveur).
@@ -300,8 +317,8 @@ impl Remote {
                     backoff = (backoff * 2).min(Duration::from_secs(8));
                 }
                 Err(Failure::Untrusted(fp)) => {
-                    if ep.is_loopback() {
-                        // Serveur sur cette machine : son certificat est retenu d'office.
+                    if ep.is_loopback() && self.is_local_certificate(&fp) {
+                        // Serveur de cette machine, certificat lu dans son dossier : retenu d'office.
                         let mut p = self.profile.lock().unwrap();
                         p.pins.insert(ep.key(), fp);
                         let _ = p.save();

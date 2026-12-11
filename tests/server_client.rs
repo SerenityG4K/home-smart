@@ -48,11 +48,23 @@ async fn thin_client_drives_the_server() {
     assert_eq!(n, 0, "aucune réponse en clair : {:?}", String::from_utf8_lossy(&buf[..n]));
     until("HTTP clair noté", 5, || server.conns.query(&Default::default()).into_iter().find(|r| r.event == homesmart::server::connlog::ConnEvent::PlainHttp)).await;
 
-    // Client : connexion admin / admin (serveur sur ce PC : certificat retenu d'office).
+    // Client : connexion admin / admin. Un serveur sur 127.0.0.1 dont le certificat n'est pas
+    // celui d'un dossier de serveur de cette machine reste à confirmer (l'adresse ne prouve rien).
     let rt = tokio::runtime::Handle::current();
     let profile = Profile { server: format!("https://127.0.0.1:{port}"), ..Profile::default() };
     let remote = Remote::new(rt.clone(), profile);
     until("écran de connexion", 5, || matches!(remote.state(), LinkState::LoggedOut { .. }).then_some(())).await;
+    remote.login(&format!("https://127.0.0.1:{port}"), "admin", "admin", false).unwrap();
+    let fp = until("certificat à confirmer", 15, || match remote.state() {
+        LinkState::Untrusted { fingerprint } => Some(fingerprint),
+        _ => None,
+    })
+    .await;
+    assert_eq!(remote.profile().pins.len(), 0, "rien de retenu sans confirmation");
+    // Celui du dossier du serveur, lui, est accepté d'office.
+    remote.allow_local_certificate(paths.data.join("tls").join("cert.pem"));
+    assert_eq!(homesmart::client::fingerprint_of_pem_file(&paths.data.join("tls").join("cert.pem")).as_deref(), Some(fp.as_str()));
+    remote.cancel();
     remote.login(&format!("https://127.0.0.1:{port}"), "admin", "admin", false).unwrap();
     until("connecté", 15, || (remote.state() == LinkState::Online).then_some(())).await;
     let w = remote.welcome().unwrap();
