@@ -55,6 +55,9 @@ pub enum LinkState {
     Changed { expected: String, seen: String },
     /// Identifiants refusés.
     Denied { reason: String, retry_after_s: Option<u64> },
+    /// Mot de passe accepté : le compte demande son code de double authentification (`reason` :
+    /// le code précédent était faux).
+    NeedCode { reason: Option<String> },
 }
 
 type Done = Box<dyn FnOnce(Result<Value>) + Send>;
@@ -114,6 +117,8 @@ pub struct Remote {
     pub events: broadcast::Sender<Event>,
     profile: Mutex<Profile>,
     creds: Mutex<Option<Credentials>>,
+    /// Identifiants en attente du code de double authentification (`submit_code`).
+    awaiting_code: Mutex<Option<Credentials>>,
     state: Mutex<LinkState>,
     welcome: Mutex<Option<Welcome>>,
     out: Mutex<Option<mpsc::UnboundedSender<Message>>>,
@@ -156,6 +161,7 @@ impl Remote {
             events,
             profile: Mutex::new(profile),
             creds: Mutex::new(token.map(Credentials::Token)),
+            awaiting_code: Mutex::default(),
             state: Mutex::new(LinkState::Connecting),
             welcome: Mutex::default(),
             out: Mutex::default(),
@@ -227,10 +233,26 @@ impl Remote {
             p.remember = remember;
             let _ = p.save();
         }
-        *self.creds.lock().unwrap() = Some(Credentials::Password { user: user.trim().to_string(), password: password.to_string(), remember });
+        *self.awaiting_code.lock().unwrap() = None;
+        *self.creds.lock().unwrap() = Some(Credentials::Password { user: user.trim().to_string(), password: password.to_string(), remember, code: None });
         self.set_state(LinkState::Connecting);
         self.wake.notify_one();
         Ok(())
+    }
+
+    /// Code de double authentification (ou code de secours) demandé après le mot de passe.
+    pub fn submit_code(&self, code: &str) {
+        let Some(Credentials::Password { user, password, remember, .. }) = self.awaiting_code.lock().unwrap().take() else {
+            return;
+        };
+        *self.creds.lock().unwrap() = Some(Credentials::Password { user, password, remember, code: Some(code.trim().to_string()) });
+        self.set_state(LinkState::Connecting);
+        self.wake.notify_one();
+    }
+
+    /// Double authentification activée sur le compte connecté.
+    pub fn mfa_enabled(&self) -> bool {
+        self.welcome.lock().unwrap().as_ref().is_some_and(|w| w.mfa)
     }
 
     /// Certificat d'un serveur de cette machine (son `tls/cert.pem`) à accepter sans question quand
@@ -270,6 +292,7 @@ impl Remote {
     /// Abandonne la connexion en cours (retour à l'écran de connexion).
     pub fn cancel(&self) {
         *self.creds.lock().unwrap() = None;
+        *self.awaiting_code.lock().unwrap() = None;
         self.set_state(LinkState::LoggedOut { reason: None });
         self.wake.notify_one();
     }
@@ -279,11 +302,11 @@ impl Remote {
         let mut tried_local = false;
         loop {
             let creds = self.creds.lock().unwrap().as_ref().map(|c| match c {
-                Credentials::Password { user, password, remember } => Credentials::Password { user: user.clone(), password: password.clone(), remember: *remember },
+                Credentials::Password { user, password, remember, code } => Credentials::Password { user: user.clone(), password: password.clone(), remember: *remember, code: code.clone() },
                 Credentials::Token(t) => Credentials::Token(t.clone()),
             });
             let Some(creds) = creds else {
-                if !matches!(self.state(), LinkState::LoggedOut { .. } | LinkState::Denied { .. }) {
+                if !matches!(self.state(), LinkState::LoggedOut { .. } | LinkState::Denied { .. } | LinkState::NeedCode { .. }) {
                     self.set_state(LinkState::LoggedOut { reason: None });
                 }
                 self.wake.notified().await;
@@ -331,14 +354,18 @@ impl Remote {
                     self.set_state(LinkState::Changed { expected, seen });
                     self.wait_user().await;
                 }
-                Err(Failure::Denied { reason, retry_after_s }) => {
+                Err(Failure::Denied { reason, retry_after_s, .. }) => {
                     self.set_state(LinkState::Denied { reason, retry_after_s });
                     self.wait_user().await;
                 }
                 Ok((mut ws, _fp)) => match conn::authenticate(&mut ws, &creds).await {
-                    Err(Failure::Denied { reason, retry_after_s }) => {
+                    Err(Failure::Denied { reason, retry_after_s, need_code }) => {
                         *self.creds.lock().unwrap() = None;
-                        if matches!(creds, Credentials::Token(_)) {
+                        if let (true, Credentials::Password { user, password, remember, code }) = (need_code, &creds) {
+                            // Mot de passe juste : on garde les identifiants le temps de taper le code.
+                            *self.awaiting_code.lock().unwrap() = Some(Credentials::Password { user: user.clone(), password: password.clone(), remember: *remember, code: None });
+                            self.set_state(LinkState::NeedCode { reason: code.is_some().then_some(reason) });
+                        } else if matches!(creds, Credentials::Token(_)) {
                             profile::save_token("");
                             self.set_state(LinkState::LoggedOut { reason: Some(reason) });
                         } else {

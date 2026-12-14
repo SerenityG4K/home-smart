@@ -30,11 +30,14 @@ class ServerInfo {
 
 /// Session ouverte (`welcome`).
 class Welcome {
-  const Welcome({required this.user, required this.token, required this.perms, required this.defaultCredentials, required this.server, required this.session});
+  const Welcome({required this.user, required this.token, required this.perms, required this.defaultCredentials, required this.server, required this.session, this.mfa = false});
   final String user;
   final String token;
   final List<String> perms;
   final bool defaultCredentials;
+
+  /// Double authentification activée sur ce compte.
+  final bool mfa;
   final ServerInfo server;
   final String session;
 
@@ -45,6 +48,7 @@ class Welcome {
         defaultCredentials: _bool(j['default_credentials']) ?? false,
         server: ServerInfo.fromJson(_map(j['server'])),
         session: _str(j['session']) ?? '',
+        mfa: _bool(j['mfa']) ?? false,
       );
 
   Welcome copyWith({String? user, List<String>? perms, bool? defaultCredentials}) => Welcome(
@@ -54,6 +58,7 @@ class Welcome {
         defaultCredentials: defaultCredentials ?? this.defaultCredentials,
         server: server,
         session: session,
+        mfa: mfa,
       );
 
   bool can(String perm) => perms.contains(perm);

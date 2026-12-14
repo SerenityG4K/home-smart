@@ -69,6 +69,10 @@ void main() {
 
   test('messages texte', () {
     expect(jsonEncode(ClientMsg.login('admin', 'x', 'HomeSmart Mobile', true)), contains('"t":"login"'));
+    expect(ClientMsg.login('admin', 'x', 'HomeSmart Mobile', true).containsKey('code'), isFalse);
+    expect(ClientMsg.login('admin', 'x', 'HomeSmart Mobile', true, code: '123456')['code'], '123456');
+    expect(Welcome.fromJson({'user': 'admin', 'mfa': true}).mfa, isTrue);
+    expect(Welcome.fromJson({'user': 'admin'}).mfa, isFalse, reason: 'serveur plus ancien');
     expect(ClientMsg.watch([const WatchCam('c', maxWidth: 480)]), {
       't': 'watch',
       'cams': [

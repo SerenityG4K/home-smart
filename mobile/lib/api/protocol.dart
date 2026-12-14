@@ -190,8 +190,16 @@ class FileChunk {
 
 /// Messages texte envoyés au serveur.
 abstract final class ClientMsg {
-  static Map<String, Object?> login(String user, String password, String client, bool remember) =>
-      {'t': 'login', 'user': user, 'password': password, 'client': client, 'remember': remember, 'protocol': protocolVersion};
+  /// `code` : code de double authentification (ou code de secours), quand le serveur l'a demandé.
+  static Map<String, Object?> login(String user, String password, String client, bool remember, {String? code}) => {
+        't': 'login',
+        'user': user,
+        'password': password,
+        'client': client,
+        'remember': remember,
+        'protocol': protocolVersion,
+        'code': ?code,
+      };
 
   static Map<String, Object?> resume(String token, String client) => {'t': 'resume', 'token': token, 'client': client, 'protocol': protocolVersion};
 

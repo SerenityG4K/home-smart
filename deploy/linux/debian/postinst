@@ -2,5 +2,5 @@
 # .deb: first install or upgrade, then (re)configure the service (user, folders, key, unit).
 set -e
 if [ "$1" = "configure" ]; then
-    /usr/share/homesmart/install.sh --package
+    /usr/share/homesmart/install.sh --package --yes
 fi

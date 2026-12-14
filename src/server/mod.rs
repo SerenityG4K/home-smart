@@ -14,6 +14,7 @@ mod http;
 mod media;
 mod rpc;
 pub mod tls;
+pub mod totp;
 pub mod transfer;
 mod ws;
 
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Réglages du serveur (`server.json` : `/etc/homesmart/server.json` sous Linux).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -104,6 +105,11 @@ impl ServerPaths {
         self.logs.join("connections.log")
     }
 
+    /// Réglages faits depuis la page web (`WebSettings`).
+    pub fn web_settings(&self) -> PathBuf {
+        self.data.join("server.web.json")
+    }
+
     /// Fichiers temporaires (photos de visage envoyées par un client).
     pub fn upload_dir(&self) -> PathBuf {
         self.data.join("uploads")
@@ -134,6 +140,80 @@ impl ServerPaths {
 /// Dossier de données réservé tant que la valeur vit (`ServerPaths::lock`).
 pub struct DataLock(#[allow(dead_code)] std::fs::File);
 
+/// Réglages faits depuis la page d'administration, dans le dossier de données (sous Linux, le
+/// service ne peut pas écrire dans `/etc`). Ils passent devant ceux de `server.json` ; l'installateur
+/// les retire quand il reconfigure l'accès.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+pub struct WebSettings {
+    /// Adresse publique ; `""` : effacée depuis la page (même si `server.json` en donne une).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_proxies: Option<Vec<IpAddr>>,
+    /// Guide de première configuration terminé (ou passé).
+    #[serde(default)]
+    pub setup_done: bool,
+}
+
+impl WebSettings {
+    pub fn load(path: &Path) -> WebSettings {
+        match std::fs::read_to_string(path) {
+            Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+                tracing::warn!("réglages de la page web illisibles ({}) : ignorés ({e})", path.display());
+                WebSettings::default()
+            }),
+            Err(_) => WebSettings::default(),
+        }
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)?).with_context(|| format!("écriture de {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("écriture de {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Accès en vigueur : `server.json`, puis ces réglages par-dessus.
+    pub fn apply(&self, base: &ServerSettings) -> Access {
+        Access {
+            public_url: match &self.public_url {
+                Some(u) if u.is_empty() => None,
+                Some(u) => Some(u.clone()),
+                None => base.public_url.clone(),
+            },
+            trusted_proxies: self.trusted_proxies.clone().unwrap_or_else(|| base.trusted_proxies.clone()),
+        }
+    }
+}
+
+/// Réglages d'accès en vigueur (modifiables sans redémarrer).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Access {
+    pub public_url: Option<String>,
+    pub trusted_proxies: Vec<IpAddr>,
+}
+
+/// Adresse publique tapée dans la page : `https://nom[:port]`, sans chemin. `""` : aucune.
+pub fn normalize_public_url(text: &str) -> Result<Option<String>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let with_scheme = if text.contains("://") { text.to_string() } else { format!("https://{text}") };
+    let u = url::Url::parse(&with_scheme).with_context(|| format!("adresse « {text} » illisible"))?;
+    if u.scheme() != "https" {
+        anyhow::bail!("l'adresse publique doit commencer par https://");
+    }
+    let host = u.host_str().filter(|h| !h.is_empty()).ok_or_else(|| anyhow::anyhow!("nom de la machine manquant"))?;
+    if u.path() != "/" || u.query().is_some() || u.fragment().is_some() || !u.username().is_empty() {
+        anyhow::bail!("seulement https://nom (ou https://nom:port), sans chemin");
+    }
+    Ok(Some(match u.port() {
+        Some(p) => format!("https://{host}:{p}"),
+        None => format!("https://{host}"),
+    }))
+}
+
 
 /// Le serveur en marche.
 pub struct Server {
@@ -141,11 +221,15 @@ pub struct Server {
     pub auth: auth::Auth,
     pub conns: Arc<connlog::ConnLog>,
     pub certs: Arc<tls::Certs>,
+    /// `server.json` tel que lu au démarrage (écoute, certificat).
     pub settings: ServerSettings,
     pub paths: ServerPaths,
     pub demo: bool,
     media: media::Media,
     next_conn: AtomicU64,
+    /// Réglages de la page web, et l'accès qui en résulte.
+    web: Mutex<WebSettings>,
+    access: RwLock<Access>,
 }
 
 impl Server {
@@ -156,7 +240,48 @@ impl Server {
         let auth = auth::Auth::open(paths.accounts(), conns.clone(), Box::new(move |level, msg| alert_hub.log(level, Source::Security, "", msg)))?;
         let certs = tls::Certs::load(&settings.tls, &paths.data)?;
         let media = media::Media::new(&hub);
-        Ok(Arc::new(Server { hub, auth, conns, certs, settings, paths, demo, media, next_conn: AtomicU64::new(1) }))
+        let web = WebSettings::load(&paths.web_settings());
+        let access = RwLock::new(web.apply(&settings));
+        Ok(Arc::new(Server { hub, auth, conns, certs, settings, paths, demo, media, next_conn: AtomicU64::new(1), web: Mutex::new(web), access }))
+    }
+
+    /// Accès en vigueur (adresse publique, proxys de confiance).
+    pub fn access(&self) -> Access {
+        self.access.read().unwrap().clone()
+    }
+
+    /// Règle l'accès depuis la page web (pris en compte tout de suite).
+    pub fn set_access(&self, public_url: Option<String>, trusted_proxies: Vec<IpAddr>, by: &str) -> Result<Access> {
+        let mut web = self.web.lock().unwrap();
+        let mut next = web.clone();
+        next.public_url = Some(public_url.clone().unwrap_or_default());
+        next.trusted_proxies = Some(trusted_proxies);
+        next.save(&self.paths.web_settings())?;
+        *web = next;
+        let access = web.apply(&self.settings);
+        *self.access.write().unwrap() = access.clone();
+        let proxies = access.trusted_proxies.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
+        self.hub.log(
+            Level::Info,
+            Source::Security,
+            "",
+            format!("Accès réglé depuis la page d'administration par « {by} » : adresse publique {}, proxys de confiance {}", access.public_url.as_deref().unwrap_or("aucune"), if proxies.is_empty() { "aucun".into() } else { proxies }),
+        );
+        Ok(access)
+    }
+
+    /// Le guide de première configuration a-t-il été terminé (ou passé) ?
+    pub fn setup_done(&self) -> bool {
+        self.web.lock().unwrap().setup_done
+    }
+
+    pub fn set_setup_done(&self, done: bool) -> Result<()> {
+        let mut web = self.web.lock().unwrap();
+        let mut next = web.clone();
+        next.setup_done = done;
+        next.save(&self.paths.web_settings())?;
+        *web = next;
+        Ok(())
     }
 
     pub fn security_info(&self) -> SecurityInfo {
@@ -171,8 +296,8 @@ impl Server {
             listen: self.settings.listen.clone(),
             tls_mode: self.certs.mode().into(),
             fingerprint: self.certs.fingerprint(),
-            trusted_proxies: self.settings.trusted_proxies.iter().map(|p| p.to_string()).collect(),
-            public_url: self.settings.public_url.clone(),
+            trusted_proxies: self.access().trusted_proxies.iter().map(|p| p.to_string()).collect(),
+            public_url: self.access().public_url,
             settings_file: self.paths.settings.display().to_string(),
             connections_log: self.paths.connections_log().display().to_string(),
             at_rest,
@@ -238,4 +363,35 @@ mod tests {
         paths.lock().expect("libéré avec le serveur");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn web_settings_over_server_json() {
+        let base = ServerSettings { public_url: Some("https://maison.example.com".into()), ..ServerSettings::default() };
+        assert_eq!(WebSettings::default().apply(&base).public_url.as_deref(), Some("https://maison.example.com"));
+        let cleared = WebSettings { public_url: Some(String::new()), ..Default::default() };
+        assert_eq!(cleared.apply(&base).public_url, None);
+        let web = WebSettings { public_url: Some("https://autre.example.com".into()), trusted_proxies: Some(vec![IpAddr::from([10, 0, 0, 2])]), setup_done: true };
+        let a = web.apply(&base);
+        assert_eq!(a.public_url.as_deref(), Some("https://autre.example.com"));
+        assert_eq!(a.trusted_proxies, vec![IpAddr::from([10, 0, 0, 2])]);
+        let dir = std::env::temp_dir().join(format!("hs-web-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("server.web.json");
+        web.save(&p).unwrap();
+        assert_eq!(WebSettings::load(&p), web);
+        std::fs::write(&p, "abîmé").unwrap();
+        assert_eq!(WebSettings::load(&p), WebSettings::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn public_url_is_normalized() {
+        assert_eq!(normalize_public_url(" maison.example.com ").unwrap().as_deref(), Some("https://maison.example.com"));
+        assert_eq!(normalize_public_url("https://maison.example.com:8443/").unwrap().as_deref(), Some("https://maison.example.com:8443"));
+        assert_eq!(normalize_public_url("").unwrap(), None);
+        assert!(normalize_public_url("http://maison.example.com").is_err());
+        assert!(normalize_public_url("https://maison.example.com/admin").is_err());
+        assert!(normalize_public_url("https://moi@maison.example.com").is_err());
+    }
+
 }

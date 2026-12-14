@@ -34,31 +34,31 @@ pub async fn session(server: Arc<Server>, socket: WebSocket, mut from: Origin) {
         _ => None,
     };
     let granted = match msg {
-        Some(ClientMsg::Login { user, password, client, remember, protocol }) => {
+        Some(ClientMsg::Login { user, password, client, remember, protocol, code }) => {
             from.client = clean(&client);
             if protocol != PROTOCOL {
-                let _ = sink.send(text(&ServerMsg::Denied { reason: version_mismatch(protocol), retry_after_s: None })).await;
+                let _ = sink.send(text(&ServerMsg::Denied { reason: version_mismatch(protocol), retry_after_s: None, need_code: false })).await;
                 return;
             }
-            server.auth.login(&user, &password, &from, remember, false).await
+            server.auth.login(&user, &password, code.as_deref(), &from, remember, false).await
         }
         Some(ClientMsg::Resume { token, client, protocol }) => {
             from.client = clean(&client);
             if protocol != PROTOCOL {
-                let _ = sink.send(text(&ServerMsg::Denied { reason: version_mismatch(protocol), retry_after_s: None })).await;
+                let _ = sink.send(text(&ServerMsg::Denied { reason: version_mismatch(protocol), retry_after_s: None, need_code: false })).await;
                 return;
             }
             server.auth.resume(&token, &from)
         }
         _ => {
-            let _ = sink.send(text(&ServerMsg::Denied { reason: "authentification attendue".into(), retry_after_s: None })).await;
+            let _ = sink.send(text(&ServerMsg::Denied { reason: "authentification attendue".into(), retry_after_s: None, need_code: false })).await;
             return;
         }
     };
     let granted = match granted {
         Ok(g) => g,
         Err(d) => {
-            let _ = sink.send(text(&ServerMsg::Denied { reason: d.reason, retry_after_s: d.retry_after.map(|d| d.as_secs().max(1)) })).await;
+            let _ = sink.send(text(&ServerMsg::Denied { reason: d.reason, retry_after_s: d.retry_after.map(|d| d.as_secs().max(1)), need_code: d.need_code })).await;
             let _ = sink.close().await;
             return;
         }
@@ -68,6 +68,7 @@ pub async fn session(server: Arc<Server>, socket: WebSocket, mut from: Origin) {
         token: granted.token.clone(),
         perms: granted.perms.clone(),
         default_credentials: granted.default_credentials,
+        mfa: granted.mfa,
         server: server.server_info(),
         session: granted.short(),
     };

@@ -41,7 +41,10 @@ HomeSmart est un **serveur** et un **client léger** :
 - `homesmart`, l'application de bureau, s'y connecte avec un compte (**admin / admin** au départ, à
   changer aussitôt) et ne fait qu'afficher et envoyer des commandes : aucun appareil, aucune clé ni
   aucun mot de passe sur le PC ;
-- une page web d'administration est servie sur `https://<serveur>:8130/admin` ;
+- une page web d'administration est servie sur `https://<serveur>:8130/admin` ; elle guide la
+  première configuration (ton mot de passe, **double authentification**, accès depuis Internet) ;
+- sous Linux, `sudo deploy/linux/install.sh` installe le serveur en posant quelques questions, dont
+  l'accès depuis Internet par nginx ou Apache avec un certificat Let's Encrypt ;
 - l'**app mobile** (Android et iPhone, `mobile/`) est un deuxième client léger : appareils, caméras en
   direct, journal et alertes, mêmes comptes et même vérification du certificat. Voir
   **[mobile/README.md](mobile/README.md)** (en anglais).

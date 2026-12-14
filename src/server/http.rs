@@ -96,6 +96,12 @@ fn router(server: Arc<Server>) -> Router {
         .route("/api/auth/credentials", post(web_change_credentials))
         .route("/api/auth/sessions", get(web_sessions))
         .route("/api/auth/sessions/revoke", post(web_revoke))
+        .route("/api/auth/mfa/start", post(web_mfa_start))
+        .route("/api/auth/mfa/confirm", post(web_mfa_confirm))
+        .route("/api/auth/mfa/recovery", post(web_mfa_recovery))
+        .route("/api/auth/mfa/disable", post(web_mfa_disable))
+        .route("/api/settings/access", get(web_access).post(web_set_access))
+        .route("/api/setup", post(web_setup))
         .route("/api/security", get(web_security))
         .route("/api/connections", get(web_connections))
         .route("/", get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/admin")]) }))
@@ -144,7 +150,7 @@ fn same_origin(server: &Server, headers: &HeaderMap, origin: &str) -> bool {
     let origin = origin.trim_end_matches('/');
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
     let ours = format!("https://{host}");
-    origin.eq_ignore_ascii_case(&ours) || server.settings.public_url.as_deref().is_some_and(|p| p.trim_end_matches('/').eq_ignore_ascii_case(origin))
+    origin.eq_ignore_ascii_case(&ours) || server.access().public_url.as_deref().is_some_and(|p| p.trim_end_matches('/').eq_ignore_ascii_case(origin))
 }
 
 /// Adresse réelle du client : celle de la connexion, ou celle donnée par un proxy de confiance
@@ -176,7 +182,7 @@ fn canonical(ip: IpAddr) -> IpAddr {
 }
 
 pub fn origin_of(server: &Server, peer: SocketAddr, headers: &HeaderMap, client: &str) -> Origin {
-    let (ip, via) = client_ip(peer.ip(), headers, &server.settings.trusted_proxies);
+    let (ip, via) = client_ip(peer.ip(), headers, &server.access().trusted_proxies);
     Origin { ip, via, client: client.chars().filter(|c| !c.is_control()).take(80).collect() }
 }
 
@@ -231,18 +237,21 @@ fn web_session(server: &Server, headers: &HeaderMap) -> Result<Granted, Response
 struct LoginForm {
     user: String,
     password: String,
+    /// Code de double authentification (ou code de secours), quand il est demandé.
+    #[serde(default)]
+    code: Option<String>,
 }
 
 async fn web_login(State(server): State<Arc<Server>>, Extension(Peer(peer)): Extension<Peer>, headers: HeaderMap, Json(f): Json<LoginForm>) -> Response {
     let from = origin_of(&server, peer, &headers, &user_agent(&headers));
-    match server.auth.login(&f.user, &f.password, &from, false, true).await {
+    match server.auth.login(&f.user, &f.password, f.code.as_deref(), &from, false, true).await {
         Ok(g) => {
             let mut res = Json(json!({ "user": g.user, "default_credentials": g.default_credentials, "perms": g.perms })).into_response();
             res.headers_mut().insert(header::SET_COOKIE, session_cookie(&g.token, 12 * 3600));
             res
         }
         Err(d) => {
-            let mut res = denied(StatusCode::UNAUTHORIZED, d.reason);
+            let mut res = (StatusCode::UNAUTHORIZED, Json(json!({ "error": d.reason, "need_code": d.need_code }))).into_response();
             if let Some(s) = d.retry_after {
                 res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(s.as_secs().max(1)));
             }
@@ -262,7 +271,15 @@ async fn web_logout(State(server): State<Arc<Server>>, Extension(Peer(peer)): Ex
 
 async fn web_me(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
     match web_session(&server, &headers) {
-        Ok(g) => Json(json!({ "user": g.user, "default_credentials": g.default_credentials, "perms": g.perms, "server": server.server_info() })).into_response(),
+        Ok(g) => Json(json!({
+            "user": g.user,
+            "default_credentials": g.default_credentials,
+            "perms": g.perms,
+            "server": server.server_info(),
+            "mfa": server.auth.mfa_status(&g.user),
+            "setup_done": server.setup_done(),
+        }))
+        .into_response(),
         Err(r) => r,
     }
 }
@@ -306,6 +323,164 @@ async fn web_revoke(State(server): State<Arc<Server>>, Extension(Peer(peer)): Ex
     match server.auth.revoke(&g.user, &f.id, &origin_of(&server, peer, &headers, &user_agent(&headers))) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => denied(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+// ---------- Double authentification ----------
+
+#[derive(Deserialize)]
+struct CodeForm {
+    code: String,
+}
+
+#[derive(Deserialize)]
+struct DisableMfaForm {
+    password: String,
+    code: String,
+}
+
+/// Nouveau secret et son QR code (image SVG en `data:`, permise par la CSP).
+async fn web_mfa_start(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
+    let g = match web_session(&server, &headers) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    let started = server.auth.mfa_start(&g.user, &g.session_hash).and_then(|(secret, uri)| Ok((super::totp::qr_svg(&uri)?, secret, uri)));
+    match started {
+        Ok((svg, secret, uri)) => {
+            use base64::Engine;
+            let qr = format!("data:image/svg+xml;base64,{}", base64::engine::general_purpose::STANDARD.encode(svg));
+            Json(json!({ "secret": secret, "uri": uri, "qr": qr })).into_response()
+        }
+        Err(e) => denied(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+async fn web_mfa_confirm(State(server): State<Arc<Server>>, Extension(Peer(peer)): Extension<Peer>, headers: HeaderMap, Json(f): Json<CodeForm>) -> Response {
+    let g = match web_session(&server, &headers) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    let from = origin_of(&server, peer, &headers, &user_agent(&headers));
+    match server.auth.mfa_confirm(&g.user, &g.session_hash, &f.code, &from) {
+        Ok(codes) => Json(json!({ "recovery": codes })).into_response(),
+        Err(e) => denied(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+async fn web_mfa_recovery(State(server): State<Arc<Server>>, Extension(Peer(peer)): Extension<Peer>, headers: HeaderMap, Json(f): Json<CodeForm>) -> Response {
+    let g = match web_session(&server, &headers) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    let from = origin_of(&server, peer, &headers, &user_agent(&headers));
+    match server.auth.mfa_new_recovery(&g.user, &f.code, &from) {
+        Ok(codes) => Json(json!({ "recovery": codes })).into_response(),
+        Err(e) => denied(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+async fn web_mfa_disable(State(server): State<Arc<Server>>, Extension(Peer(peer)): Extension<Peer>, headers: HeaderMap, Json(f): Json<DisableMfaForm>) -> Response {
+    let g = match web_session(&server, &headers) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    let from = origin_of(&server, peer, &headers, &user_agent(&headers));
+    match server.auth.mfa_disable(&g.user, &f.password, &f.code, &from).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => denied(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    }
+}
+
+// ---------- Accès depuis Internet, guide de première configuration ----------
+
+/// Session de la page avec le droit « Sécurité », ou 401 / 403.
+#[allow(clippy::result_large_err)]
+fn security_session(server: &Server, headers: &HeaderMap) -> Result<Granted, Response> {
+    let g = web_session(server, headers)?;
+    if g.can(crate::api::Perm::Security) {
+        Ok(g)
+    } else {
+        Err(denied(StatusCode::FORBIDDEN, "droit « Sécurité » nécessaire"))
+    }
+}
+
+/// fail2ban surveille-t-il le journal des connexions ? (`None` : on ne peut pas le savoir ici.)
+fn fail2ban_jail() -> Option<bool> {
+    cfg!(target_os = "linux").then(|| std::path::Path::new("/etc/fail2ban/jail.d/homesmart.local").exists())
+}
+
+async fn web_access(State(server): State<Arc<Server>>, Extension(Peer(peer)): Extension<Peer>, headers: HeaderMap) -> Response {
+    let g = match security_session(&server, &headers) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    let access = server.access();
+    let from = origin_of(&server, peer, &headers, "");
+    let loopback_only = server.settings.listen.iter().all(|a| a.parse::<SocketAddr>().is_ok_and(|s| s.ip().is_loopback()));
+    Json(json!({
+        "public_url": access.public_url,
+        "trusted_proxies": access.trusted_proxies.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+        "listen": server.settings.listen,
+        "tls_mode": server.certs.mode(),
+        "fingerprint": server.certs.fingerprint(),
+        "loopback_only": loopback_only,
+        "via_proxy": from.via.is_some(),
+        "client_ip": from.ip.to_string(),
+        "client_local": super::auth::is_local(from.ip),
+        "checks": {
+            "default_credentials": server.auth.default_credentials(),
+            "mfa": server.auth.mfa_status(&g.user).enabled,
+            "fail2ban": fail2ban_jail(),
+        },
+        "settings_file": server.paths.settings.display().to_string(),
+        "web_settings_file": server.paths.web_settings().display().to_string(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct AccessForm {
+    #[serde(default)]
+    public_url: String,
+    #[serde(default)]
+    trusted_proxies: Vec<String>,
+}
+
+async fn web_set_access(State(server): State<Arc<Server>>, headers: HeaderMap, Json(f): Json<AccessForm>) -> Response {
+    let g = match security_session(&server, &headers) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    let url = match super::normalize_public_url(&f.public_url) {
+        Ok(u) => u,
+        Err(e) => return denied(StatusCode::BAD_REQUEST, format!("{e:#}")),
+    };
+    let mut proxies = Vec::new();
+    for p in f.trusted_proxies.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        match p.parse::<IpAddr>() {
+            Ok(ip) => proxies.push(ip),
+            Err(_) => return denied(StatusCode::BAD_REQUEST, format!("« {p} » n'est pas une adresse IP")),
+        }
+    }
+    match server.set_access(url, proxies, &g.user) {
+        Ok(a) => Json(json!({ "public_url": a.public_url, "trusted_proxies": a.trusted_proxies.iter().map(|p| p.to_string()).collect::<Vec<_>>() })).into_response(),
+        Err(e) => denied(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetupForm {
+    done: bool,
+}
+
+async fn web_setup(State(server): State<Arc<Server>>, headers: HeaderMap, Json(f): Json<SetupForm>) -> Response {
+    if let Err(r) = security_session(&server, &headers) {
+        return r;
+    }
+    match server.set_setup_done(f.done) {
+        Ok(()) => Json(json!({ "setup_done": f.done })).into_response(),
+        Err(e) => denied(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     }
 }
 

@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Arch: configure the service after install / upgrade; stop it before removal (data is kept).
 post_install() {
-    /usr/share/homesmart/install.sh --package
+    /usr/share/homesmart/install.sh --package --yes
 }
 post_upgrade() {
     post_install

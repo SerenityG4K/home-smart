@@ -24,6 +24,7 @@ class _LoginPageState extends State<LoginPage> {
   late final _server = TextEditingController(text: widget.client.profile.server.isNotEmpty ? widget.client.profile.server : (widget.initialServer ?? ''));
   late final _user = TextEditingController(text: widget.client.profile.user);
   final _password = TextEditingController();
+  final _code = TextEditingController();
   late bool _remember = widget.client.profile.remember;
   bool _hidden = true;
   String? _error;
@@ -35,6 +36,7 @@ class _LoginPageState extends State<LoginPage> {
     _server.dispose();
     _user.dispose();
     _password.dispose();
+    _code.dispose();
     super.dispose();
   }
 
@@ -78,8 +80,9 @@ class _LoginPageState extends State<LoginPage> {
                 const SizedBox(height: 28),
                 if (s.phase == LinkPhase.untrusted) _untrusted(s),
                 if (s.phase == LinkPhase.changed) _changed(s),
-                if (s.phase != LinkPhase.untrusted && s.phase != LinkPhase.changed) ..._form(busy),
-                if (error != null && s.phase != LinkPhase.untrusted && s.phase != LinkPhase.changed) ...[
+                if (s.phase == LinkPhase.needCode) _needCode(s),
+                if (!const [LinkPhase.untrusted, LinkPhase.changed, LinkPhase.needCode].contains(s.phase)) ..._form(busy),
+                if (error != null && !const [LinkPhase.untrusted, LinkPhase.changed, LinkPhase.needCode].contains(s.phase)) ...[
                   const SizedBox(height: 16),
                   Text(error, key: const Key('login-error'), textAlign: TextAlign.center, style: const TextStyle(color: Palette.crit)),
                 ],
@@ -184,6 +187,46 @@ class _LoginPageState extends State<LoginPage> {
             child: const Text('Elle est identique : se connecter'),
           ),
           TextButton(onPressed: client.cancel, child: const Text('Elle est différente : annuler')),
+        ],
+      );
+
+  void _sendCode() {
+    if (_code.text.replaceAll(RegExp(r'[^0-9A-Za-z]'), '').length < 6) {
+      return;
+    }
+    client.submitCode(_code.text);
+    _code.clear();
+  }
+
+  Widget _needCode(LinkState s) => _panel(
+        color: Palette.accent,
+        icon: Icons.phonelink_lock_rounded,
+        title: 'Double authentification',
+        children: [
+          const Text('Tape le code à 6 chiffres de ton application (Aegis, 2FAS, Google Authenticator…), ou l\'un de tes codes de secours.',
+              style: TextStyle(color: Palette.muted)),
+          const SizedBox(height: 14),
+          TextField(
+            key: const Key('code'),
+            controller: _code,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            autofillHints: const [AutofillHints.oneTimeCode],
+            autocorrect: false,
+            enableSuggestions: false,
+            maxLength: 11,
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontSize: 24, letterSpacing: 6, fontWeight: FontWeight.w600),
+            onSubmitted: (_) => _sendCode(),
+            decoration: const InputDecoration(hintText: '123 456', counterText: ''),
+          ),
+          if (s.reason != null) ...[
+            const SizedBox(height: 8),
+            Text(s.reason!, key: const Key('code-error'), textAlign: TextAlign.center, style: const TextStyle(color: Palette.crit)),
+          ],
+          const SizedBox(height: 14),
+          FilledButton(key: const Key('send-code'), onPressed: _sendCode, child: const Text('Valider')),
+          TextButton(onPressed: client.cancel, child: const Text('Annuler')),
         ],
       );
 

@@ -36,6 +36,14 @@ pub enum ConnEvent {
     CertReloaded,
     /// Identifiants remis à admin/admin depuis la machine du serveur.
     AdminReset,
+    /// Code de double authentification faux (mot de passe juste).
+    MfaFailed,
+    /// Compte sans double authentification refusé depuis Internet.
+    MfaRequired,
+    /// Code de secours utilisé à la place d'un code de l'application.
+    MfaRecovery,
+    MfaEnabled,
+    MfaDisabled,
 }
 
 impl ConnEvent {
@@ -58,19 +66,24 @@ impl ConnEvent {
             ConnEvent::PasswordChanged => "PASSWORD_CHANGED",
             ConnEvent::CertReloaded => "CERT_RELOADED",
             ConnEvent::AdminReset => "ADMIN_RESET",
+            ConnEvent::MfaFailed => "MFA_FAILED",
+            ConnEvent::MfaRequired => "MFA_REQUIRED",
+            ConnEvent::MfaRecovery => "MFA_RECOVERY",
+            ConnEvent::MfaEnabled => "MFA_ENABLED",
+            ConnEvent::MfaDisabled => "MFA_DISABLED",
         }
     }
 
     pub fn from_str(s: &str) -> Option<ConnEvent> {
         use ConnEvent::*;
-        [LoginOk, LoginFailed, Throttled, Blocked, DefaultRefused, Resumed, TokenRefused, Logout, SessionExpired, SessionRevoked, WsOpen, WsClose, PlainHttp, OriginRefused, PasswordChanged, CertReloaded, AdminReset]
+        [LoginOk, LoginFailed, Throttled, Blocked, DefaultRefused, Resumed, TokenRefused, Logout, SessionExpired, SessionRevoked, WsOpen, WsClose, PlainHttp, OriginRefused, PasswordChanged, CertReloaded, AdminReset, MfaFailed, MfaRequired, MfaRecovery, MfaEnabled, MfaDisabled]
             .into_iter()
             .find(|e| e.as_str() == s)
     }
 
     /// Événement à surveiller (affiché en rouge, filtre « échecs seulement »).
     pub fn is_failure(self) -> bool {
-        matches!(self, ConnEvent::LoginFailed | ConnEvent::Throttled | ConnEvent::Blocked | ConnEvent::DefaultRefused | ConnEvent::TokenRefused | ConnEvent::PlainHttp | ConnEvent::OriginRefused)
+        matches!(self, ConnEvent::LoginFailed | ConnEvent::Throttled | ConnEvent::Blocked | ConnEvent::DefaultRefused | ConnEvent::TokenRefused | ConnEvent::PlainHttp | ConnEvent::OriginRefused | ConnEvent::MfaFailed | ConnEvent::MfaRequired)
     }
 
     /// En clair, pour l'interface.
@@ -93,6 +106,11 @@ impl ConnEvent {
             ConnEvent::PasswordChanged => "Identifiants changés",
             ConnEvent::CertReloaded => "Certificat rechargé",
             ConnEvent::AdminReset => "Identifiants remis par défaut",
+            ConnEvent::MfaFailed => "Code de double authentification refusé",
+            ConnEvent::MfaRequired => "Sans double authentification : refusé depuis Internet",
+            ConnEvent::MfaRecovery => "Code de secours utilisé",
+            ConnEvent::MfaEnabled => "Double authentification activée",
+            ConnEvent::MfaDisabled => "Double authentification désactivée",
         }
     }
 }

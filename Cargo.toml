@@ -60,7 +60,7 @@ assets = [
 
 [package.metadata.generate-rpm]
 name = "homesmart-server"
-post_install_script = "/usr/share/homesmart/install.sh --package"
+post_install_script = "/usr/share/homesmart/install.sh --package --yes"
 pre_uninstall_script = "if [ $1 -eq 0 ]; then systemctl disable --now homesmart.service >/dev/null 2>&1 || true; fi"
 assets = [
     { source = "target/release/homesmart-server", dest = "/usr/bin/homesmart-server", mode = "755" },

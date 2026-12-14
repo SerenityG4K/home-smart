@@ -12,7 +12,9 @@ The server speaks **HTTPS only** (a plain HTTP connection is cut without a reply
 
 First start: account **admin / admin**. Both the client and the web page show a permanent warning
 until you change it, and **admin / admin is refused from the Internet** (only accepted from your
-local network) as long as it is in use.
+local network) as long as it is in use. The web page then guides the **first configuration**: your
+identifier and password, **two-factor authentication** (6-digit codes from a phone app; without it an
+account is refused from the Internet), and the Internet access.
 
 ## External dependencies
 
@@ -23,11 +25,11 @@ local network) as long as it is in use.
 | H.265 cameras, recordings export (optional) | `ffmpeg` | `ffmpeg` (RPM Fusion; RHEL: EPEL + RPM Fusion) | `ffmpeg` |
 | Firewall ban after repeated failed logins (optional) | `fail2ban` | `fail2ban` (EPEL on RHEL) | `fail2ban` |
 | Internet access through a reverse proxy (optional) | `nginx` or `apache2` | `nginx` or `httpd` + `mod_ssl` | `nginx` or `apache` |
-| Let's Encrypt certificate (optional) | `certbot python3-certbot-nginx` (or `-apache`) | `certbot python3-certbot-nginx` | `certbot certbot-nginx` |
+| Let's Encrypt certificate (optional) | `certbot` | `certbot` (EPEL on RHEL) | `certbot` |
 | To build: Rust ([rustup](https://rustup.rs)), a C/C++ compiler | `build-essential pkg-config` | `gcc gcc-c++ make` | `base-devel` |
 
-`install.sh` installs `ca-certificates`, and `ffmpeg` / `fail2ban` when asked (`--with-ffmpeg`,
-`--with-fail2ban`). The reverse proxy and certbot are yours to install (sections below).
+`install.sh` installs what your answers need: `ca-certificates` always; `ffmpeg`, `fail2ban`, and
+nginx or Apache with `certbot` and `openssl` when you choose them.
 
 ## Build
 
@@ -44,10 +46,44 @@ For a Raspberry Pi / ARM board: the same on the board, or cross-build for `aarch
 ### With the script (any of the three families)
 
 ```bash
-sudo deploy/linux/install.sh target/release/homesmart-server target/release/homesmart-cli --with-ffmpeg --with-fail2ban
-# behind nginx / Apache on the same machine:
-sudo deploy/linux/install.sh target/release/homesmart-server --listen 127.0.0.1:8130
+sudo deploy/linux/install.sh target/release/homesmart-server target/release/homesmart-cli
 ```
+
+It asks its questions in the terminal (in French when the system is, otherwise in English; Enter
+keeps the proposed answer):
+
+1. **Already installed?** Update (keep the settings) or reconfigure the access. Data and accounts are
+   kept either way.
+2. **Access**: the home network only (`https://<machine>:8130`); the Internet too **through nginx** or
+   **through Apache** with a Let's Encrypt certificate; or behind a proxy you already run
+   (`127.0.0.1:8130`).
+3. With nginx / Apache: the **domain name** (it shows where its DNS points: your box must forward
+   ports 80 and 443 to this machine), an optional e-mail for expiry notices, **your acceptance of the
+   Let's Encrypt terms**, and whether the server stays reachable directly on the home network
+   (port 8130, handy when the box cannot loop back to its own public address).
+4. FFmpeg, fail2ban (proposed with Internet access), opening the ports in ufw / firewalld when one is
+   active, and an optional **export file to import** (e.g. from your Windows PC, see below).
+5. A summary, then a confirmation.
+
+With nginx / Apache it installs the web server and certbot, writes the virtual host (HTTP on port 80
+for the Let's Encrypt challenge and a redirection, HTTPS on 443 to `https://127.0.0.1:8130` with the
+server's certificate pinned, WebSocket included), gets the certificate (`certbot certonly --webroot`,
+renewed by certbot's timer, which then reloads the web server), allows the proxy under SELinux, and
+sets `public_url`. Choosing another access later removes the virtual host it wrote before. Settings
+made in the web page (`/var/lib/homesmart/server.web.json`) are reset when you reconfigure, except
+"first configuration done".
+
+Without questions (scripts, provisioning): `--yes` plus options, e.g.
+
+```bash
+sudo deploy/linux/install.sh ./homesmart-server --yes                          # update, or home network
+sudo deploy/linux/install.sh ./homesmart-server --yes --access nginx --domain maison.example.com \
+     --email me@example.com --agree-tos --with-fail2ban --open-firewall
+```
+
+Options: `--access lan|nginx|apache|proxy`, `--domain`, `--email`, `--agree-tos`, `--lan-too` /
+`--no-lan`, `--listen ADDR`, `--with-ffmpeg`, `--with-fail2ban`, `--open-firewall`, `--import FILE`,
+`--reconfigure`, `--lang fr|en`, `--yes`, `--package` (`--help` lists them).
 
 It creates:
 
@@ -61,8 +97,9 @@ It creates:
 - `homesmart-admin` (see below);
 - the fail2ban filter and jail, if fail2ban is installed.
 
-It starts the service and prints the address and the **certificate fingerprint**. It never opens
-your firewall itself: it prints the command (`ufw allow 8130/tcp` or `firewall-cmd …`).
+It starts the service and prints the address of the **web administration page** and the
+**certificate fingerprint**. It opens the firewall only when you say so; otherwise it prints the
+command (`ufw allow 8130/tcp` or `firewall-cmd …`).
 
 ### With a package
 
@@ -76,20 +113,50 @@ cargo generate-rpm && sudo dnf install ./target/generate-rpm/homesmart-server-*.
 cd deploy/linux/arch && makepkg -si
 ```
 
-The package runs `/usr/share/homesmart/install.sh --package` after installing (same steps, binaries
-in `/usr/bin`; its dependencies come with the package). Removing it stops the service and keeps your
+The package runs `/usr/share/homesmart/install.sh --package --yes` after installing (same steps,
+binaries in `/usr/bin`, home network access; its dependencies come with the package). For the
+questions (nginx / Apache, Let's Encrypt…): `sudo /usr/share/homesmart/install.sh --package
+--reconfigure`. Removing it stops the service and keeps your
 data. The package needs at least the C library of the machine that built it: build it on the oldest
 release you install it on (or on that machine).
 
-## First connection
+## First configuration (web page)
+
+Open the address printed by the installer, e.g. `https://192.168.1.10:8130/admin` (or
+`https://maison.example.com/admin` behind nginx / Apache). With the self-signed certificate the
+browser warns once: compare the fingerprint it shows with the one printed by the installer
+(`sudo homesmart-admin fingerprint`). Sign in with **admin / admin**: a three-step guide opens. Each
+step can wait ("Later") and stays available further down the page afterwards.
+
+1. **Identifier and password**: keep `admin` or choose another identifier, and a real password
+   (10 characters at least). Until then the red banner stays.
+2. **Two-factor authentication**: scan the QR code with an authenticator app (Aegis or 2FAS, free and
+   open source; Google or Microsoft Authenticator, Bitwarden…), or type the key shown under it, then
+   type the 6-digit code it displays. You then get **10 recovery codes**, shown once (download them
+   as a text file and keep them away from the phone): each one replaces a code once if the phone is
+   lost. From then on, every sign-in with a password asks for a code: web page, desktop client,
+   mobile app. Resuming a session ("stay connected") does not. **An account without two-factor
+   authentication is refused from the Internet** (it still works from the home network).
+3. **Internet access**: what the installer set up (listening address, certificate, proxy), a
+   checklist (password changed, two-factor authentication, fail2ban, proxy), and the **public
+   address** and **trusted proxies**, applied at once. Changing the listening address, the proxy or
+   the certificate is the installer's job: rerun it, it offers to reconfigure.
+
+Lost phone and no recovery code left: `sudo homesmart-admin reset-admin` on the server puts the
+administrator back to admin / admin **without** two-factor authentication, and closes its sessions.
+
+## First connection of a client
 
 1. On the PC, start `homesmart` (the client) and enter the server address, e.g.
    `https://192.168.1.10:8130`, identifier `admin`, password `admin`.
 2. The client shows the **certificate fingerprint** of the server: compare it with the one printed by
    the installer (or `sudo homesmart-admin fingerprint`). Same: accept. The client remembers it and
    refuses any other certificate afterwards (red warning if it ever changes).
-3. Change the identifier and password right away: **Sécurité** (Security) page, or the web page
-   `https://<server>:8130/admin`. At least 10 characters. Your other sessions are closed.
+3. Change the identifier and password right away if the web page guide has not done it: **Sécurité**
+   (Security) page, or the web page `https://<server>:8130/admin`. At least 10 characters. Your
+   other sessions are closed.
+4. Two-factor authentication on: after the password, the client asks for the 6-digit code (or a
+   recovery code). It is set up in the web page only.
 
 A client whose server runs on the same machine (`https://127.0.0.1:8130`) trusts its certificate
 without asking only if it is the one stored in that server's data folder (any program can listen on
@@ -102,7 +169,8 @@ sudo systemctl status homesmart        # state
 sudo journalctl -u homesmart -f        # server log (devices, cameras, connections)
 sudo tail -f /var/log/homesmart/connections.log
 sudo homesmart-admin fingerprint       # certificate fingerprint
-sudo homesmart-admin reset-admin       # lost password: back to admin / admin, admin sessions closed
+sudo homesmart-admin reset-admin       # lost password: back to admin / admin, admin sessions closed,
+                                       # two-factor authentication removed
                                        # (the service is stopped meanwhile, then started again)
 sudo systemctl reload homesmart        # re-read the TLS certificate (renewal)
 ```
@@ -128,11 +196,18 @@ Settings, `/etc/homesmart/server.json`:
 | `trusted_proxies` | the only addresses whose `X-Forwarded-For` is believed (real client address for the logs and the login throttling) |
 | `public_url` | your public address, accepted as origin of the web page behind a proxy |
 
-Restart after editing: `sudo systemctl restart homesmart`.
+Restart after editing: `sudo systemctl restart homesmart`. The web page can change `public_url` and
+`trusted_proxies` without a restart; it writes them to `/var/lib/homesmart/server.web.json` (the
+service cannot write in `/etc`), which takes precedence over `server.json`.
 
 ## Access from outside (like Home Assistant)
 
-Two ways; in both cases **change admin / admin first** (it is refused from the Internet anyway).
+`install.sh` sets up nginx or Apache with Let's Encrypt for you (answer "Internet too" to the access
+question). The configurations below are what it writes, for reference or for a proxy you run
+yourself.
+
+Two ways; in both cases **change admin / admin first** and **turn on two-factor authentication**
+(both are required from the Internet).
 
 - **Reverse proxy (recommended)**: nginx or Apache on port 443 with a Let's Encrypt certificate,
   forwarding to the server over HTTPS on `127.0.0.1:8130`. Only 443 is open on your router.
@@ -286,6 +361,12 @@ keeps its own (admin / admin until changed).
   sent in parallel are throttled like successive ones; changing the credentials (current password)
   is throttled the same way. Made-up account names never wipe the throttling of a real account.
 - **Default credentials**: permanent warning; refused from the Internet.
+- **Two-factor authentication**: TOTP (RFC 6238: HMAC-SHA1, 6 digits, 30 s, one step of clock
+  tolerance each way), asked at every sign-in with a password; a code is never accepted twice; the
+  secret is kept encrypted with the accounts; 10 single-use recovery codes, of which the server keeps
+  only a SHA-256. A wrong code counts as a failed try (same throttling, `MFA_FAILED` in the log,
+  fail2ban). **Accounts without it are refused from the Internet** (`MFA_REQUIRED`). Turning it off
+  takes the password and a code; `reset-admin` (root on the server) removes it.
 - **Web page**: cookie `Secure; HttpOnly; SameSite=Strict`, custom header required on every change
   (CSRF), strict Content-Security-Policy (no inline or external script), `X-Frame-Options: DENY`,
   HSTS. The real-time channel refuses pages from other sites (`Origin`).
@@ -307,6 +388,7 @@ keeps its own (admin / admin until changed).
 ## Checklist before opening to the Internet
 
 - [ ] admin / admin changed (no red banner left in the client)
+- [ ] two-factor authentication on, recovery codes kept away from the phone
 - [ ] reverse proxy with Let's Encrypt, the server listening on `127.0.0.1:8130`
 - [ ] only 443 forwarded by the router
 - [ ] fail2ban active (`sudo fail2ban-client status homesmart`)
@@ -332,6 +414,14 @@ On Ubuntu 26.04 (WSL2, systemd 259), with the desktop client on Windows connecti
 - the `.deb` package (install, remove keeping the data, reinstall);
 - the whole test suite on Linux.
 
-Not tested yet: RHEL / Rocky / Fedora and Arch (`dnf` / `pacman` paths, `.rpm`, `PKGBUILD`), a TPM2
-chip, Let's Encrypt itself (needs a public domain), a real exposure to the Internet: report what
-breaks.
+On 2026-12-14, same machine: the interactive `install.sh` (French), first install for the home
+network, then reconfigured behind nginx 1.28, then behind Apache 2.4.66 listening on `127.0.0.1` only
+(local test certificate instead of Let's Encrypt, `HOMESMART_INSTALL_TEST_CERT=1`): HTTP→HTTPS
+redirection, ACME path served, web page and sign-in through the proxy with the public origin, the
+clients' WebSocket (101), the previous web server's virtual host removed; `--yes` updates keeping the
+settings, `--access lan` closing the proxy, `--yes` refused without `--agree-tos`. Two-factor
+authentication: server tests, the desktop client end to end, the mobile app against a demo server.
+
+Not tested yet: RHEL / Rocky / Fedora and Arch (`dnf` / `pacman` paths, nginx / Apache layouts
+there, `.rpm`, `PKGBUILD`), a TPM2 chip, Let's Encrypt itself (needs a public domain), a real
+exposure to the Internet: report what breaks.

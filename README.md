@@ -40,7 +40,10 @@ HomeSmart is a **server** and a **thin client**:
   accounts), ideally on a Linux machine that stays on, and speaks **HTTPS only** (port 8130);
 - `homesmart`, the desktop application, signs in to it with an account (**admin / admin** at first,
   to change right away) and only displays and sends commands: no device, key or password on the PC;
-- a web administration page is served at `https://<server>:8130/admin`;
+- a web administration page is served at `https://<server>:8130/admin`; it guides the first
+  configuration (your password, **two-factor authentication**, Internet access);
+- on Linux, `sudo deploy/linux/install.sh` installs the server by asking a few questions, including
+  Internet access through nginx or Apache with a Let's Encrypt certificate;
 - the **mobile app** (Android and iPhone, `mobile/`) is a second thin client: devices, live cameras,
   log and alerts, same accounts and same certificate check. See **[mobile/README.md](mobile/README.md)**.
 

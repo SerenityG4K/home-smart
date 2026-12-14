@@ -55,7 +55,16 @@ impl Perm {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
     /// Connexion par mot de passe. `client` : nom affiché dans les sessions (« HomeSmart (Bureau) »).
-    Login { user: String, password: String, client: String, remember: bool, protocol: u32 },
+    /// `code` : code de double authentification (ou code de secours), quand le serveur l'a demandé.
+    Login {
+        user: String,
+        password: String,
+        client: String,
+        remember: bool,
+        protocol: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
     /// Reprise d'une session par son jeton.
     Resume { token: String, client: String, protocol: u32 },
     /// Appel d'une méthode du serveur.
@@ -102,8 +111,15 @@ pub struct WatchCam {
 pub enum ServerMsg {
     /// Authentification acceptée.
     Welcome(Welcome),
-    /// Authentification refusée (la connexion se ferme).
-    Denied { reason: String, #[serde(default)] retry_after_s: Option<u64> },
+    /// Authentification refusée (la connexion se ferme). `need_code` : mot de passe juste, il faut
+    /// (encore) le code de double authentification : le client le demande puis recommence.
+    Denied {
+        reason: String,
+        #[serde(default)]
+        retry_after_s: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        need_code: bool,
+    },
     /// Réponse à un appel : `ok` ou `err`.
     Reply { id: u64, #[serde(default)] ok: Option<Value>, #[serde(default)] err: Option<String> },
     /// Réponse à une lecture groupée : seules les valeurs changées (index dans la demande).
@@ -134,6 +150,9 @@ pub struct Welcome {
     pub perms: Vec<Perm>,
     /// Les identifiants par défaut (admin/admin) sont encore en service.
     pub default_credentials: bool,
+    /// Double authentification activée sur ce compte.
+    #[serde(default)]
+    pub mfa: bool,
     pub server: ServerInfo,
     /// Session abrégée (8 caractères), pour la reconnaître dans la liste.
     pub session: String,
@@ -260,7 +279,7 @@ mod tests {
 
     #[test]
     fn messages_round_trip() {
-        let m = ClientMsg::Login { user: "admin".into(), password: "x".into(), client: "HomeSmart".into(), remember: true, protocol: PROTOCOL };
+        let m = ClientMsg::Login { user: "admin".into(), password: "x".into(), client: "HomeSmart".into(), remember: true, protocol: PROTOCOL, code: None };
         let text = serde_json::to_string(&m).unwrap();
         assert!(text.contains(r#""t":"login""#), "{text}");
         assert!(matches!(serde_json::from_str::<ClientMsg>(&text).unwrap(), ClientMsg::Login { remember: true, .. }));

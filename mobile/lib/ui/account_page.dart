@@ -39,6 +39,15 @@ class AccountPage extends StatelessWidget {
           if (w != null) ...[
             const Divider(),
             ListTile(leading: const Icon(Icons.key_rounded), title: Text('Session ${w.session}'), subtitle: Text(client.clientName)),
+            const Divider(),
+            ListTile(
+              key: const Key('mfa-status'),
+              leading: Icon(w.mfa ? Icons.phonelink_lock_rounded : Icons.no_encryption_rounded, color: w.mfa ? Palette.accent : Palette.warn),
+              title: Text(w.mfa ? 'Double authentification activée' : 'Double authentification pas activée'),
+              subtitle: Text(w.mfa
+                  ? 'Un code à 6 chiffres est demandé à chaque connexion par mot de passe.'
+                  : 'Ce compte est refusé depuis Internet. Active-la dans la page d\'administration web du serveur (/admin).'),
+            ),
           ],
         ]),
       ),

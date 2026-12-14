@@ -9,11 +9,15 @@
 //!   attend 2, 4, 8… s ; 20 échecs dans l'heure bloquent l'adresse une heure.
 //! - Identifiants par défaut (admin/admin) : signalés à chaque connexion (avertissement permanent
 //!   chez le client) et refusés depuis Internet.
+//! - Double authentification (codes à 6 chiffres, `totp`) : demandée à chaque connexion par mot
+//!   de passe des comptes qui l'ont activée (pas à la reprise par jeton). Un compte qui ne l'a pas
+//!   activée est refusé depuis Internet, comme admin/admin.
 //!
 //! Comptes et sessions vivent dans `accounts.json`, chiffré au repos par `protect` (clé du
 //! service sous Linux, DPAPI sous Windows).
 
 use super::connlog::{ConnEvent, ConnLog, ConnRecord};
+use super::totp;
 pub use crate::server_types::SessionView;
 use crate::api::{Perm, DEFAULT_PASSWORD, DEFAULT_USER};
 use anyhow::{anyhow, bail, Context, Result};
@@ -53,6 +57,52 @@ pub struct Account {
     pub created: DateTime<Utc>,
     #[serde(default)]
     pub changed: Option<DateTime<Utc>>,
+    /// Double authentification, si elle est activée.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mfa: Option<Mfa>,
+}
+
+/// Double authentification d'un compte.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Mfa {
+    /// Secret TOTP, en base32.
+    secret: String,
+    /// Dernier pas de 30 s accepté : ce code et les plus anciens ne servent plus.
+    #[serde(default)]
+    last_step: u64,
+    /// Empreintes des codes de secours encore valables.
+    #[serde(default)]
+    recovery: Vec<String>,
+    enabled: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for Mfa {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mfa").field("secret", &"••••").field("recovery_left", &self.recovery.len()).field("enabled", &self.enabled).finish()
+    }
+}
+
+/// État de la double authentification d'un compte, pour les pages.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct MfaStatus {
+    pub enabled: bool,
+    /// Codes de secours encore valables.
+    pub recovery_left: usize,
+    pub since: Option<DateTime<Utc>>,
+}
+
+/// Activation en cours : secret montré dans le QR code, pas encore confirmé par un code.
+struct Pending {
+    user: String,
+    secret: String,
+    at: Instant,
+}
+
+/// Quel second facteur a servi.
+enum Factor {
+    Code,
+    /// Code de secours ; il en reste tant.
+    Recovery(usize),
 }
 
 /// Une session ouverte.
@@ -116,6 +166,8 @@ pub struct Granted {
     pub user: String,
     pub perms: Vec<Perm>,
     pub default_credentials: bool,
+    /// Double authentification activée sur le compte.
+    pub mfa: bool,
     /// Jeton (seulement à la connexion par mot de passe).
     pub token: String,
     /// Empreinte du jeton : identifie la session côté serveur.
@@ -137,11 +189,17 @@ impl Granted {
 pub struct Denied {
     pub reason: String,
     pub retry_after: Option<Duration>,
+    /// Mot de passe juste : il manque le code de double authentification (ou il est faux).
+    pub need_code: bool,
 }
 
 impl Denied {
     fn new(reason: impl Into<String>) -> Denied {
-        Denied { reason: reason.into(), retry_after: None }
+        Denied { reason: reason.into(), retry_after: None, need_code: false }
+    }
+
+    fn code(reason: impl Into<String>) -> Denied {
+        Denied { reason: reason.into(), retry_after: None, need_code: true }
     }
 }
 
@@ -162,6 +220,15 @@ pub struct Auth {
     alert: Box<dyn Fn(crate::journal::Level, String) + Send + Sync>,
     /// Réglages d'Argon2 (allégés dans les essais).
     params: Params,
+    /// Activations de la double authentification en cours, par session.
+    pending_mfa: Mutex<HashMap<String, Pending>>,
+}
+
+/// Une activation non confirmée est oubliée au bout de 15 min.
+const PENDING_FOR: Duration = Duration::from_secs(15 * 60);
+
+fn unix_now() -> u64 {
+    Utc::now().timestamp().max(0) as u64
 }
 
 /// Réglages OWASP d'Argon2id : 19 Mio, 2 passes, 1 fil.
@@ -249,6 +316,7 @@ impl Auth {
             last_touch_save: Mutex::new(Instant::now()),
             alert,
             params,
+            pending_mfa: Mutex::default(),
         };
         let created = {
             let mut s = auth.store.lock().unwrap();
@@ -262,6 +330,7 @@ impl Auth {
                     default_credentials: true,
                     created: now,
                     changed: None,
+                    mfa: None,
                 });
                 true
             } else {
@@ -293,8 +362,9 @@ impl Auth {
         self.store.lock().unwrap().accounts.iter().any(|a| a.default_credentials)
     }
 
-    /// Connexion par mot de passe.
-    pub async fn login(&self, user: &str, password: &str, from: &Origin, remember: bool, web: bool) -> std::result::Result<Granted, Denied> {
+    /// Connexion par mot de passe, et code de double authentification si le compte l'a activée
+    /// (`code` absent : refus avec `need_code`, le client le demande puis recommence).
+    pub async fn login(&self, user: &str, password: &str, code: Option<&str>, from: &Origin, remember: bool, web: bool) -> std::result::Result<Granted, Denied> {
         let user = user.trim();
         // Avant tout (même le freinage, qui garde le nom) : rien de démesuré n'est retenu.
         if password.len() > 1024 || user.len() > 64 {
@@ -333,6 +403,31 @@ impl Auth {
             (self.alert)(crate::journal::Level::Warning, format!("Connexion avec admin/admin refusée depuis Internet ({}) : change les identifiants par défaut", from.ip));
             return Err(Denied::new("les identifiants par défaut (admin/admin) ne sont acceptés que depuis le réseau local : change-les d'abord"));
         }
+        if account.mfa.is_none() && !is_local(from.ip) {
+            self.log.record(rec(ConnEvent::MfaRequired).detail("compte sans double authentification, depuis Internet"));
+            (self.alert)(crate::journal::Level::Warning, format!("Connexion de « {} » refusée depuis Internet ({}) : ce compte n'a pas activé la double authentification", account.name, from.ip));
+            return Err(Denied::new("depuis Internet, ce compte doit d'abord activer la double authentification (page d'administration, depuis le réseau local)"));
+        }
+        if account.mfa.is_some() {
+            let Some(code) = code.map(str::trim).filter(|c| !c.is_empty()) else {
+                return Err(Denied::code("code de double authentification requis"));
+            };
+            match self.second_factor(&account.name, code) {
+                Some(Factor::Code) => {}
+                Some(Factor::Recovery(left)) => {
+                    self.log.record(rec(ConnEvent::MfaRecovery).detail(format!("{left} code(s) de secours restant(s)")));
+                    (self.alert)(crate::journal::Level::Warning, format!("Code de secours utilisé pour « {} » depuis {} ; il en reste {left}", account.name, from.ip));
+                }
+                None => {
+                    self.log.record(rec(ConnEvent::MfaFailed).detail("code incorrect"));
+                    if newly_blocked {
+                        self.log.record(rec(ConnEvent::Blocked).detail("20 échecs dans l'heure : adresse bloquée 1 h"));
+                        (self.alert)(crate::journal::Level::Critical, format!("Codes faux en série depuis {} : adresse bloquée 1 h", from.ip));
+                    }
+                    return Err(Denied::code("code incorrect (ou déjà utilisé) : vérifie que l'heure du téléphone est juste"));
+                }
+            }
+        }
         self.throttle.lock().unwrap().success(from.ip, &account.name);
         let token = new_token();
         let hash = token_hash(&token);
@@ -349,7 +444,7 @@ impl Auth {
         if let Err(e) = self.save() {
             tracing::error!("comptes du serveur : {e:#}");
         }
-        let g = Granted { user: account.name.clone(), perms: account.perms.clone(), default_credentials: account.default_credentials, token, session_hash: hash };
+        let g = Granted { user: account.name.clone(), perms: account.perms.clone(), default_credentials: account.default_credentials, mfa: account.mfa.is_some(), token, session_hash: hash };
         self.log.record(from.record(ConnEvent::LoginOk).user(&g.user).session(&g.short()).detail(if web { "page web" } else if remember { "se souvenir" } else { "" }));
         Ok(g)
     }
@@ -378,7 +473,7 @@ impl Auth {
                     sess.client = from.client.clone();
                     let user = sess.user.clone();
                     match s.accounts.iter().find(|a| a.name == user) {
-                        Some(a) => Ok(Granted { user, perms: a.perms.clone(), default_credentials: a.default_credentials, token: String::new(), session_hash: hash.clone() }),
+                        Some(a) => Ok(Granted { user, perms: a.perms.clone(), default_credentials: a.default_credentials, mfa: a.mfa.is_some(), token: String::new(), session_hash: hash.clone() }),
                         None => Err((ConnEvent::TokenRefused, user, String::new())),
                     }
                 }
@@ -432,7 +527,7 @@ impl Auth {
         let s = self.store.lock().unwrap();
         let sess = s.sessions.iter().find(|x| x.hash == session_hash)?;
         let a = s.accounts.iter().find(|a| a.name == sess.user)?;
-        Some(Granted { user: a.name.clone(), perms: a.perms.clone(), default_credentials: a.default_credentials, token: String::new(), session_hash: session_hash.to_string() })
+        Some(Granted { user: a.name.clone(), perms: a.perms.clone(), default_credentials: a.default_credentials, mfa: a.mfa.is_some(), token: String::new(), session_hash: session_hash.to_string() })
     }
 
     fn save_touch(&self) {
@@ -549,6 +644,123 @@ impl Auth {
         (self.alert)(crate::journal::Level::Info, format!("Identifiants du compte « {new_name} » changés{renamed} ; {closed} autre(s) session(s) fermée(s)"));
         Ok(new_name.to_string())
     }
+
+    // ---------- Double authentification ----------
+
+    /// Vérifie le second facteur : code de l'application (son pas est retenu : il ne resservira
+    /// pas) ou code de secours (effacé aussitôt).
+    fn second_factor(&self, user: &str, code: &str) -> Option<Factor> {
+        let factor = {
+            let mut s = self.store.lock().unwrap();
+            let mfa = s.accounts.iter_mut().find(|a| a.name == user)?.mfa.as_mut()?;
+            if totp::looks_like_recovery(code) {
+                let h = totp::recovery_hash(code);
+                let i = mfa.recovery.iter().position(|x| *x == h)?;
+                mfa.recovery.remove(i);
+                Factor::Recovery(mfa.recovery.len())
+            } else {
+                mfa.last_step = totp::verify(&mfa.secret, code, unix_now(), mfa.last_step)?;
+                Factor::Code
+            }
+        };
+        if let Err(e) = self.save() {
+            tracing::error!("comptes du serveur : {e:#}");
+        }
+        Some(factor)
+    }
+
+    pub fn mfa_status(&self, user: &str) -> MfaStatus {
+        let s = self.store.lock().unwrap();
+        let m = s.accounts.iter().find(|a| a.name == user).and_then(|a| a.mfa.as_ref());
+        MfaStatus { enabled: m.is_some(), recovery_left: m.map_or(0, |m| m.recovery.len()), since: m.map(|m| m.enabled) }
+    }
+
+    /// Commence l'activation : nouveau secret, gardé pour cette session jusqu'à sa confirmation par
+    /// un code. Renvoie le secret (base32) et le lien `otpauth://` du QR code.
+    pub fn mfa_start(&self, user: &str, session_hash: &str) -> Result<(String, String)> {
+        let has = self.store.lock().unwrap().accounts.iter().find(|a| a.name == user).ok_or_else(|| anyhow!("compte introuvable"))?.mfa.is_some();
+        if has {
+            bail!("la double authentification est déjà activée sur ce compte");
+        }
+        let secret = totp::new_secret();
+        let mut p = self.pending_mfa.lock().unwrap();
+        p.retain(|_, x| x.at.elapsed() < PENDING_FOR);
+        p.insert(session_hash.to_string(), Pending { user: user.to_string(), secret: secret.clone(), at: Instant::now() });
+        Ok((secret.clone(), totp::uri("HomeSmart", user, &secret)))
+    }
+
+    /// Confirme l'activation par un premier code ; renvoie les codes de secours, à montrer une
+    /// seule fois (le serveur n'en garde que l'empreinte).
+    pub fn mfa_confirm(&self, user: &str, session_hash: &str, code: &str, from: &Origin) -> Result<Vec<String>> {
+        let secret = match self.pending_mfa.lock().unwrap().get(session_hash) {
+            Some(x) if x.user == user && x.at.elapsed() < PENDING_FOR => x.secret.clone(),
+            _ => bail!("activation expirée : recommence (nouveau QR code)"),
+        };
+        let step = totp::verify(&secret, code, unix_now(), 0).ok_or_else(|| anyhow!("code incorrect : vérifie que l'heure du téléphone est juste, puis tape le code affiché"))?;
+        let codes = totp::recovery_codes();
+        {
+            let mut s = self.store.lock().unwrap();
+            let a = s.accounts.iter_mut().find(|a| a.name == user).ok_or_else(|| anyhow!("compte introuvable"))?;
+            if a.mfa.is_some() {
+                bail!("la double authentification est déjà activée sur ce compte");
+            }
+            a.mfa = Some(Mfa { secret, last_step: step, recovery: codes.iter().map(|c| totp::recovery_hash(c)).collect(), enabled: Utc::now() });
+        }
+        self.pending_mfa.lock().unwrap().remove(session_hash);
+        self.save()?;
+        self.log.record(from.record(ConnEvent::MfaEnabled).user(user).detail(format!("{} codes de secours remis", codes.len())));
+        (self.alert)(crate::journal::Level::Info, format!("Double authentification activée pour « {user} »"));
+        Ok(codes)
+    }
+
+    /// Nouveaux codes de secours (les anciens ne valent plus), contre un code de l'application.
+    pub fn mfa_new_recovery(&self, user: &str, code: &str, from: &Origin) -> Result<Vec<String>> {
+        self.throttle.lock().unwrap().attempt(from.ip, user, true, Instant::now()).map_err(|d| anyhow!("{}", d.reason))?;
+        if !matches!(self.second_factor(user, code), Some(Factor::Code)) {
+            self.log.record(from.record(ConnEvent::MfaFailed).user(user).detail("nouveaux codes de secours : code incorrect"));
+            bail!("code incorrect : tape le code affiché par l'application");
+        }
+        self.throttle.lock().unwrap().success(from.ip, user);
+        let codes = totp::recovery_codes();
+        {
+            let mut s = self.store.lock().unwrap();
+            let mfa = s.accounts.iter_mut().find(|a| a.name == user).and_then(|a| a.mfa.as_mut()).ok_or_else(|| anyhow!("double authentification pas activée"))?;
+            mfa.recovery = codes.iter().map(|c| totp::recovery_hash(c)).collect();
+        }
+        self.save()?;
+        self.log.record(from.record(ConnEvent::MfaEnabled).user(user).detail("nouveaux codes de secours ; les anciens ne valent plus"));
+        Ok(codes)
+    }
+
+    /// Désactive la double authentification : mot de passe et code (ou code de secours) exigés.
+    pub async fn mfa_disable(&self, user: &str, password: &str, code: &str, from: &Origin) -> Result<()> {
+        let account = self.store.lock().unwrap().accounts.iter().find(|a| a.name == user).cloned().ok_or_else(|| anyhow!("compte introuvable"))?;
+        if account.mfa.is_none() {
+            bail!("la double authentification n'est pas activée");
+        }
+        let newly_blocked = self.throttle.lock().unwrap().attempt(from.ip, user, true, Instant::now()).map_err(|d| anyhow!("{}", d.reason))?;
+        let password_ok = {
+            let _slot = self.hashing.acquire().await?;
+            let (params, hash, password) = (self.params.clone(), account.hash.clone(), password.to_string());
+            tokio::task::spawn_blocking(move || verify_password(&params, &hash, &password)).await.unwrap_or(false)
+        };
+        // Le code n'est consommé que si le mot de passe est juste.
+        if !password_ok || self.second_factor(user, code).is_none() {
+            self.log.record(from.record(ConnEvent::MfaFailed).user(user).detail("désactivation : mot de passe ou code incorrect"));
+            if newly_blocked {
+                self.log.record(from.record(ConnEvent::Blocked).user(user).detail("20 échecs dans l'heure : adresse bloquée 1 h"));
+            }
+            bail!("mot de passe ou code incorrect");
+        }
+        self.throttle.lock().unwrap().success(from.ip, user);
+        if let Some(a) = self.store.lock().unwrap().accounts.iter_mut().find(|a| a.name == user) {
+            a.mfa = None;
+        }
+        self.save()?;
+        self.log.record(from.record(ConnEvent::MfaDisabled).user(user));
+        (self.alert)(crate::journal::Level::Warning, format!("Double authentification désactivée pour « {user} » : ce compte est maintenant refusé depuis Internet"));
+        Ok(())
+    }
 }
 
 static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -569,8 +781,10 @@ pub fn reset_admin(path: &Path, log: &ConnLog) -> Result<()> {
             a.hash = hash;
             a.default_credentials = true;
             a.changed = Some(now);
+            // L'accès root à la machine est la voie de secours : le téléphone perdu ne bloque pas.
+            a.mfa = None;
         }
-        None => store.accounts.push(Account { name: DEFAULT_USER.into(), hash, perms: Perm::ALL.to_vec(), default_credentials: true, created: now, changed: None }),
+        None => store.accounts.push(Account { name: DEFAULT_USER.into(), hash, perms: Perm::ALL.to_vec(), default_credentials: true, created: now, changed: None, mfa: None }),
     }
     crate::protect::write_file(path, WHAT, &serde_json::to_vec(&store)?)?;
     log.record(ConnRecord::new(ConnEvent::AdminReset, IpAddr::from([127, 0, 0, 1])).user(DEFAULT_USER).client("homesmart-server reset-admin"));
@@ -657,17 +871,17 @@ impl Throttle {
             f.prune(now);
             if f.blocked_until.is_some() {
                 let left = f.wait(now, MAX_DELAY_IP).unwrap_or_default();
-                return Err(Denied { reason: format!("adresse bloquée après trop d'essais ratés : réessaie dans {} min", left.as_secs().div_ceil(60).max(1)), retry_after: Some(left) });
+                return Err(Denied { reason: format!("adresse bloquée après trop d'essais ratés : réessaie dans {} min", left.as_secs().div_ceil(60).max(1)), retry_after: Some(left), need_code: false });
             }
             if let Some(left) = f.wait(now, MAX_DELAY_IP) {
-                return Err(Denied { reason: format!("trop d'essais ratés : réessaie dans {} s", left.as_secs().max(1)), retry_after: Some(left) });
+                return Err(Denied { reason: format!("trop d'essais ratés : réessaie dans {} s", left.as_secs().max(1)), retry_after: Some(left), need_code: false });
             }
         }
         if !user.is_empty() {
             if let Some(f) = self.by_user.get_mut(&user_key(user)) {
                 f.prune(now);
                 if let Some(left) = f.wait(now, MAX_DELAY_USER) {
-                    return Err(Denied { reason: format!("trop d'essais ratés sur ce compte : réessaie dans {} s", left.as_secs().max(1)), retry_after: Some(left) });
+                    return Err(Denied { reason: format!("trop d'essais ratés sur ce compte : réessaie dans {} s", left.as_secs().max(1)), retry_after: Some(left), need_code: false });
                 }
             }
         }
@@ -741,10 +955,10 @@ mod tests {
         let (auth, log, alerts) = open(&dir);
         assert!(auth.default_credentials());
         assert!(alerts.lock().unwrap()[0].contains("admin / admin"));
-        let g = auth.login("admin", "admin", &lan("Bureau"), true, false).await.unwrap();
+        let g = auth.login("admin", "admin", None, &lan("Bureau"), true, false).await.unwrap();
         assert!(g.default_credentials && g.can(Perm::Security));
         assert_eq!(g.token.len(), 43, "256 bits en base64url");
-        let other = auth.login("ADMIN", "admin", &lan("Portable"), true, false).await.unwrap();
+        let other = auth.login("ADMIN", "admin", None, &lan("Portable"), true, false).await.unwrap();
         // Pas de mot de passe trop faible.
         let e = auth.change_credentials("admin", "admin", "admin", "admin", &g.session_hash, &lan("Bureau")).await.unwrap_err();
         assert!(format!("{e}").contains("10 caractères"), "{e}");
@@ -758,8 +972,8 @@ mod tests {
         assert!(!auth.still_valid(&other.session_hash));
         assert!(auth.resume(&other.token, &lan("Portable")).is_err());
         assert_eq!(auth.refresh(&g.session_hash).unwrap().user, "maison");
-        assert!(auth.login("admin", "admin", &lan("Bureau"), false, false).await.is_err());
-        let g2 = auth.login("maison", "Un-vrai-mot-de-passe", &lan("Bureau"), false, false).await.unwrap();
+        assert!(auth.login("admin", "admin", None, &lan("Bureau"), false, false).await.is_err());
+        let g2 = auth.login("maison", "Un-vrai-mot-de-passe", None, &lan("Bureau"), false, false).await.unwrap();
         // Rechargé depuis le disque (chiffré) : tout est là.
         drop(auth);
         let (auth, _, _) = open(&dir);
@@ -779,11 +993,11 @@ mod tests {
         let dir = temp("internet");
         let (auth, log, _) = open(&dir);
         let net = Origin { ip: "203.0.113.9".parse().unwrap(), via: Some("127.0.0.1".parse().unwrap()), client: "x".into() };
-        let d = auth.login("admin", "admin", &net, false, false).await.unwrap_err();
+        let d = auth.login("admin", "admin", None, &net, false, false).await.unwrap_err();
         assert!(d.reason.contains("réseau local"), "{d}");
         assert_eq!(log.query(&Default::default())[0].event, ConnEvent::DefaultRefused);
         assert_eq!(log.query(&Default::default())[0].via, "127.0.0.1");
-        assert!(auth.login("admin", "admin", &Origin::local("x"), false, false).await.is_ok());
+        assert!(auth.login("admin", "admin", None, &Origin::local("x"), false, false).await.is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -832,13 +1046,13 @@ mod tests {
         let (auth, log, _) = open(&dir);
         let from = lan("x");
         for _ in 0..5 {
-            assert!(auth.login("admin", "faux", &from, false, false).await.is_err());
+            assert!(auth.login("admin", "faux", None, &from, false, false).await.is_err());
         }
         // Même le bon mot de passe attend son tour : rien n'est vérifié pendant le délai.
-        let d = auth.login("admin", "admin", &from, false, false).await.unwrap_err();
+        let d = auth.login("admin", "admin", None, &from, false, false).await.unwrap_err();
         assert!(d.retry_after.is_some(), "{d}");
         assert_eq!(log.query(&Default::default())[0].event, ConnEvent::Throttled);
-        assert!(auth.login("inconnu", "x", &Origin { ip: "10.0.0.9".parse().unwrap(), via: None, client: "x".into() }, false, false).await.is_err());
+        assert!(auth.login("inconnu", "x", None, &Origin { ip: "10.0.0.9".parse().unwrap(), via: None, client: "x".into() }, false, false).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -849,7 +1063,7 @@ mod tests {
         let dir = temp("parallel");
         let (auth, log, _) = open(&dir);
         let from = Origin { ip: "203.0.113.7".parse().unwrap(), via: None, client: "robot".into() };
-        let tries = (0..12).map(|_| auth.login("admin", "faux", &from, false, false));
+        let tries = (0..12).map(|_| auth.login("admin", "faux", None, &from, false, false));
         let results = futures::future::join_all(tries).await;
         assert!(results.iter().all(|r| r.is_err()));
         let events = log.query(&Default::default());
@@ -865,7 +1079,7 @@ mod tests {
         let dir = temp("change-throttle");
         let (auth, _, _) = open(&dir);
         let from = lan("voleur");
-        let g = auth.login("admin", "admin", &from, false, false).await.unwrap();
+        let g = auth.login("admin", "admin", None, &from, false, false).await.unwrap();
         for _ in 0..FREE_TRIES {
             let e = auth.change_credentials("admin", "devine", "admin", "Un-vrai-mot-de-passe", &g.session_hash, &from).await.unwrap_err();
             assert!(format!("{e}").contains("actuel incorrect"), "{e}");
@@ -903,7 +1117,7 @@ mod tests {
     async fn oversized_name_is_refused_before_throttling() {
         let dir = temp("oversized");
         let (auth, _, _) = open(&dir);
-        let d = auth.login(&"y".repeat(10_000), "x", &lan("robot"), false, false).await.unwrap_err();
+        let d = auth.login(&"y".repeat(10_000), "x", None, &lan("robot"), false, false).await.unwrap_err();
         assert!(d.reason.contains("trop long"), "{d}");
         assert!(auth.throttle.lock().unwrap().by_user.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -930,5 +1144,106 @@ mod tests {
         assert!(password_problem("maisonmaison", "MaisonMaison").is_some());
         assert!(password_problem("admin", "Cheval-Batterie-42").is_none());
         assert!(valid_name("admin") && valid_name("jean.dupont@maison") && !valid_name("") && !valid_name("a b"));
+    }
+
+    /// Code de l'application pour un secret, au pas `now + delta`.
+    fn code_for(secret: &str, delta: i64) -> String {
+        let step = (totp::step_of(unix_now()) as i64 + delta) as u64;
+        totp::code_at(&totp::base32_decode(secret).unwrap(), step)
+    }
+
+    fn net(client: &str) -> Origin {
+        Origin { ip: "203.0.113.30".parse().unwrap(), via: Some("127.0.0.1".parse().unwrap()), client: client.into() }
+    }
+
+    /// Activation, connexion avec code, code rejoué refusé, code de secours à usage unique.
+    #[tokio::test]
+    async fn mfa_enrol_then_login_with_code() {
+        let dir = temp("mfa");
+        let (auth, log, alerts) = open(&dir);
+        let g = auth.login("admin", "admin", None, &lan("Bureau"), false, true).await.unwrap();
+        assert!(!g.mfa && !auth.mfa_status("admin").enabled);
+        let (secret, uri) = auth.mfa_start("admin", &g.session_hash).unwrap();
+        assert!(uri.starts_with("otpauth://totp/HomeSmart:admin?secret="));
+        // Un autre onglet (autre session) ne peut pas confirmer cette activation.
+        assert!(auth.mfa_confirm("admin", "autre", &code_for(&secret, 0), &lan("x")).is_err());
+        assert!(auth.mfa_confirm("admin", &g.session_hash, "000000", &lan("x")).is_err() || code_for(&secret, 0) == "000000");
+        let codes = auth.mfa_confirm("admin", &g.session_hash, &code_for(&secret, 0), &lan("Bureau")).unwrap();
+        assert_eq!(codes.len(), totp::RECOVERY_CODES);
+        assert_eq!(auth.mfa_status("admin").recovery_left, 10);
+        assert!(auth.mfa_start("admin", &g.session_hash).is_err(), "déjà activée");
+        assert!(alerts.lock().unwrap().iter().any(|a| a.contains("Double authentification activée")));
+        // Sans code : demandé.
+        let d = auth.login("admin", "admin", None, &lan("Bureau"), false, false).await.unwrap_err();
+        assert!(d.need_code, "{d}");
+        // Mauvais mot de passe : jamais « code requis » (rien n'est révélé).
+        let d = auth.login("admin", "faux", None, &lan("Bureau"), false, false).await.unwrap_err();
+        assert!(!d.need_code);
+        // Le code déjà utilisé à l'activation ne resert pas ; le suivant passe, une seule fois.
+        let d = auth.login("admin", "admin", Some(&code_for(&secret, 0)), &lan("Bureau"), false, false).await.unwrap_err();
+        assert!(d.need_code && d.reason.contains("incorrect"), "{d}");
+        let next = code_for(&secret, 1);
+        let g2 = auth.login("admin", "admin", Some(&next), &lan("Bureau"), false, false).await.unwrap();
+        assert!(g2.mfa);
+        assert!(auth.login("admin", "admin", Some(&next), &lan("Bureau"), false, false).await.is_err(), "rejoué");
+        // Code de secours : une fois.
+        let g3 = auth.login("admin", "admin", Some(&codes[3].to_uppercase()), &lan("Bureau"), false, false).await.unwrap();
+        assert!(g3.mfa);
+        assert_eq!(auth.mfa_status("admin").recovery_left, 9);
+        assert!(auth.login("admin", "admin", Some(&codes[3]), &lan("Bureau"), false, false).await.is_err());
+        let events: Vec<ConnEvent> = log.query(&Default::default()).iter().map(|r| r.event).collect();
+        assert!(events.contains(&ConnEvent::MfaEnabled) && events.contains(&ConnEvent::MfaFailed) && events.contains(&ConnEvent::MfaRecovery));
+        // Reprise par jeton : pas de code.
+        assert!(auth.resume(&g2.token, &lan("Bureau")).is_ok());
+        // Rechargé du disque (chiffré) : toujours activée, codes de secours comptés.
+        drop(auth);
+        let (auth, _, _) = open(&dir);
+        assert_eq!(auth.mfa_status("admin"), MfaStatus { enabled: true, recovery_left: 9, since: auth.mfa_status("admin").since });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Depuis Internet : refusé sans double authentification, accepté avec.
+    #[tokio::test]
+    async fn internet_requires_mfa() {
+        let dir = temp("mfa-net");
+        let (auth, log, _) = open(&dir);
+        let g = auth.login("admin", "admin", None, &lan("Bureau"), false, true).await.unwrap();
+        auth.change_credentials("admin", "admin", "maison", "Un-vrai-mot-de-passe", &g.session_hash, &lan("Bureau")).await.unwrap();
+        let d = auth.login("maison", "Un-vrai-mot-de-passe", None, &net("Téléphone"), false, false).await.unwrap_err();
+        assert!(d.reason.contains("double authentification") && !d.need_code, "{d}");
+        assert_eq!(log.query(&Default::default())[0].event, ConnEvent::MfaRequired);
+        let (secret, _) = auth.mfa_start("maison", &g.session_hash).unwrap();
+        auth.mfa_confirm("maison", &g.session_hash, &code_for(&secret, 0), &lan("Bureau")).unwrap();
+        let d = auth.login("maison", "Un-vrai-mot-de-passe", None, &net("Téléphone"), false, false).await.unwrap_err();
+        assert!(d.need_code);
+        assert!(auth.login("maison", "Un-vrai-mot-de-passe", Some(&code_for(&secret, 1)), &net("Téléphone"), false, false).await.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Désactiver : mot de passe et code ; nouveaux codes de secours ; reset-admin la retire.
+    #[tokio::test]
+    async fn mfa_disable_recovery_and_reset() {
+        let dir = temp("mfa-off");
+        let (auth, log, _) = open(&dir);
+        let g = auth.login("admin", "admin", None, &lan("Bureau"), false, true).await.unwrap();
+        let (secret, _) = auth.mfa_start("admin", &g.session_hash).unwrap();
+        let old = auth.mfa_confirm("admin", &g.session_hash, &code_for(&secret, 0), &lan("Bureau")).unwrap();
+        let new = auth.mfa_new_recovery("admin", &code_for(&secret, 1), &lan("Bureau")).unwrap();
+        assert_ne!(old, new);
+        assert!(auth.mfa_disable("admin", "admin", &old[0], &lan("Bureau")).await.is_err(), "anciens codes de secours : plus valables");
+        assert!(auth.mfa_disable("admin", "faux", &new[0], &lan("Bureau")).await.is_err());
+        assert_eq!(auth.mfa_status("admin").recovery_left, 10, "mot de passe faux : le code n'est pas consommé");
+        auth.mfa_disable("admin", "admin", &new[0], &lan("Bureau")).await.unwrap();
+        assert!(!auth.mfa_status("admin").enabled);
+        assert!(log.query(&Default::default()).iter().any(|r| r.event == ConnEvent::MfaDisabled));
+        // reset-admin (voie de secours depuis la machine) retire la double authentification.
+        let (secret, _) = auth.mfa_start("admin", &g.session_hash).unwrap();
+        auth.mfa_confirm("admin", &g.session_hash, &code_for(&secret, 0), &lan("Bureau")).unwrap();
+        drop(auth);
+        reset_admin(&dir.join("accounts.json"), &ConnLog::open(None)).unwrap();
+        let (auth, _, _) = open(&dir);
+        assert!(!auth.mfa_status("admin").enabled);
+        assert!(auth.login("admin", "admin", None, &lan("Bureau"), false, false).await.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

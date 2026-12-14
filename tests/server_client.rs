@@ -130,7 +130,7 @@ async fn thin_client_drives_the_server() {
     let ep = homesmart::client::profile::endpoint(&format!("https://127.0.0.1:{port}")).unwrap();
     let pin = remote.profile().pin_for(&format!("https://127.0.0.1:{port}"));
     let (mut ws, _) = homesmart::client::conn::open(&ep, pin.clone()).await.unwrap();
-    let old = homesmart::client::conn::authenticate(&mut ws, &homesmart::client::conn::Credentials::Password { user: "admin".into(), password: "admin".into(), remember: false }).await;
+    let old = homesmart::client::conn::authenticate(&mut ws, &homesmart::client::conn::Credentials::Password { user: "admin".into(), password: "admin".into(), remember: false, code: None }).await;
     assert!(old.is_err(), "ancien mot de passe refusé");
 
     // Un autre certificat que celui retenu : refusé.
@@ -150,6 +150,23 @@ async fn thin_client_drives_the_server() {
     let conns = remote.connections(Default::default()).await.unwrap();
     assert!(conns.iter().any(|r| r.event == homesmart::server::connlog::ConnEvent::LoginOk && r.user == "admin"));
     assert!(std::fs::read_to_string(paths.connections_log()).unwrap().contains(" LOGIN_OK ip=127.0.0.1 "));
+    remote.logout();
+    until("déconnecté", 5, || matches!(remote.state(), LinkState::LoggedOut { .. }).then_some(())).await;
+
+    // Double authentification activée (comme depuis la page web) : le client demande le code.
+    use homesmart::server::totp;
+    let g = server.auth.login("maison", "Cheval-Batterie-42", None, &homesmart::server::auth::Origin::local("page web"), false, true).await.unwrap();
+    let (secret, _) = server.auth.mfa_start("maison", &g.session_hash).unwrap();
+    let code = |delta: u64| totp::code_at(&totp::base32_decode(&secret).unwrap(), totp::step_of(chrono::Utc::now().timestamp() as u64) + delta);
+    server.auth.mfa_confirm("maison", &g.session_hash, &code(0), &homesmart::server::auth::Origin::local("page web")).unwrap();
+    remote.login(&format!("https://127.0.0.1:{port}"), "maison", "Cheval-Batterie-42", false).unwrap();
+    until("code demandé", 15, || (remote.state() == LinkState::NeedCode { reason: None }).then_some(())).await;
+    remote.submit_code("000000");
+    until("code faux signalé", 15, || matches!(remote.state(), LinkState::NeedCode { reason: Some(_) }).then_some(())).await;
+    remote.submit_code(&code(1));
+    until("connecté avec le code", 15, || (remote.state() == LinkState::Online).then_some(())).await;
+    assert!(remote.mfa_enabled());
+    assert!(server.conns.query(&Default::default()).iter().any(|r| r.event == homesmart::server::connlog::ConnEvent::MfaFailed));
     remote.logout();
     until("déconnecté", 5, || matches!(remote.state(), LinkState::LoggedOut { .. }).then_some(())).await;
 

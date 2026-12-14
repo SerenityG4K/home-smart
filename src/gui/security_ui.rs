@@ -18,6 +18,8 @@ pub struct SecUi {
     user: String,
     password: String,
     remember: bool,
+    /// Code de double authentification en cours de saisie.
+    code: String,
     /// Déjà connecté une fois pendant ce lancement (ensuite : bandeau de reconnexion seulement).
     pub ever_online: bool,
     /// Certificat changé : « j'ai vérifié sur le serveur ».
@@ -44,6 +46,7 @@ impl SecUi {
             user: if profile.user.is_empty() { homesmart::api::DEFAULT_USER.into() } else { profile.user.clone() },
             password: String::new(),
             remember: profile.remember,
+            code: String::new(),
             ever_online: false,
             checked: false,
             current: String::new(),
@@ -110,7 +113,7 @@ impl App {
         match state {
             LinkState::Online => false,
             LinkState::Connecting | LinkState::Offline { .. } => !self.sec.ever_online,
-            LinkState::LoggedOut { .. } | LinkState::Denied { .. } | LinkState::Untrusted { .. } | LinkState::Changed { .. } => {
+            LinkState::LoggedOut { .. } | LinkState::Denied { .. } | LinkState::NeedCode { .. } | LinkState::Untrusted { .. } | LinkState::Changed { .. } => {
                 self.sec.ever_online = false;
                 true
             }
@@ -136,6 +139,7 @@ impl App {
                 card(ui, |ui| match &state {
                     LinkState::Untrusted { fingerprint } => self.trust_card(ui, fingerprint, None),
                     LinkState::Changed { expected, seen } => self.trust_card(ui, seen, Some(expected)),
+                    LinkState::NeedCode { reason } => self.code_card(ui, reason.as_deref()),
                     _ => self.login_form(ui, &state),
                 });
             });
@@ -212,6 +216,39 @@ impl App {
                 .size(11.5)
                 .color(theme::faint()),
         );
+    }
+
+    /// Code de double authentification, après un mot de passe accepté.
+    fn code_card(&mut self, ui: &mut Ui, reason: Option<&str>) {
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+            icons::paint(ui.painter(), r, Icon::Shield, theme::accent());
+            ui.label(RichText::new("Double authentification").font(theme::bold(17.0)));
+        });
+        ui.add_space(8.0);
+        ui.label(RichText::new("Tape le code à 6 chiffres affiché par ton application (Aegis, 2FAS, Google Authenticator…), ou l'un de tes codes de secours.").color(theme::muted()));
+        ui.add_space(10.0);
+        let field = ui.add(egui::TextEdit::singleline(&mut self.sec.code).hint_text("123 456").font(theme::bold(20.0)).desired_width(f32::INFINITY));
+        if !field.has_focus() && self.sec.code.is_empty() {
+            field.request_focus();
+        }
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if let Some(r) = reason {
+            ui.add_space(4.0);
+            ui.label(RichText::new(r).color(theme::crit()));
+        }
+        ui.add_space(12.0);
+        actions(ui, |ui| {
+            let ok = self.sec.code.chars().filter(|c| c.is_ascii_alphanumeric()).count() >= 6;
+            if ui.add_enabled(ok, widgets::primary_button("Valider", theme::accent()).min_size(vec2(110.0, 36.0))).clicked() || (ok && enter) {
+                self.hub.submit_code(&self.sec.code);
+                self.sec.code.clear();
+            }
+            if ui.button("Annuler").clicked() {
+                self.sec.code.clear();
+                self.hub.cancel();
+            }
+        });
     }
 
     /// Certificat inconnu (`expected` absent) ou changé (`expected` : celui retenu avant).
@@ -342,6 +379,16 @@ impl App {
             widgets::panel_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 widgets::section_title(ui, "Mon compte", Some(&format!("session {}", welcome.session)));
+                if welcome.mfa {
+                    ui.label(RichText::new("Double authentification activée : un code à 6 chiffres est demandé à chaque connexion par mot de passe.").size(12.5).color(theme::accent()));
+                } else {
+                    ui.label(
+                        RichText::new("Double authentification pas activée : ce compte est refusé depuis Internet. Active-la dans la page d'administration web du serveur (/admin).")
+                            .size(12.5)
+                            .color(theme::warn()),
+                    );
+                }
+                ui.add_space(6.0);
                 if defaults {
                     ui.label(RichText::new("Identifiants par défaut : choisis un autre identifiant (ou garde « admin ») et un vrai mot de passe.").color(theme::crit()));
                     ui.add_space(6.0);

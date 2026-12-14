@@ -28,8 +28,9 @@ pub enum Failure {
     Untrusted(String),
     /// Certificat différent de celui retenu : alerte (attaque possible, ou certificat refait).
     Changed { expected: String, seen: String },
-    /// Le serveur refuse (identifiants, session expirée, trop d'essais…).
-    Denied { reason: String, retry_after_s: Option<u64> },
+    /// Le serveur refuse (identifiants, session expirée, trop d'essais…). `need_code` : mot de
+    /// passe juste, il faut (encore) le code de double authentification.
+    Denied { reason: String, retry_after_s: Option<u64>, need_code: bool },
 }
 
 impl std::fmt::Display for Failure {
@@ -128,14 +129,15 @@ pub fn client_name() -> String {
 
 /// Ce qu'on présente au serveur.
 pub enum Credentials {
-    Password { user: String, password: String, remember: bool },
+    /// `code` : code de double authentification, quand le serveur l'a demandé.
+    Password { user: String, password: String, remember: bool, code: Option<String> },
     Token(String),
 }
 
 /// Authentification sur un canal ouvert.
 pub async fn authenticate(ws: &mut Ws, creds: &Credentials) -> std::result::Result<Welcome, Failure> {
     let msg = match creds {
-        Credentials::Password { user, password, remember } => ClientMsg::Login { user: user.clone(), password: password.clone(), client: client_name(), remember: *remember, protocol: PROTOCOL },
+        Credentials::Password { user, password, remember, code } => ClientMsg::Login { user: user.clone(), password: password.clone(), client: client_name(), remember: *remember, protocol: PROTOCOL, code: code.clone() },
         Credentials::Token(t) => ClientMsg::Resume { token: t.clone(), client: client_name(), protocol: PROTOCOL },
     };
     let text = serde_json::to_string(&msg).map_err(|e| Failure::Network(e.to_string()))?;
@@ -144,7 +146,7 @@ pub async fn authenticate(ws: &mut Ws, creds: &Credentials) -> std::result::Resu
     match reply {
         Some(Ok(Message::Text(t))) => match serde_json::from_str::<ServerMsg>(&t) {
             Ok(ServerMsg::Welcome(w)) => Ok(w),
-            Ok(ServerMsg::Denied { reason, retry_after_s }) => Err(Failure::Denied { reason, retry_after_s }),
+            Ok(ServerMsg::Denied { reason, retry_after_s, need_code }) => Err(Failure::Denied { reason, retry_after_s, need_code }),
             _ => Err(Failure::Network("réponse inattendue du serveur".into())),
         },
         Some(Ok(_)) => Err(Failure::Network("réponse inattendue du serveur".into())),

@@ -31,6 +31,10 @@ enum LinkPhase {
 
   /// Identifiants refusés, trop d'essais…
   denied,
+
+  /// Mot de passe accepté : le compte demande son code de double authentification (`reason` :
+  /// le code précédent était faux).
+  needCode,
 }
 
 @immutable
@@ -98,6 +102,9 @@ class HomeSmartClient extends ChangeNotifier {
 
   String? _password;
   bool _remember = true;
+
+  /// Code de double authentification à joindre à la prochaine connexion par mot de passe.
+  String? _code;
   String? _token;
   WebSocket? _ws;
   StreamSubscription<dynamic>? _sub;
@@ -170,7 +177,17 @@ class HomeSmartClient extends ChangeNotifier {
     await store.save(profile);
     _password = password;
     _remember = remember;
+    _code = null;
     _token = null;
+    _connect();
+  }
+
+  /// Code de double authentification (ou code de secours) demandé après le mot de passe.
+  void submitCode(String code) {
+    if (_password == null || state.phase != LinkPhase.needCode) {
+      return;
+    }
+    _code = code.trim();
     _connect();
   }
 
@@ -188,6 +205,7 @@ class HomeSmartClient extends ChangeNotifier {
   /// Abandonne la connexion en cours : retour à l'écran de connexion.
   void cancel() {
     _password = null;
+    _code = null;
     _retry?.cancel();
     _closeSocket();
     if (welcome == null) {
@@ -232,6 +250,7 @@ class HomeSmartClient extends ChangeNotifier {
     _retry?.cancel();
     _closeSocket();
     _password = null;
+    _code = null;
     _token = null;
     welcome = null;
     devices = const [];
@@ -280,7 +299,7 @@ class HomeSmartClient extends ChangeNotifier {
           cancelOnError: true,
         );
         _sendJson(password != null
-            ? ClientMsg.login(profile.user, password, clientName, _remember)
+            ? ClientMsg.login(profile.user, password, clientName, _remember, code: _code)
             : ClientMsg.resume(token!, clientName));
         final msg = await first.future.timeout(const Duration(seconds: 20));
         if (gen != _generation) {
@@ -293,9 +312,14 @@ class HomeSmartClient extends ChangeNotifier {
             final reason = msg['reason'] is String ? msg['reason'] as String : 'Accès refusé';
             final retry = msg['retry_after_s'] is num ? (msg['retry_after_s'] as num).toInt() : null;
             _closeSocket();
+            final sentCode = _code != null;
+            _code = null;
             if (password == null) {
               // Jeton refusé (expiré, révoqué) : nouvelle connexion par mot de passe.
               await _endSession(reason);
+            } else if (msg['need_code'] == true) {
+              // Mot de passe juste : il garde le temps de taper le code.
+              _setState(LinkState(LinkPhase.needCode, reason: sentCode ? reason : null));
             } else {
               _password = null;
               _setState(LinkState(LinkPhase.denied, reason: reason, retryAfterS: retry));
@@ -332,6 +356,7 @@ class HomeSmartClient extends ChangeNotifier {
     welcome = w;
     _token = w.token;
     _password = null;
+    _code = null;
     _backoff = const Duration(milliseconds: 500);
     _hashes.clear();
     if (loggedIn) {
