@@ -56,7 +56,7 @@ curl -fsSL --proto "$PROTO" -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS" || die "down
 tar -xzf "$TMP/$NAME.tar.gz" -C "$TMP" --no-same-owner
 DIR="$TMP/$NAME"
 [ -x "$DIR/homesmart-server" ] || die "unexpected archive"
-"$DIR/homesmart-server" --version >/dev/null 2>&1 || die "this server does not run on this machine (C library too old? Debian 12, Ubuntu 22.04, RHEL 9 or newer are needed): build it from the sources (docs/SERVER.md)"
+"$DIR/homesmart-server" --version >/dev/null 2>&1 || die "this server does not run on this machine (C library too old? Ubuntu 24.04, Debian 13, Fedora 39, RHEL 10 or newer are needed): build it from the sources (docs/SERVER.md)"
 
 # The questions go to the terminal even though this script came through a pipe.
 if [ -t 0 ]; then

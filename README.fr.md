@@ -59,8 +59,9 @@ Apache), Let's Encrypt, fail2ban, déménagement des données du PC, modèle de 
 
 ### Serveur (Linux)
 
-Sur la machine qui restera allumée (Debian 12, Ubuntu 22.04, RHEL 9, Arch ou plus récents ; PC
-ou carte ARM 64 bits comme un Raspberry Pi 4 / 5) :
+Sur la machine qui restera allumée (Ubuntu 24.04, Debian 13, Raspberry Pi OS sur Debian 13,
+Fedora 39, RHEL 10, Arch ou plus récents ; PC ou carte ARM 64 bits comme un Raspberry Pi 4 / 5 ;
+système plus ancien : depuis les sources) :
 
 ```bash
 curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh | sudo sh

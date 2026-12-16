@@ -51,9 +51,9 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-22.04
+            runner: ubuntu-24.04
           - arch: aarch64
-            runner: ubuntu-22.04-arm
+            runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -62,20 +62,12 @@ jobs:
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: Outils de compilation
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config
-      # ONNX Runtime pour ARM arrive compilé par GCC 14 : sa bibliothèque C++ (absente d'Ubuntu
-      # 22.04 et de Debian 12) est liée en statique dans le programme, qui garde la bibliothèque C
-      # d'Ubuntu 22.04 (2.34 au plus : Raspberry Pi OS, Debian 12…).
-      - name: "ARM : bibliothèque C++ de GCC 14, liée en statique"
-        if: matrix.arch == 'aarch64'
-        run: |
-          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
-          sudo apt-get update && sudo apt-get install -y g++-14
-          mkdir -p "$RUNNER_TEMP/stdcxx"
-          cp "$(g++-14 -print-file-name=libstdc++.a)" "$RUNNER_TEMP/stdcxx/"
-          echo "RUSTFLAGS=-L native=$RUNNER_TEMP/stdcxx" >> "$GITHUB_ENV"
       - name: Tests du serveur
         run: cargo test --release --no-default-features --features server --lib
-      - name: "Compilation (glibc d'Ubuntu 22.04 : Debian 12, RHEL 9 et plus récents)"
+      # Ubuntu 24.04 : ONNX Runtime (vision par IA, livré compilé) exige une bibliothèque C 2.38 et
+      # une bibliothèque C++ récentes. Le serveur tourne donc sur Ubuntu 24.04, Debian 13, Fedora 39,
+      # RHEL 10, Arch ou plus récents ; ailleurs, il se compile depuis les sources.
+      - name: "Compilation (Ubuntu 24.04, Debian 13, RHEL 10 et plus récents)"
         run: cargo build --release --no-default-features --features server --bin homesmart-server --bin homesmart-cli
       - name: Archive
         run: |
@@ -88,13 +80,13 @@ jobs:
           cp docs/SERVER.md LICENSE "$d/"
           chmod 0755 "$d/install.sh" "$d/homesmart-server" "$d/homesmart-cli"
           "$d/homesmart-server" --version
-          # Bibliothèque C exigée : 2.34 au plus (RHEL 9), comme le disent la doc et le script.
+          # Bibliothèque C exigée : 2.39 au plus (Ubuntu 24.04, RHEL 10), comme le disent la doc et le
+          # script d'installation.
           need="$(objdump -T "$d/homesmart-server" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
-          echo "glibc exigée : $need"
-          echo "libstdc++ exigée : $(objdump -T "$d/homesmart-server" | grep -o 'GLIBCXX_[0-9.]*' | sort -uV | tail -1)"
-          ldd "$d/homesmart-server" || true
-          if [ "$(printf '%s\n' GLIBC_2.34 "$need" | sort -V | tail -1)" != GLIBC_2.34 ]; then
-            echo "::warning::le serveur exige $need (plus que 2.34) : RHEL 9 ne pourra pas le lancer"
+          echo "glibc exigée : $need ; libstdc++ : $(objdump -T "$d/homesmart-server" | grep -o 'GLIBCXX_[0-9.]*' | sort -uV | tail -1)"
+          if [ "$(printf '%s\n' GLIBC_2.39 "$need" | sort -V | tail -1)" != GLIBC_2.39 ]; then
+            echo "::error::le serveur exige $need (plus que 2.39) : Ubuntu 24.04 ne pourrait pas le lancer"
+            exit 1
           fi
           tar -czf "$d.tar.gz" --owner=0 --group=0 "$d"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -40,8 +40,8 @@ nginx or Apache with `certbot` and `openssl` when you choose them.
    ```
 
    It downloads the server of the latest release for this machine (x86_64 or 64-bit ARM), checks it
-   against the release's `SHA256SUMS`, makes sure it runs here (C library 2.34 or newer: Debian 12,
-   Ubuntu 22.04, RHEL 9, Fedora, Arch…), then runs its `install.sh`, which asks its questions
+   against the release's `SHA256SUMS`, makes sure it runs here (C library 2.38 or newer: Ubuntu 24.04,
+   Debian 13, Fedora 39, RHEL 10, Arch…), then runs its `install.sh`, which asks its questions
    (access, domain, FFmpeg, fail2ban…) and prints the address of the web administration page and
    the certificate fingerprint. Without questions: `… | sudo sh -s -- --yes [options]` (the options
    of `install.sh`, below). Elsewhere (other processors, older systems), build the programs from the

@@ -15,8 +15,12 @@ the README.
 | `SHA256SUMS` | checksums, checked by `install-server.sh` |
 | `manifest.json`, `manifest.json.sig` | version, size and SHA-256 of every file, and their Ed25519 signature: what the installed programs check before updating |
 
-The server is built on Ubuntu 22.04, so it needs a C library 2.34 or newer (Debian 12, Ubuntu
-22.04, RHEL 9, Fedora, Arch…); `install-server.sh` and the updater try it before installing it.
+The server is built on Ubuntu 24.04: ONNX Runtime (local AI vision), linked into it as shipped by
+its authors, needs a C library 2.38 and a recent C++ library. So the ready-made server runs on
+Ubuntu 24.04, Debian 13 (and Raspberry Pi OS on it), Fedora 39, RHEL 10, Arch or newer;
+`install-server.sh` and the updater try it before installing it. On older systems (Debian 12,
+RHEL 9…), build it from the sources. The desktop client for Linux, which does not run the AI, is
+built on Ubuntu 22.04.
 
 ## The release key (once)
 
