@@ -56,13 +56,13 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Rust (rustup des machines GitHub, sans cache : rien d'une exécution précédente)
+      - name: "Rust (rustup des machines GitHub, sans cache : rien d'une exécution précédente)"
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: Outils de compilation
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config
       - name: Tests du serveur
         run: cargo test --release --no-default-features --features server --lib
-      - name: Compilation (glibc d'Ubuntu 22.04 : Debian 12, RHEL 9 et plus récents)
+      - name: "Compilation (glibc d'Ubuntu 22.04 : Debian 12, RHEL 9 et plus récents)"
         run: cargo build --release --no-default-features --features server --bin homesmart-server --bin homesmart-cli
       - name: Archive
         run: |
@@ -95,7 +95,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Rust (rustup des machines GitHub, sans cache : rien d'une exécution précédente)
+      - name: "Rust (rustup des machines GitHub, sans cache : rien d'une exécution précédente)"
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: Compilation (client, serveur local, CLI)
         run: cargo build --release --bin homesmart --bin homesmart-server --bin homesmart-cli
@@ -121,7 +121,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Rust (rustup des machines GitHub, sans cache : rien d'une exécution précédente)
+      - name: "Rust (rustup des machines GitHub, sans cache : rien d'une exécution précédente)"
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: Bibliothèques (son, fenêtres)
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libasound2-dev libxkbcommon-dev libwayland-dev
