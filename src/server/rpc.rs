@@ -54,7 +54,7 @@ fn perm_of(method: &str) -> Option<Perm> {
         | "set_camera_motion" | "set_camera_tamper" | "set_camera_tapo_password" | "set_camera_agent_settings" | "camera_set_alarm" | "camera_set_encoder"
         | "camera_set_imaging" | "install_ffmpeg" | "refresh_ffmpeg" | "install_vision_models" | "install_listen_models" | "set_vision_accel" | "set_vision_person_model"
         | "add_vacuum" | "update_vacuum" | "remove_vacuum" | "test_vacuum_link" | "vacuum_scan" | "cloud_start" | "cloud_cancel" | "cloud_import" | "demo_action" => Perm::Settings,
-        "security_info" | "connections" => Perm::Security,
+        "security_info" | "connections" | "restart_server" => Perm::Security,
         _ => return None,
     })
 }
@@ -255,6 +255,14 @@ async fn dispatch(server: &Arc<Server>, conn: &Arc<Conn>, call_id: u64, method: 
             ok(name)
         }
         "security_info" => ok(server.security_info()),
+        // Après la mise à jour des programmes par le client de bureau (serveur sur ce PC).
+        "restart_server" => {
+            let (why,): (String,) = args(a)?;
+            let why: String = why.chars().take(200).collect();
+            hub.log(Level::Warning, Source::Security, "", format!("Redémarrage du serveur demandé par le client : {why}"));
+            server.restart_soon();
+            ok(true)
+        }
         "connections" => {
             let (f,): (super::connlog::ConnFilter,) = args(a)?;
             ok(server.conns.query(&f))

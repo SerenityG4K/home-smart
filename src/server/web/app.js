@@ -987,6 +987,126 @@ function viewLog() {
         h("thead", {}, h("tr", {}, ["Date", "Événement", "Compte", "Adresse", "Client", "Détail"].map((t) => h("th", { text: t })))), body)))];
 }
 
+/** Mises à jour : version installée, dernière release signée, installation depuis la page. */
+function updatePanel() {
+  const state = h("span", { class: "state idle", text: "…" });
+  const body = h("div", { class: "update-body" });
+  const err = h("p", { class: "form-error", role: "alert" });
+  let u = null;
+  const setState = (cls, text) => { state.className = `state ${cls}`; state.textContent = text; };
+  const render = () => {
+    if (!u) return;
+    if (!u.signed) setState("idle", "Indisponibles");
+    else if (u.pending) setState("warn", "Installation demandée");
+    else if (u.newer) setState("warn", `${u.latest} disponible`);
+    else if (u.error) setState("idle", "Pas vérifiées");
+    else if (!u.checked) setState("idle", "Pas encore vérifiées");
+    else setState("ok", "À jour");
+    const lines = [];
+    lines.push(h("p", {}, `Installée : HomeSmart ${u.current}`, u.latest ? ` · dernière release : ${u.latest}${u.published ? `, publiée le ${new Date(u.published).toLocaleDateString("fr-FR")}` : ""}` : ""));
+    if (!u.signed) lines.push(h("p", { class: "muted small", text: "Ce programme a été compilé sans la clé des releases : il ne peut pas vérifier une mise à jour, donc n'en installe aucune." }));
+    else if (u.error) lines.push(h("p", { class: "muted small", text: `Dernière vérification impossible : ${u.error}` }));
+    else lines.push(h("p", { class: "muted small", text: `${u.checked ? `Vérifié ${ago(u.checked)}` : "Vérifié chaque jour"}. Chaque release est signée : une archive qui n'est pas signée par la clé de HomeSmart est refusée.` }));
+    if (u.last) {
+      lines.push(u.last.ok
+        ? h("p", { class: "muted small", text: `Dernière installation, le ${fmtWhen(u.last.at)} : ${u.last.message}.` })
+        : h("p", { class: "form-error", text: `Dernière installation refusée ou échouée, le ${fmtWhen(u.last.at)} : ${u.last.message}` }));
+    }
+    if (u.newer && u.page) lines.push(h("p", {}, h("a", { href: u.page, target: "_blank", rel: "noopener noreferrer", text: `Notes de la version ${u.latest}` })));
+    if (u.how !== "page") lines.push(h("p", { class: "muted small", text: `Ici, pas d'installation depuis la page : ${u.not_from_page}.` }));
+    const check = h("button", { type: "button", class: "ghost", text: "Vérifier maintenant" });
+    check.addEventListener("click", async () => {
+      err.textContent = "";
+      busy(check, true);
+      try { u = await api("POST", "/api/update/check"); render(); toast(u.newer ? `HomeSmart ${u.latest} est disponible.` : u.error ? "Vérification impossible." : "HomeSmart est à jour."); } catch (e) { if (!lost(e)) err.textContent = e.message; busy(check, false); }
+    });
+    const foot = h("div", { class: "form-foot" }, check);
+    if (u.how === "page" && u.newer && !u.pending) {
+      const install = h("button", { type: "button", class: "primary", text: `Installer ${u.latest}` });
+      install.addEventListener("click", async () => {
+        err.textContent = "";
+        const who = await confirmIdentity({
+          title: `Installer HomeSmart ${u.latest} ?`,
+          text: "Le serveur télécharge la release, vérifie sa signature, l'installe puis redémarre : une à deux minutes sans maison. S'il ne repart pas, l'ancienne version revient d'elle-même. Confirme que c'est bien toi.",
+          ok: "Installer",
+        });
+        if (!who) return;
+        busy(install, true);
+        try {
+          const r = await api("POST", "/api/update/install", who);
+          waitUpdate(r.requested);
+        } catch (e) { if (!lost(e)) err.textContent = e.message; busy(install, false); }
+      });
+      foot.append(install);
+    }
+    const parts = [...lines];
+    if (u.how === "page" && u.signed) {
+      const signal = h("button", { type: "button", class: u.auto ? "" : "on", text: "Me prévenir" });
+      const auto = h("button", { type: "button", class: u.auto ? "on" : "", text: "Installer la nuit" });
+      const pick = async (enabled) => {
+        if (enabled === u.auto) return;
+        err.textContent = "";
+        let who = {};
+        if (enabled) {
+          who = await confirmIdentity({
+            title: "Installer les mises à jour automatiquement ?",
+            text: "Chaque nouvelle release signée sera installée seule, entre 3 h et 5 h, avec retour à l'ancienne version si la nouvelle ne démarre pas. Tout est noté au journal. Confirme que c'est bien toi.",
+            ok: "Activer",
+          });
+          if (!who) return;
+        }
+        try { u = await api("POST", "/api/update/auto", { enabled, ...who }); render(); toast(enabled ? "Mises à jour installées automatiquement la nuit." : "Les nouvelles versions seront seulement signalées."); } catch (e) { if (!lost(e)) err.textContent = e.message; }
+      };
+      signal.addEventListener("click", () => pick(false));
+      auto.addEventListener("click", () => pick(true));
+      parts.push(h("div", { class: "update-auto" }, h("span", { class: "muted small", text: "Nouvelles versions" }),
+        h("div", { class: "seg-ctrl", role: "group", "aria-label": "Nouvelles versions" }, signal, auto)));
+    }
+    body.replaceChildren(...parts, err, foot);
+  };
+  const load = async () => { try { u = await api("GET", "/api/update"); render(); } catch (e) { lost(e); } };
+  load();
+  return h("section", { class: "panel" },
+    h("div", { class: "panel-row" }, h("div", { class: "grow" }, h("h2", { text: "Mises à jour" }),
+      h("p", { class: "muted", text: "Les nouvelles versions viennent des releases de HomeSmart sur GitHub, signées." })), state),
+    body);
+}
+
+/** Attend la fin d'une mise à jour (le serveur redémarre sur la nouvelle version). */
+function waitUpdate(target) {
+  const started = Date.now();
+  const text = h("p", { class: "muted", text: "Téléchargement, vérification de la signature, installation puis redémarrage. La page revient d'elle-même." });
+  const overlay = h("div", { class: "restarting", role: "status" },
+    h("div", { class: "restarting-card" },
+      svg("svg", { class: "house house-sm", viewBox: "0 0 120 110", "aria-hidden": "true" }, svg("path", { class: "seg on", d: "M10 55 L60 12 L110 55" }), svg("path", { class: "seg on", d: "M22 46 V100 H98 V46" })),
+      h("h2", { text: `Mise à jour vers HomeSmart ${target}…` }), text));
+  document.body.append(overlay);
+  const close = () => { overlay.classList.add("out"); setTimeout(() => overlay.remove(), reduceMotion ? 0 : 300); };
+  const poll = async () => {
+    await new Promise((r) => setTimeout(r, 3000));
+    try {
+      const u = await api("GET", "/api/update");
+      // Nouvelle version : la page se recharge pour prendre le script et le style qu'elle sert.
+      if (u.current === target) { sessionStorage.setItem("hs-updated", target); location.reload(); return; }
+      if (u.last && Date.parse(u.last.at) >= started - 5000 && !u.pending) {
+        close();
+        toast(u.last.ok ? u.last.message : `Mise à jour non installée : ${u.last.message}`, !u.last.ok);
+        route();
+        return;
+      }
+      if (u.pending && Date.now() - started > 120000) {
+        text.textContent = "Le service de mise à jour n'a pas pris la demande. Sur le serveur : « sudo homesmart-admin update », ou relance le script d'installation pour l'installer.";
+        return;
+      }
+    } catch (e) {
+      if (e.status === 401) { overlay.remove(); start(); return; }
+    }
+    if (Date.now() - started < 6 * 60000) poll();
+    else text.textContent = "Toujours pas de réponse. Sur le serveur : « journalctl -u homesmart-update -u homesmart » dit où il en est.";
+  };
+  poll();
+}
+
 function viewServer() {
   const dl = h("dl", { class: "props" });
   (async () => {
@@ -1004,8 +1124,9 @@ function viewServer() {
       row("Journal des connexions", h("span", { class: "mono", text: i.connections_log }));
     } catch (e) { lost(e); }
   })();
-  return [head("Serveur", "La machine, son certificat et où vivent ses réglages."),
+  return [head("Serveur", "La machine, son certificat, ses mises à jour et où vivent ses réglages."),
     h("section", { class: "panel" }, dl),
+    updatePanel(),
     h("section", { class: "panel" }, h("div", { class: "panel-row" },
       h("div", { class: "grow" }, h("h2", { text: "Première configuration" }), h("p", { class: "muted small", text: "Le guide en trois étapes : mot de passe, double authentification, accès depuis Internet." })),
       h("button", { type: "button", class: "ghost", text: "Revoir le guide", on: { click: () => finishSetup(false) } })))];
@@ -1019,3 +1140,7 @@ $("#logout").addEventListener("click", async () => {
 
 setInterval(() => { if (me && guideStep === null && refreshView && !document.hidden) refreshView(); }, 15000);
 start();
+{
+  const updated = sessionStorage.getItem("hs-updated");
+  if (updated) { sessionStorage.removeItem("hs-updated"); toast(`HomeSmart ${updated} installé.`); }
+}

@@ -14,6 +14,7 @@ mod problems_ui;
 mod security_ui;
 pub mod theme;
 mod three;
+mod updates;
 mod vacuum_ui;
 mod views;
 mod widgets;
@@ -205,6 +206,8 @@ pub struct App {
     sec: security_ui::SecUi,
     /// Aspirateurs robots : fenêtre d'ajout, réglages, commande en cours d'envoi.
     vac: vacuum_ui::VacUi,
+    /// Mises à jour du client (releases signées).
+    upd: updates::ClientUpdates,
 }
 
 /// Une tuile de la page Maison.
@@ -390,6 +393,7 @@ impl App {
             journal_ready: false,
             sec: security_ui::SecUi::new(&hub_profile),
             vac: vacuum_ui::VacUi::default(),
+            upd: updates::ClientUpdates::new(),
         };
         let mut app = app;
         app.alerts_seen = app.hub.alert_stats(0).0;
@@ -1914,6 +1918,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let started = Instant::now();
         let ctx = ui.ctx().clone();
+        self.updates_tick();
         // Pas de session sur le serveur : écran de connexion, rien d'autre.
         if self.needs_login() {
             if std::mem::take(&mut self.start_minimized) {
@@ -1958,6 +1963,7 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(theme::nav()).inner_margin(Margin { left: pad, right: pad, top: 18, bottom: 14 }).stroke(Stroke::new(1.0, theme::line())))
             .show(ui, |ui| self.sidebar(ui, rail));
         self.link_banners(ui, rail);
+        self.update_banner(ui, rail);
         if self.hub.vision_armed() {
             egui::Panel::top("armed")
                 .show_separator_line(false)

@@ -25,5 +25,6 @@ pub mod server;
 pub mod server_types;
 pub mod sim;
 pub mod tplink;
+pub mod update;
 pub mod vacuum;
 pub mod vision;

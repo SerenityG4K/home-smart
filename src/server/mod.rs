@@ -17,6 +17,7 @@ mod rpc;
 pub mod tls;
 pub mod totp;
 pub mod transfer;
+pub mod update;
 mod ws;
 
 use crate::hub::{Hub, Level, Source};
@@ -146,21 +147,22 @@ impl ServerPaths {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = options.open(&path).with_context(|| format!("verrou {}", path.display()))?;
-        // Redémarrage demandé par la page : l'ancien processus libère le verrou en quittant.
-        let wait_until = std::env::var_os("HOMESMART_WAIT_LOCK").map(|_| std::time::Instant::now() + std::time::Duration::from_secs(20));
-        while let Some(t) = wait_until {
-            if file.try_lock().is_ok() || std::time::Instant::now() > t {
-                break;
+        // Redémarrage (page, mise à jour) : l'ancien processus libère le verrou en quittant.
+        // Un seul verrouillage réussi : sous Windows, reverrouiller par le même fichier échoue
+        // (le serveur relancé se croyait alors en double et s'arrêtait).
+        let deadline = std::env::var_os("HOMESMART_WAIT_LOCK").map(|_| std::time::Instant::now() + std::time::Duration::from_secs(20));
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(DataLock(file)),
+                Err(std::fs::TryLockError::WouldBlock) if deadline.is_some_and(|t| std::time::Instant::now() < t) => {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+                    "{} est déjà utilisé par un autre HomeSmart (le serveur, ou un reset-admin / import en cours) : arrête-le d'abord (Linux : sudo systemctl stop homesmart ; Windows : ferme homesmart-server)",
+                    self.data.display()
+                ),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("verrou {}", path.display())),
             }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-        match file.try_lock() {
-            Ok(()) => Ok(DataLock(file)),
-            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
-                "{} est déjà utilisé par un autre HomeSmart (le serveur, ou un reset-admin / import en cours) : arrête-le d'abord (Linux : sudo systemctl stop homesmart ; Windows : ferme homesmart-server)",
-                self.data.display()
-            ),
-            Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("verrou {}", path.display())),
         }
     }
 }
@@ -187,6 +189,9 @@ pub struct WebSettings {
     /// Certificat réglé depuis la page (appliqué au redémarrage).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<tls::TlsSettings>,
+    /// Mises à jour installées automatiquement la nuit (par défaut : non, seulement signalées).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<bool>,
 }
 
 impl WebSettings {
@@ -310,6 +315,8 @@ pub struct Server {
     outside: Mutex<Vec<OutsideNote>>,
     /// Plafonds de connexions.
     limits: http::Limits,
+    /// Releases : dernière vérification, demande d'installation.
+    pub updates: update::Updates,
 }
 
 /// Adresse privée traitée comme Internet, et pourquoi (`lan`).
@@ -343,7 +350,7 @@ impl Server {
         let media = media::Media::new(&hub);
         let access = RwLock::new(web.apply(&settings));
         let listening = Mutex::new(settings.listen.clone());
-        Ok(Arc::new(Server { hub, auth, conns, certs, settings, listening, paths, demo, media, next_conn: AtomicU64::new(1), web: Mutex::new(web), access, outside: Mutex::default(), limits: http::Limits::default() }))
+        Ok(Arc::new(Server { hub, auth, conns, certs, settings, listening, paths, demo, media, next_conn: AtomicU64::new(1), web: Mutex::new(web), access, outside: Mutex::default(), limits: http::Limits::default(), updates: update::Updates::default() }))
     }
 
     /// Une adresse privée vient d'être traitée comme Internet : dit une fois au journal (par
@@ -376,6 +383,28 @@ impl Server {
             };
             self.hub.log(Level::Warning, Source::Security, "", msg);
         }
+    }
+
+    /// Réglages faits dans la page.
+    pub fn web_settings(&self) -> WebSettings {
+        self.web.lock().unwrap().clone()
+    }
+
+    /// Mises à jour automatiques (la nuit) : oui ou non.
+    pub fn set_auto_update(&self, enabled: bool, by: &str) -> Result<()> {
+        let mut web = self.web.lock().unwrap();
+        let mut next = web.clone();
+        next.auto_update = Some(enabled);
+        next.save(&self.paths.web_settings())?;
+        *web = next;
+        drop(web);
+        let msg = if enabled {
+            format!("Mises à jour automatiques activées depuis la page d'administration par « {by} » : une nouvelle release signée est installée la nuit (3 h – 5 h)")
+        } else {
+            format!("Mises à jour automatiques désactivées depuis la page d'administration par « {by} » : les nouvelles versions sont seulement signalées")
+        };
+        self.hub.log(Level::Warning, Source::Security, "", msg);
+        Ok(())
     }
 
     pub fn outside_notes(&self) -> Vec<OutsideNote> {
@@ -423,7 +452,9 @@ impl Server {
             if std::env::var_os("INVOCATION_ID").is_some() {
                 std::process::exit(RESTART_EXIT);
             }
-            if let Ok(exe) = std::env::current_exe() {
+            // Programme mis à jour pendant qu'il tournait : l'ancien a été renommé en `.old`, le
+            // nouveau est à l'emplacement d'origine.
+            if let Ok(exe) = std::env::current_exe().map(|p| p.to_string_lossy().strip_suffix(".old").map(std::path::PathBuf::from).unwrap_or(p)) {
                 let mut cmd = std::process::Command::new(exe);
                 cmd.args(std::env::args_os().skip(1)).env("HOMESMART_WAIT_LOCK", "1");
                 cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -565,6 +596,29 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serveur relancé (`HOMESMART_WAIT_LOCK`) : il prend le verrou dès qu'il est libre, attend
+    /// tant que l'ancien le tient, et un dossier vraiment occupé reste refusé sans attente.
+    #[test]
+    fn relaunched_server_takes_the_lock() {
+        let dir = std::env::temp_dir().join(format!("hs-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = ServerPaths { data: dir.clone(), settings: dir.join("server.json"), logs: dir.clone() };
+        std::env::set_var("HOMESMART_WAIT_LOCK", "1");
+        let first = paths.lock().expect("verrou libre, pris du premier coup");
+        let held = std::sync::Arc::new(std::sync::Mutex::new(Some(first)));
+        let release = held.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            release.lock().unwrap().take();
+        });
+        let second = paths.lock().expect("pris dès que l'ancien le rend");
+        t.join().unwrap();
+        std::env::remove_var("HOMESMART_WAIT_LOCK");
+        assert!(paths.lock().is_err(), "occupé, sans attente : refusé");
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Serveur en marche : `reset-admin` / `import` (et un deuxième serveur) refusent ce dossier.
     #[test]

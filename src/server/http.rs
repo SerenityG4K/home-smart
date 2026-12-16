@@ -207,6 +207,10 @@ fn router(server: Arc<Server>) -> Router {
         .route("/api/setup", post(web_setup))
         .route("/api/security", get(web_security))
         .route("/api/connections", get(web_connections))
+        .route("/api/update", get(web_update))
+        .route("/api/update/check", post(web_update_check))
+        .route("/api/update/install", post(web_update_install))
+        .route("/api/update/auto", post(web_update_auto))
         .route("/", get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/admin")]) }))
         .route("/admin", get(|| async { page("text/html; charset=utf-8", include_str!("web/index.html")) }))
         .route("/admin/app.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("web/app.js")) }))
@@ -233,16 +237,16 @@ async fn security_headers(State(server): State<Arc<Server>>, req: Request<Body>,
             return (StatusCode::FORBIDDEN, Json(json!({ "error": "requête refusée (protection contre les sites étrangers)" }))).into_response();
         }
     }
-    // Comme à la connexion : sans double authentification, une session de la page n'est pas
-    // utilisable depuis Internet (même ouverte à la maison avant).
+    // Comme à la connexion : sans double authentification (ou avec admin/admin), une session de
+    // la page n'est pas utilisable depuis Internet (même ouverte à la maison avant).
     if path.starts_with("/api/") && path != "/api/auth/login" && path != "/api/auth/logout" {
         if let (Some(token), Some(Peer(peer))) = (cookie_token(req.headers()), req.extensions().get::<Peer>().copied()) {
             if let Some(g) = server.auth.by_token(&token) {
                 let from = origin_of(&server, peer, req.headers(), "");
-                if !g.mfa && !from.home {
+                if !g.allowed_outside() && !from.home {
                     return (
                         StatusCode::FORBIDDEN,
-                        Json(json!({ "error": "depuis Internet, ce compte doit d'abord activer la double authentification (page d'administration, depuis le réseau local)" })),
+                        Json(json!({ "error": "depuis Internet, ce compte doit d'abord activer la double authentification et ne plus être admin/admin (page d'administration, depuis le réseau local)" })),
                     )
                         .into_response();
                 }
@@ -748,6 +752,86 @@ async fn web_setup(State(server): State<Arc<Server>>, headers: HeaderMap, Json(f
     }
     match server.set_setup_done(f.done) {
         Ok(()) => Json(json!({ "setup_done": f.done })).into_response(),
+        Err(e) => denied(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    }
+}
+
+/// Mises à jour : version installée, dernière release, comment ce serveur se met à jour.
+async fn web_update(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
+    if let Err(r) = security_session(&server, &headers) {
+        return r;
+    }
+    Json(update_json(&server)).into_response()
+}
+
+fn update_json(server: &Server) -> serde_json::Value {
+    // Un résultat d'installation pas encore noté (échec sans redémarrage) va au journal tout de suite.
+    super::update::applied_result(server);
+    let st = server.updates.status(server);
+    let why = super::update::not_from_page(st.how);
+    let mut v = serde_json::to_value(st).unwrap_or_default();
+    v["not_from_page"] = json!(why);
+    v
+}
+
+/// Vérifier tout de suite (au plus une fois par minute).
+async fn web_update_check(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
+    if let Err(r) = security_session(&server, &headers) {
+        return r;
+    }
+    server.updates.check(&server, true).await;
+    Json(update_json(&server)).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateForm {
+    #[serde(flatten)]
+    confirm: Confirmation,
+}
+
+/// Installer la dernière release : le serveur redémarre sur une autre version. Mot de passe (et
+/// code) exigés.
+async fn web_update_install(State(server): State<Arc<Server>>, Extension(Peer(peer)): Extension<Peer>, headers: HeaderMap, Json(f): Json<UpdateForm>) -> Response {
+    let g = match security_session(&server, &headers) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    let from = origin_of(&server, peer, &headers, &user_agent(&headers));
+    if let Err(e) = server.auth.confirm(&g.user, &f.confirm.password, f.confirm.code.as_deref(), "mise à jour du serveur", &from).await {
+        return confirm_refused(e);
+    }
+    match server.updates.request(&server, &g.user, false) {
+        Ok(version) => {
+            let mut v = update_json(&server);
+            v["requested"] = json!(version);
+            Json(v).into_response()
+        }
+        Err(e) => denied(StatusCode::CONFLICT, format!("{e:#}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct AutoUpdateForm {
+    enabled: bool,
+    #[serde(flatten)]
+    confirm: Confirmation,
+}
+
+/// Mises à jour automatiques : les activer (le serveur installera seul du code nouveau) demande le
+/// mot de passe et le code ; les couper, non.
+async fn web_update_auto(State(server): State<Arc<Server>>, Extension(Peer(peer)): Extension<Peer>, headers: HeaderMap, Json(f): Json<AutoUpdateForm>) -> Response {
+    let g = match security_session(&server, &headers) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    if f.enabled {
+        let from = origin_of(&server, peer, &headers, &user_agent(&headers));
+        if let Err(e) = server.auth.confirm(&g.user, &f.confirm.password, f.confirm.code.as_deref(), "mises à jour automatiques", &from).await {
+            return confirm_refused(e);
+        }
+    }
+    match server.set_auto_update(f.enabled, &g.user) {
+        Ok(()) => Json(update_json(&server)).into_response(),
         Err(e) => denied(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     }
 }

@@ -124,6 +124,9 @@ impl App {
     pub(super) fn login_screen(&mut self, ui: &mut Ui) {
         let state = self.hub.state();
         fx_background(ui);
+        // Après le fond (peint sur toute la fenêtre) : une nouvelle version reste visible, utile
+        // quand ce client est trop ancien pour le serveur.
+        self.update_banner(ui, false);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::TRANSPARENT)).show(ui, |ui| {
             let w = 440.0_f32.min(ui.available_width() - 32.0);
             ui.add_space((ui.available_height() * 0.12).clamp(16.0, 90.0));

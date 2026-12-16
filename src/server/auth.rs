@@ -178,6 +178,12 @@ pub struct Granted {
 }
 
 impl Granted {
+    /// Utilisable depuis Internet ? Même règle partout (connexion, reprise, page web, canal en
+    /// cours) : double authentification activée, et jamais les identifiants par défaut.
+    pub fn allowed_outside(&self) -> bool {
+        self.mfa && !self.default_credentials
+    }
+
     pub fn short(&self) -> String {
         self.session_hash[..8.min(self.session_hash.len())].to_string()
     }
@@ -393,17 +399,22 @@ impl Auth {
         let wrong = if from.home { WRONG } else { REFUSED_OUTSIDE };
         // L'essai est compté dès maintenant, dans le même verrou que la vérification : des essais
         // lancés en parallèle ne passent pas tous avant que le premier échec soit noté.
-        let newly_blocked = {
+        let (newly_blocked, locked_outside) = {
             let mut t = self.throttle.lock().unwrap();
-            // Compte bloqué après des codes faux en série : refusé avant même le mot de passe (la
-            // réponse ne dépend donc pas de lui).
-            if let Some(left) = account.as_ref().and_then(|a| t.mfa_locked(&a.name, Instant::now())) {
-                let d = Denied { reason: format!("trop de codes de double authentification faux sur ce compte : bloqué encore {} min", left.as_secs().div_ceil(60).max(1)), retry_after: Some(left), need_code: false };
-                self.log.record(rec(ConnEvent::Blocked).detail(d.reason.clone()));
-                return Err(d);
+            // Compte bloqué après des codes faux en série : refusé quel que soit le mot de passe (la
+            // réponse ne dépend donc pas de lui). À la maison, le titulaire apprend pourquoi ;
+            // depuis Internet, la réponse et sa durée sont celles d'un mot de passe faux (le blocage
+            // ne trahit pas que le compte existe). Le journal, lui, dit la vérité.
+            let locked = account.as_ref().and_then(|a| t.mfa_locked(&a.name, Instant::now()));
+            if let Some(left) = locked {
+                let reason = format!("trop de codes de double authentification faux sur ce compte : bloqué encore {} min", left.as_secs().div_ceil(60).max(1));
+                self.log.record(rec(ConnEvent::Blocked).detail(reason.clone()));
+                if from.home {
+                    return Err(Denied { reason, retry_after: Some(left), need_code: false });
+                }
             }
             match t.attempt(from.ip, user, account.is_some(), Instant::now()) {
-                Ok(b) => b,
+                Ok(b) => (b, locked.is_some()),
                 Err(d) => {
                     let ev = if d.reason.contains("bloquée") { ConnEvent::Blocked } else { ConnEvent::Throttled };
                     self.log.record(rec(ev).detail(d.reason.clone()));
@@ -418,6 +429,9 @@ impl Auth {
             let (params, hash, password) = (self.params.clone(), hash.clone(), password.to_string());
             tokio::task::spawn_blocking(move || verify_password(&params, &hash, &password)).await.unwrap_or(false)
         };
+        if locked_outside {
+            return Err(Denied::new(REFUSED_OUTSIDE));
+        }
         let Some(account) = account.filter(|_| ok) else {
             // Échec déjà compté par `attempt`.
             self.log.record(rec(ConnEvent::LoginFailed).detail("identifiant ou mot de passe incorrect"));
@@ -517,9 +531,10 @@ impl Auth {
                     sess.client = from.client.clone();
                     let user = sess.user.clone();
                     match s.accounts.iter().find(|a| a.name == user) {
-                        // Comme à la connexion par mot de passe : sans double authentification, pas
-                        // depuis Internet (une session ouverte à la maison ne sert pas dehors).
-                        Some(a) if a.mfa.is_none() && !from.home => Err((ConnEvent::MfaRequired, user, hash[..8].to_string())),
+                        // Comme à la connexion par mot de passe : sans double authentification, ou
+                        // avec admin/admin, pas depuis Internet (une session ouverte à la maison ne
+                        // sert pas dehors).
+                        Some(a) if (a.mfa.is_none() || a.default_credentials) && !from.home => Err((ConnEvent::MfaRequired, user, hash[..8].to_string())),
                         Some(a) => Ok(Granted { user, perms: a.perms.clone(), default_credentials: a.default_credentials, mfa: a.mfa.is_some(), token: String::new(), session_hash: hash.clone() }),
                         None => Err((ConnEvent::TokenRefused, user, String::new())),
                     }
@@ -546,7 +561,7 @@ impl Auth {
                 self.log.record(from.record(ev).user(&user).session(&short));
                 Err(Denied::new(match ev {
                     ConnEvent::SessionExpired => "session expirée : reconnecte-toi",
-                    ConnEvent::MfaRequired => "depuis Internet, ce compte doit d'abord activer la double authentification (page d'administration, depuis le réseau local)",
+                    ConnEvent::MfaRequired => "depuis Internet, ce compte doit d'abord activer la double authentification et ne plus être admin/admin (page d'administration, depuis le réseau local)",
                     _ => "session inconnue ou révoquée : reconnecte-toi",
                 }))
             }
@@ -1447,10 +1462,35 @@ mod tests {
         auth.throttle.lock().unwrap().by_user.clear();
         let d = auth.login("admin", "faux", Some(&good), &lan("Bureau"), false, false).await.unwrap_err();
         assert!(d.reason.contains("bloqué") && d.retry_after.is_some(), "{d}");
+        // Depuis Internet, le blocage ne se voit pas : même réponse qu'un compte inconnu (rien ne
+        // dit que ce compte existe), même avec le bon mot de passe.
+        auth.throttle.lock().unwrap().by_user.clear();
+        let outside = auth.login("admin", "admin", Some(&good), &Origin { ip: "203.0.113.76".parse().unwrap(), ..net("robot") }, false, false).await.unwrap_err();
+        let unknown = auth.login("personne", "faux", None, &Origin { ip: "203.0.113.77".parse().unwrap(), ..net("robot") }, false, false).await.unwrap_err();
+        assert_eq!(outside, unknown);
+        assert!(outside.retry_after.is_none() && outside.reason == REFUSED_OUTSIDE, "{outside}");
         assert!(auth.resume(&g.token, &lan("Bureau")).is_ok(), "les sessions ouvertes restent");
         assert_eq!(mfa_lock_for(MFA_LOCK_AFTER), Duration::from_secs(3600));
         assert_eq!(mfa_lock_for(MFA_LOCK_AFTER + 2), Duration::from_secs(4 * 3600));
         assert_eq!(mfa_lock_for(MFA_LOCK_AFTER + 30), MFA_LOCK_MAX);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// admin/admin, même avec la double authentification : jamais depuis Internet, ni par la
+    /// connexion ni par la reprise d'une session ouverte à la maison.
+    #[tokio::test]
+    async fn default_credentials_never_outside_even_with_mfa() {
+        let dir = temp("mfa-default");
+        let (auth, _, _) = open(&dir);
+        let g = auth.login("admin", "admin", None, &lan("Bureau"), true, true).await.unwrap();
+        let (secret, _) = auth.mfa_start("admin", "admin", &g.session_hash, &lan("Bureau")).await.unwrap();
+        auth.mfa_confirm("admin", &g.session_hash, &code_for(&secret, 0), &lan("Bureau")).unwrap();
+        let d = auth.login("admin", "admin", Some(&code_for(&secret, 1)), &net("Téléphone"), false, false).await.unwrap_err();
+        assert_eq!(d.reason, REFUSED_OUTSIDE);
+        assert!(auth.resume(&g.token, &net("Téléphone")).is_err(), "session ouverte à la maison, reprise dehors");
+        assert!(auth.resume(&g.token, &lan("Bureau")).is_ok());
+        let fresh = auth.refresh(&g.session_hash).unwrap();
+        assert!(fresh.mfa && !fresh.allowed_outside());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

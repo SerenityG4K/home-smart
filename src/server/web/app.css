@@ -276,6 +276,8 @@ input::placeholder { color: var(--faint); }
 .pill { display: inline-block; font-size: 12px; font-weight: 600; padding: 1px 9px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); margin-left: 6px; vertical-align: 1px; }
 .toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
 .toolbar input { width: 170px; padding: 8px 12px; }
+.update-body > p { margin-top: 6px; }
+.update-auto { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
 .seg-ctrl { display: inline-flex; background: var(--raised); border-radius: var(--radius-m); padding: 3px; }
 .seg-ctrl button { background: none; padding: 6px 14px; font-size: 14px; border-radius: 9px; color: var(--muted); }
 .seg-ctrl button.on { background: var(--surface); color: var(--text); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2); }

@@ -59,6 +59,20 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Mises à jour par les releases signées.
+    Update {
+        #[command(subcommand)]
+        cmd: UpdateCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpdateCmd {
+    /// Regarde la dernière release (signature vérifiée) et la compare à ce programme.
+    Check,
+    /// Installe la dernière release (root ; c'est ce que fait le service homesmart-update, ou
+    /// `sudo homesmart-admin update`). Garde l'ancienne version et la remet si la nouvelle ne tient pas.
+    Apply,
 }
 
 fn paths(args: &Args) -> ServerPaths {
@@ -109,6 +123,10 @@ fn main() -> Result<()> {
         .with_target(false)
         .init();
     let paths = paths(&args);
+    // Mises à jour : rien à préparer dans le dossier de données (root ne doit rien y créer).
+    if let Some(Cmd::Update { cmd }) = &args.command {
+        return update(cmd, &paths);
+    }
     if args.data.is_some() {
         use_data_dir(&paths.data);
     }
@@ -147,6 +165,43 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Run { demo, listen } => run(paths, config_path, demo, listen),
+        Cmd::Update { .. } => unreachable!("traité plus haut"),
+    }
+}
+
+fn update(cmd: &UpdateCmd, paths: &ServerPaths) -> Result<()> {
+    use homesmart::update as release;
+    match cmd {
+        UpdateCmd::Check => {
+            let m = release::fetch_manifest(&release::Source::from_env())?;
+            println!("Installée : {} ; dernière release : {} ({}), signature valide.", release::CURRENT, m.version, m.published);
+            if m.is_newer() {
+                println!("Une version plus récente existe : {}", m.page());
+                match homesmart::server::update::how() {
+                    homesmart::server::update::How::Page => println!("Pour l'installer : sudo homesmart-admin update (ou depuis la page d'administration, section Serveur)."),
+                    h => println!("Pour l'installer : {}.", homesmart::server::update::not_from_page(h)),
+                }
+            } else {
+                println!("À jour.");
+            }
+            Ok(())
+        }
+        UpdateCmd::Apply => {
+            #[cfg(target_os = "linux")]
+            {
+                let a = homesmart::server::update::apply(&paths.data)?;
+                println!("{}", a.message);
+                if !a.ok {
+                    bail!("mise à jour non installée : {}", a.message);
+                }
+                Ok(())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = paths;
+                bail!("sous Windows, le serveur se met à jour avec le client de bureau HomeSmart")
+            }
+        }
     }
 }
 
@@ -177,6 +232,9 @@ fn run(paths: ServerPaths, config_path: PathBuf, demo: bool, listen: Vec<String>
             }
         }
         let server = homesmart::server::Server::new(hub.clone(), settings, paths, demo)?;
+        if !demo {
+            tokio::spawn(homesmart::server::update::watch(server.clone()));
+        }
         let info = server.security_info();
         println!("HomeSmart {} : https://{} — empreinte du certificat {}", info.version, info.listen.join(", https://"), info.fingerprint);
         if info.default_credentials {

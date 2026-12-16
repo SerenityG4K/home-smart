@@ -108,6 +108,9 @@ crc32fast = "1"
 base64 = "0.22"
 rand = "0.8"
 ureq = { version = "3", features = ["json"] }
+# Mises à jour : signature Ed25519 des releases (ring est déjà là pour TLS), versions comparées.
+ring = "0.17"
+semver = "1"
 qrcode = { version = "0.14.1", default-features = false }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std", "serde"] }
 # Caméras : client RTSP pur Rust, décodeur H.264 (OpenH264 compilé depuis les sources), WS-Security ONVIF.

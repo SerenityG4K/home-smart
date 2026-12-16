@@ -1,0 +1,20 @@
+# HomeSmart update: installs the latest signed release. Started by homesmart-update.path (update
+# asked from the web page, or the automatic updates at night) or by "sudo homesmart-admin update".
+# Runs as root because it replaces the programs and restarts the service. The installed program
+# itself checks the release first: signature of the manifest with the key built into it, then size
+# and SHA-256 of the archive, then the new program must start here. It keeps the previous version
+# and puts it back if the new server does not stay up. The request file is only a trigger: its
+# content (written by the service) is never read.
+# Installed by deploy/linux/install.sh, which fills in @BIN@.
+[Unit]
+Description=HomeSmart update (signed release)
+Documentation=https://github.com/SerenityG4K/home-smart/blob/main/docs/SERVER.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@BIN@ --data /var/lib/homesmart update apply
+TimeoutStartSec=20min
+PrivateTmp=yes
+ProtectHome=yes

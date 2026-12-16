@@ -345,12 +345,19 @@ chown root:homesmart /etc/homesmart/server.json
 chmod 0640 /etc/homesmart/server.json
 LISTEN_NOW="$(tr -d '\n' < /etc/homesmart/server.json | grep -oE '"listen"[^]]*' | grep -oE '"[^"]+"' | sed -n '2p' | tr -d '"' || true)"
 LISTEN_NOW="${LISTEN_NOW:-$LISTEN}"
-# Listening address changed from the web page (applied over server.json by the server).
-if [ -f /var/lib/homesmart/server.web.json ]; then
+# Listening address changed from the web page (applied over server.json by the server). That file
+# belongs to the service: what it says is used only if it is a plain address:port (it ends up in
+# root's sed, the fail2ban jail and the nginx / Apache configuration).
+if [ -f /var/lib/homesmart/server.web.json ] && [ ! -L /var/lib/homesmart/server.web.json ]; then
     WEB_LISTEN="$(tr -d '\n' < /var/lib/homesmart/server.web.json | grep -oE '"listen"[^]]*' | grep -oE '"[^"]+"' | sed -n '2p' | tr -d '"' || true)"
-    [ -n "$WEB_LISTEN" ] && LISTEN_NOW="$WEB_LISTEN"
+    if [[ "$WEB_LISTEN" =~ ^([0-9.]+|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}$ ]]; then
+        LISTEN_NOW="$WEB_LISTEN"
+    elif [ -n "$WEB_LISTEN" ]; then
+        warn "$(t "listening address from the web page ignored (not address:port)" "adresse d'écoute de la page ignorée (pas adresse:port)")"
+    fi
 fi
 PORT="${LISTEN_NOW##*:}"
+[[ "$PORT" =~ ^[0-9]{1,5}$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || die "$(t "listening port unreadable" "port d'écoute illisible") : $LISTEN_NOW"
 PUBLIC_NOW="$(tr -d '\n' < /etc/homesmart/server.json | grep -oE '"public_url" *: *"[^"]*"' | sed -E 's/.*"([^"]*)"$/\1/' || true)"
 
 # --- Encryption key of the data at rest ----------------------------------------------------------
@@ -385,6 +392,16 @@ chmod 0644 /etc/systemd/system/homesmart.service
 sed -e "s|@BIN@|$BIN|g" -e "s|@CREDENTIAL@|$CREDENTIAL|g" "$TEMPLATES/homesmart-admin" > /usr/local/sbin/homesmart-admin
 chmod 0755 /usr/local/sbin/homesmart-admin
 install -D -m 0644 "$TEMPLATES/logrotate/homesmart" /etc/logrotate.d/homesmart
+# Updates from the signed releases (installed by this script only: a package updates through apt,
+# dnf or pacman). The service asks by dropping /var/lib/homesmart/update.request; root does the rest.
+UPDATES=0
+if [ "$PACKAGE" -eq 0 ] && [ -f "$TEMPLATES/homesmart-update.service" ]; then
+    UPDATES=1
+    install -d -m 0755 -o root -g root /var/lib/homesmart-update
+    sed -e "s|@BIN@|$BIN|g" "$TEMPLATES/homesmart-update.service" > /etc/systemd/system/homesmart-update.service
+    install -m 0644 "$TEMPLATES/homesmart-update.path" /etc/systemd/system/homesmart-update.path
+    chmod 0644 /etc/systemd/system/homesmart-update.service
+fi
 if command -v fail2ban-client >/dev/null; then
     say "fail2ban : $(t "HomeSmart filter and jail" "filtre et prison HomeSmart")"
     install -D -m 0644 "$TEMPLATES/fail2ban/filter.d/homesmart.conf" /etc/fail2ban/filter.d/homesmart.conf
@@ -398,6 +415,9 @@ fi
 
 systemctl daemon-reload
 systemctl enable homesmart.service >/dev/null
+if [ "$UPDATES" -eq 1 ]; then
+    systemctl enable --now homesmart-update.path >/dev/null 2>&1 || warn "$(t "homesmart-update.path did not start: updates from the web page unavailable" "homesmart-update.path n'a pas démarré : pas de mise à jour depuis la page")"
+fi
 
 # --- Import --------------------------------------------------------------------------------------
 if [ -n "$IMPORT" ]; then

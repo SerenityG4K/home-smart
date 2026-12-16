@@ -1500,6 +1500,35 @@ impl Remote {
         self.call("connections", json!([filter])).await
     }
 
+    /// Redémarre le serveur (droit « Sécurité ») : après la mise à jour de ses programmes.
+    pub async fn restart_server(&self, reason: &str) -> Result<()> {
+        self.call::<Value>("restart_server", json!([reason])).await.map(|_| ())
+    }
+
+    /// Après `restart_server` : attend que le serveur de ce PC s'arrête puis réponde de nouveau
+    /// (40 s au plus), pour qu'un client relancé le trouve debout et n'en démarre pas un second.
+    pub async fn wait_local_restart(&self) {
+        let Ok(ep) = profile::endpoint(&self.profile.lock().unwrap().server) else { return };
+        let up = || {
+            let host = ep.host.clone();
+            async move { tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect((host.as_str(), ep.port))).await.is_ok_and(|r| r.is_ok()) }
+        };
+        let start = std::time::Instant::now();
+        // L'ancien s'arrête ~1,2 s après la demande ; le nouveau répond souvent dans le dixième de
+        // seconde qui suit, trop vite pour être vu « tombé » : 5 s au plus de ce côté.
+        while up().await && start.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        while !up().await && start.elapsed() < Duration::from_secs(40) {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+
+    /// Le serveur est-il sur ce PC ?
+    pub fn server_on_this_pc(&self) -> bool {
+        profile::endpoint(&self.profile.lock().unwrap().server).is_ok_and(|e| e.is_loopback())
+    }
+
     /// À la fermeture du client : rien à arrêter côté serveur.
     pub fn shutdown(&self) {}
 }

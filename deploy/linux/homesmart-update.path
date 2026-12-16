@@ -1,0 +1,11 @@
+# HomeSmart: an update asked by the server (web page, automatic updates) starts homesmart-update.
+# Installed by deploy/linux/install.sh.
+[Unit]
+Description=HomeSmart update asked by the server
+
+[Path]
+PathExists=/var/lib/homesmart/update.request
+Unit=homesmart-update.service
+
+[Install]
+WantedBy=multi-user.target

@@ -4,6 +4,8 @@
 #   sudo homesmart-admin reset-admin      # back to admin / admin, all admin sessions closed
 #   sudo homesmart-admin fingerprint      # certificate fingerprint to compare in the client
 #   sudo homesmart-admin import FILE      # install data exported from another HomeSmart
+#   sudo homesmart-admin update           # install the latest signed release (as the web page does)
+#   sudo homesmart-admin update check     # is there a newer release?
 # reset-admin and import rewrite files the running server keeps in memory: the service is stopped
 # while they run, then started again.
 # Installed by deploy/linux/install.sh, which fills in @BIN@ and @CREDENTIAL@.
@@ -11,6 +13,23 @@ set -eu
 if [ "$(id -u)" -ne 0 ]; then
     echo "homesmart-admin: run it with sudo" >&2
     exit 1
+fi
+# Updates: the root service homesmart-update does it (same path as the web page), then its result.
+if [ "${1:-}" = "update" ]; then
+    if [ "${2:-}" = "check" ]; then
+        exec @BIN@ update check
+    fi
+    if [ ! -f /etc/systemd/system/homesmart-update.service ]; then
+        echo "homesmart-admin: no update service here (installed by a package? update with apt / dnf / pacman)" >&2
+        exit 1
+    fi
+    echo "homesmart-admin: installing the latest release (journalctl -fu homesmart-update to follow)…" >&2
+    status=0
+    systemctl start homesmart-update.service || status=$?
+    if [ -f /var/lib/homesmart-update/status.json ]; then
+        sed -n 's/.*"message": *"\(.*\)".*/\1/p' /var/lib/homesmart-update/status.json
+    fi
+    exit "$status"
 fi
 restart=0
 case "${1:-}" in

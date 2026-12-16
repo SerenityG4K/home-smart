@@ -1,0 +1,223 @@
+# Releases de HomeSmart : serveur Linux (x86_64, ARM 64 bits), client Windows (avec le serveur
+# local et la CLI) et client Linux, plus le script d'installation en une commande.
+#
+# Chaque release porte un manifeste (versions, tailles, SHA-256) signé par la clé des releases
+# (secret HOMESMART_RELEASE_KEY) : les programmes installés vérifient cette signature avec la clé
+# publique inscrite dans src/update.rs avant toute mise à jour.
+#
+# Sécurité de la chaîne : aucune action tierce (Rust vient de rustup, déjà sur les machines de
+# GitHub), actions de GitHub figées par empreinte de commit, aucun cache de compilation. La clé ne
+# va qu'à l'étape de signature, faite par l'openssl du système : jamais à un programme compilé ici.
+#
+# - Tag vX.Y.Z (même version que Cargo.toml) : construit, teste, signe et publie la release.
+# - Lancé à la main (Actions › Release › Run workflow) : construit et teste seulement ; les
+#   archives sont téléchargeables dans l'exécution, rien n'est publié.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Version
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: v
+        run: |
+          v="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$v" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::le tag $GITHUB_REF_NAME ne correspond pas à la version de Cargo.toml ($v)"
+            exit 1
+          fi
+
+  server:
+    name: Serveur Linux ${{ matrix.arch }}
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust (rustup des machines GitHub, sans cache : rien d'une exécution précédente)
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Outils de compilation
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config
+      - name: Tests du serveur
+        run: cargo test --release --no-default-features --features server --lib
+      - name: Compilation (glibc d'Ubuntu 22.04 : Debian 12, RHEL 9 et plus récents)
+        run: cargo build --release --no-default-features --features server --bin homesmart-server --bin homesmart-cli
+      - name: Archive
+        run: |
+          d="homesmart-server-linux-${{ matrix.arch }}"
+          mkdir -p "$d"
+          cp target/release/homesmart-server target/release/homesmart-cli "$d/"
+          cp deploy/linux/install.sh deploy/linux/homesmart.service deploy/linux/homesmart-update.service \
+             deploy/linux/homesmart-update.path deploy/linux/homesmart-admin "$d/"
+          cp -r deploy/linux/logrotate deploy/linux/fail2ban "$d/"
+          cp docs/SERVER.md LICENSE "$d/"
+          chmod 0755 "$d/install.sh" "$d/homesmart-server" "$d/homesmart-cli"
+          "$d/homesmart-server" --version
+          # Bibliothèque C exigée : 2.34 au plus (RHEL 9), comme le disent la doc et le script.
+          need="$(objdump -T "$d/homesmart-server" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+          echo "glibc exigée : $need"
+          if [ "$(printf '%s\n' GLIBC_2.34 "$need" | sort -V | tail -1)" != GLIBC_2.34 ]; then
+            echo "::warning::le serveur exige $need (plus que 2.34) : RHEL 9 ne pourra pas le lancer"
+          fi
+          tar -czf "$d.tar.gz" --owner=0 --group=0 "$d"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: server-${{ matrix.arch }}
+          path: homesmart-server-linux-*.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Client Windows
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust (rustup des machines GitHub, sans cache : rien d'une exécution précédente)
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Compilation (client, serveur local, CLI)
+        run: cargo build --release --bin homesmart --bin homesmart-server --bin homesmart-cli
+      - name: Archive
+        shell: pwsh
+        run: |
+          $d = "homesmart-windows-x86_64"
+          New-Item -ItemType Directory $d | Out-Null
+          Copy-Item target/release/homesmart.exe, target/release/homesmart-server.exe, target/release/homesmart-cli.exe, LICENSE $d
+          Get-ChildItem target/release/*.dll | Copy-Item -Destination $d
+          & "$d/homesmart-server.exe" --version
+          Compress-Archive -Path "$d/*" -DestinationPath "$d.zip"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows
+          path: homesmart-windows-x86_64.zip
+          if-no-files-found: error
+
+  client-linux:
+    name: Client Linux
+    needs: check
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rust (rustup des machines GitHub, sans cache : rien d'une exécution précédente)
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Bibliothèques (son, fenêtres)
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libasound2-dev libxkbcommon-dev libwayland-dev
+      - name: Compilation
+        run: cargo build --release --bin homesmart
+      - name: Archive
+        run: |
+          d=homesmart-client-linux-x86_64
+          mkdir -p "$d"
+          cp target/release/homesmart LICENSE "$d/"
+          tar -czf "$d.tar.gz" --owner=0 --group=0 "$d"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: client-linux
+          path: homesmart-client-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Manifeste signé et release
+    needs: [check, server, windows, client-linux]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Manifeste (sans la clé)
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          cp deploy/linux/get.sh dist/install-server.sh
+          mkdir tools
+          tar -xzf dist/homesmart-server-linux-x86_64.tar.gz -C tools
+          cli="$PWD/tools/homesmart-server-linux-x86_64/homesmart-cli"
+          cd dist
+          files="$(ls *.tar.gz *.zip install-server.sh)"
+          sha256sum $files > SHA256SUMS
+          "$cli" release manifest --version "v$VERSION" --out manifest.json $files
+          cat manifest.json
+      - name: Signature (openssl du système)
+        env:
+          HOMESMART_RELEASE_KEY: ${{ secrets.HOMESMART_RELEASE_KEY }}
+        run: |
+          cd dist
+          if [ -z "$HOMESMART_RELEASE_KEY" ]; then
+            if [ "$GITHUB_REF_TYPE" = tag ]; then
+              echo "::error::secret HOMESMART_RELEASE_KEY absent : homesmart-cli release keygen (docs/RELEASES.md)"
+              exit 1
+            fi
+            echo "::warning::pas de clé de release : manifeste non signé (essai seulement)"
+            exit 0
+          fi
+          umask 077
+          k="$RUNNER_TEMP/release-key"
+          trap 'rm -f "$k".der "$k".v1 "$k".pem' EXIT
+          printf '%s' "$HOMESMART_RELEASE_KEY" | base64 -d > "$k.der"
+          # Clé PKCS#8 de ring (v2, clé publique incluse) : la même graine en PKCS#8 v1, que toute
+          # version d'OpenSSL lit. En-tête vérifié avant de découper.
+          [ "$(head -c 16 "$k.der" | od -An -tx1 | tr -d ' \n')" = 3051020101300506032b657004220420 ] || { echo "::error::clé de release au format inattendu"; exit 1; }
+          { printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20'; dd if="$k.der" bs=1 skip=16 count=32 status=none; } > "$k.v1"
+          openssl pkey -inform DER -in "$k.v1" -out "$k.pem"
+          openssl pkeyutl -sign -inkey "$k.pem" -rawin -in manifest.json | base64 -w0 > manifest.json.sig
+          echo >> manifest.json.sig
+      - name: Vérification par les programmes de la release
+        if: github.ref_type == 'tag' || hashFiles('dist/manifest.json.sig') != ''
+        run: |
+          # Les programmes de cette release doivent accepter leur propre manifeste : la clé
+          # publique inscrite dans src/update.rs est bien celle du secret.
+          cd dist
+          "$PWD/../tools/homesmart-server-linux-x86_64/homesmart-cli" release verify .
+          ls -la
+      - name: Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          cat > notes.md <<EOF
+          **Serveur (Linux, x86_64 ou ARM 64 bits)** — installation ou mise à jour en une commande :
+
+          \`\`\`
+          curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install-server.sh | sudo sh
+          \`\`\`
+
+          Ensuite, https://<serveur>:8130/admin (admin / admin la première fois, la page guide). Les mises à jour suivantes se font depuis la page (section Serveur).
+
+          **Client de bureau** : \`homesmart-windows-x86_64.zip\` (Windows, avec le serveur local) ou \`homesmart-client-linux-x86_64.tar.gz\`. Il signale lui-même les versions suivantes.
+
+          Chaque fichier est listé dans \`manifest.json\`, signé (\`manifest.json.sig\`) : les programmes installés refusent une mise à jour dont la signature n'est pas celle de HomeSmart.
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/* --title "HomeSmart $VERSION" --notes-file notes.md --generate-notes --verify-tag
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.ref_type != 'tag'
+        with:
+          name: release-essai
+          path: dist/*

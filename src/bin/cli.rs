@@ -12,6 +12,8 @@ mod eval;
 mod follow;
 #[path = "cli/listen.rs"]
 mod listen;
+#[path = "cli/release.rs"]
+mod release;
 #[path = "cli/secrets.rs"]
 mod secrets;
 #[path = "cli/tplink.rs"]
@@ -131,6 +133,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: listen::ListenCmd,
     },
+    /// Releases : clé de signature (une fois), manifeste et signature (CI), vérification
+    Release {
+        #[command(subcommand)]
+        cmd: release::ReleaseCmd,
+    },
     /// Clés et mots de passe : où ils sont rangés (chiffrés), et vérification avant de publier
     Secrets {
         #[command(subcommand)]
@@ -239,6 +246,7 @@ async fn run(cmd: Cmd, path: &Path) -> Result<()> {
         Cmd::Vision { cmd } => vision::run(cmd, path).await,
         Cmd::Listen { cmd } => tokio::task::spawn_blocking(move || listen::run(cmd)).await?,
         Cmd::Secrets { cmd } => secrets::run(cmd, path).await,
+        Cmd::Release { cmd } => release::run(cmd, path),
         Cmd::Set { device, dp, value } => {
             let v = serde_json::from_str::<Value>(&value).unwrap_or(Value::String(value));
             let mut m = Map::new();

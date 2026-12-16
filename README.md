@@ -42,8 +42,10 @@ HomeSmart is a **server** and a **thin client**:
   to change right away) and only displays and sends commands: no device, key or password on the PC;
 - a web administration page is served at `https://<server>:8130/admin`; it guides the first
   configuration (your password, **two-factor authentication**, Internet access);
-- on Linux, `sudo deploy/linux/install.sh` installs the server by asking a few questions, including
-  Internet access through nginx or Apache with a Let's Encrypt certificate;
+- on Linux, a single command installs the server by asking a few questions, including Internet
+  access through nginx or Apache with a Let's Encrypt certificate;
+- server and client **update themselves** from the signed releases: from the administration page
+  (or at night, if you turn it on) for the server, from a banner for the client;
 - the **mobile app** (Android and iPhone, `mobile/`) is a second thin client: devices, live cameras,
   log and alerts, same accounts and same certificate check. See **[mobile/README.md](mobile/README.md)**.
 
@@ -52,6 +54,42 @@ Apache), Let's Encrypt, fail2ban, moving your data from the PC, security model:
 **[docs/SERVER.md](docs/SERVER.md)**.
 
 ## Getting started
+
+### Server (Linux)
+
+On the machine that stays on (Debian 12, Ubuntu 22.04, RHEL 9, Arch or newer; a PC or a 64-bit ARM
+board such as a Raspberry Pi 4 / 5):
+
+```bash
+curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh | sudo sh
+```
+
+The script downloads the server, checks its checksum, then asks its questions (home network only
+or Internet through nginx / Apache, FFmpeg, fail2ban…). At the end it prints the address of the
+administration page (`https://<server>:8130/admin`) and the certificate fingerprint: sign in with
+admin / admin, the page guides you (your password, two-factor authentication, Internet access).
+
+**Updates**: administration page, **Serveur** (Server) section (« Installer », or « Installer la
+nuit » (install at night) to have them done on their own), or `sudo homesmart-admin update`. Every
+release is signed: the installed server refuses an archive that is not signed by HomeSmart's key,
+and goes back to the previous version by itself if the new one does not start. Details:
+[docs/SERVER.md](docs/SERVER.md).
+
+### Desktop client
+
+On the [releases](https://github.com/SerenityG4K/home-smart/releases/latest) page:
+
+- **Windows**: `homesmart-windows-x86_64.zip`, unzip it in a folder of yours (e.g.
+  `Documents\HomeSmart`), then run `homesmart.exe`. The zip also holds the server: without a Linux
+  server, the client starts the one of this PC;
+- **Linux**: `homesmart-client-linux-x86_64.tar.gz`, then `./homesmart`.
+
+On first start, give the server's address and compare the fingerprint shown with the one printed by
+the installer. When a new version is out, a banner offers to install it: the client checks it
+(signature, checksum), replaces its programs, restarts the server of this PC if it has one, then
+starts again.
+
+### From the sources
 
 ```bash
 cargo build --release

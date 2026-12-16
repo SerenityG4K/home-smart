@@ -33,20 +33,31 @@ nginx or Apache with `certbot` and `openssl` when you choose them.
 
 ## Installation procedure, in short
 
-1. **Get the programs**: build them on the server (next section), or copy `homesmart-server` and
-   `homesmart-cli` built on a machine with the same or an older Linux release.
-2. **Run the installer** as root and answer its questions (access, domain, FFmpeg, fail2ban…):
-   `sudo deploy/linux/install.sh target/release/homesmart-server target/release/homesmart-cli`.
-   It prints the address of the web administration page and the certificate fingerprint.
-3. **Open the web page** at that address. Compare the fingerprint the browser shows with the one
+1. **Run the one-line installer** on the server, as root:
+
+   ```bash
+   curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh | sudo sh
+   ```
+
+   It downloads the server of the latest release for this machine (x86_64 or 64-bit ARM), checks it
+   against the release's `SHA256SUMS`, makes sure it runs here (C library 2.34 or newer: Debian 12,
+   Ubuntu 22.04, RHEL 9, Fedora, Arch…), then runs its `install.sh`, which asks its questions
+   (access, domain, FFmpeg, fail2ban…) and prints the address of the web administration page and
+   the certificate fingerprint. Without questions: `… | sudo sh -s -- --yes [options]` (the options
+   of `install.sh`, below). Elsewhere (other processors, older systems), build the programs from the
+   sources (next section) and run `sudo deploy/linux/install.sh target/release/homesmart-server
+   target/release/homesmart-cli`.
+2. **Open the web page** at that address. Compare the fingerprint the browser shows with the one
    printed, sign in with admin / admin and follow the **first configuration guide**: your password,
    two-factor authentication, Internet access.
-4. **Connect the clients** (desktop, mobile) with the same address and account; they ask for the
+3. **Connect the clients** (desktop, mobile) with the same address and account; they ask for the
    6-digit code after the password.
-5. **Later**: the listening address, the port and the certificate can be changed in the page
+4. **Later**: the listening address, the port and the certificate can be changed in the page
    (**Réseau**, applied by a restart of a few seconds); changing the web server (nginx / Apache), the
    domain, Let's Encrypt or the firewall is done by running the installer again, which offers to
-   reconfigure. Updating the programs: run it again with the new binaries and choose "update".
+   reconfigure.
+5. **Updates**: from the page (**Serveur** section), automatically at night if you turn it on, or
+   `sudo homesmart-admin update` (see "Updates" below).
 
 ## Build
 
@@ -199,6 +210,8 @@ sudo homesmart-admin reset-admin       # lost password: back to admin / admin, a
                                        # two-factor authentication removed
                                        # (the service is stopped meanwhile, then started again)
 sudo systemctl reload homesmart        # re-read the TLS certificate (renewal)
+sudo homesmart-admin update check      # is there a newer release? (signature checked)
+sudo homesmart-admin update            # install it (see "Updates"; previous version kept)
 ```
 
 `homesmart-admin` runs `homesmart-server` commands the way the service does (same user, folders and
@@ -239,6 +252,45 @@ over `server.json`.
 - If a setting made in the page cannot be used at start-up (address gone, certificate unreadable),
   the server falls back to `server.json` and says so in the log: the page stays reachable to fix it.
   "Revenir à ceux de l'installation" in the page, or rerunning the installer, removes them.
+
+## Updates
+
+Every release on GitHub carries, next to the programs, `manifest.json` (version, size and SHA-256
+of each file) and `manifest.json.sig`, an Ed25519 signature of that manifest made by the release
+key. The public half of that key is built into the programs (`src/update.rs`).
+
+- **Checking**: the server looks at the latest release once a day (and when you click « Vérifier
+  maintenant » in the page). It verifies the signature before believing anything the manifest says;
+  a newer version is written to the journal once, and shown in the **Serveur** section.
+- **Installing** (server installed by the script): « Installer » in the page (your password and code
+  are asked again), « Installer la nuit » to have new releases installed between 3 and 5 am, or
+  `sudo homesmart-admin update`. The service itself cannot install anything (no privileges,
+  read-only system): it only drops `/var/lib/homesmart/update.request`. That file starts
+  `homesmart-update.service` (root, through `homesmart-update.path`), which ignores its content and:
+  1. downloads the latest manifest and its signature, and checks the signature with the key built
+     into the **installed** program; a release that is not newer than the running one is never
+     installed (nobody can force a downgrade);
+  2. downloads the server archive of that exact release and checks its size and SHA-256 against
+     the manifest;
+  3. runs the new `homesmart-server --version` here (a program that cannot run on this machine
+     stops everything before anything is touched);
+  4. keeps the current programs as `/usr/local/bin/homesmart-server.prev` (and `-cli.prev`), runs
+     the new `install.sh --yes` (an update: settings, data, access and certificate kept), then
+     watches the service: if it does not stay up for 15 s within a minute, the previous programs are
+     put back and the service restarted;
+  5. writes the result to `/var/lib/homesmart-update/status.json` (root's folder). The server shows
+     it in the page and writes a failure to the journal; a success is written by the new version
+     when it starts ("HomeSmart mis à jour : 0.1.0 → 0.2.0").
+
+  Follow it with `journalctl -fu homesmart-update`.
+- **Installed by a package** (.deb, .rpm, Arch): the page only tells you a new version exists;
+  update with apt, dnf or pacman.
+- **Windows** (the server started by the desktop client): the client updates itself and the server
+  next to it, then restarts that server (needs the **Sécurité** right).
+- **Without the release key** (programs built from the sources without it): nothing can be
+  verified, so nothing is installed; the page says so.
+
+How releases are made and signed: [RELEASES.md](RELEASES.md).
 
 ## Access from outside (like Home Assistant)
 
@@ -489,6 +541,15 @@ clients' WebSocket (101), the previous web server's virtual host removed; `--yes
 settings, `--access lan` closing the proxy, `--yes` refused without `--agree-tos`. Two-factor
 authentication: server tests, the desktop client end to end, the mobile app against a demo server.
 
-Not tested yet: RHEL / Rocky / Fedora and Arch (`dnf` / `pacman` paths, nginx / Apache layouts
+On 2026-12-16, same machine, with a local copy of a release signed by a test key (served over
+`HOMESMART_UPDATE_URL` / `HOMESMART_RELEASE_BASE` instead of GitHub): `install-server.sh` installing
+0.1.0 without questions; from the page, 0.1.0 → 0.1.1 (signature, archive, new program tried,
+`install.sh --yes`, service watched, page reloaded on the new version, journal entries); a signed
+0.1.2 whose server does not start, through `homesmart-admin update` (previous version put back in
+7 s); a 0.1.3 signed by another key (refused, nothing touched). On Windows, the desktop client
+0.1.0 → 0.1.1 with the server it starts next to it (files swapped, server restarted by itself on the
+new program, client relaunched and signed in again with the same certificate).
+
+Not tested yet: the release workflow on GitHub with the real key, RHEL / Rocky / Fedora and Arch (`dnf` / `pacman` paths, nginx / Apache layouts
 there, `.rpm`, `PKGBUILD`), a TPM2 chip, Let's Encrypt itself (needs a public domain), a real
 exposure to the Internet: report what breaks.
