@@ -11,7 +11,7 @@
 #
 # - Tag vX.Y.Z (même version que Cargo.toml) : construit, teste, signe et publie la release.
 # - Lancé à la main (Actions › Release › Run workflow) : construit et teste seulement ; les
-#   archives sont téléchargeables dans l'exécution, rien n'est publié.
+#   archives (manifeste non signé) sont téléchargeables dans l'exécution, rien n'est publié.
 name: Release
 
 on:
@@ -139,43 +139,61 @@ jobs:
           path: homesmart-client-linux-x86_64.tar.gz
           if-no-files-found: error
 
-  publish:
-    name: Manifeste signé et release
+  manifest:
+    name: Manifeste (sans la clé)
     needs: [check, server, windows, client-linux]
     runs-on: ubuntu-22.04
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
-      - name: Manifeste (sans la clé)
+      - name: SHA256SUMS et manifest.json
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           cp deploy/linux/get.sh dist/install-server.sh
           mkdir tools
           tar -xzf dist/homesmart-server-linux-x86_64.tar.gz -C tools
-          cli="$PWD/tools/homesmart-server-linux-x86_64/homesmart-cli"
           cd dist
           files="$(ls *.tar.gz *.zip install-server.sh)"
           sha256sum $files > SHA256SUMS
-          "$cli" release manifest --version "v$VERSION" --out manifest.json $files
+          ../tools/homesmart-server-linux-x86_64/homesmart-cli release manifest --version "v$VERSION" --out manifest.json $files
           cat manifest.json
-      - name: Signature (openssl du système)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: manifest
+          path: dist/manifest.json
+          if-no-files-found: error
+
+  sign:
+    name: Signature (tags seulement)
+    needs: manifest
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-22.04
+    # La clé est un secret de l'environnement « release », réservé aux tags v* (règle posée par
+    # `homesmart-cli release keygen`) : aucune autre branche ni exécution ne peut s'en servir. Ce
+    # travail ne lance aucun programme compilé ici : seulement l'openssl du système.
+    environment: release
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: manifest
+          path: dist
+      - name: Signature du manifeste (openssl du système)
         env:
           HOMESMART_RELEASE_KEY: ${{ secrets.HOMESMART_RELEASE_KEY }}
         run: |
           cd dist
           if [ -z "$HOMESMART_RELEASE_KEY" ]; then
-            if [ "$GITHUB_REF_TYPE" = tag ]; then
-              echo "::error::secret HOMESMART_RELEASE_KEY absent : homesmart-cli release keygen (docs/RELEASES.md)"
-              exit 1
-            fi
-            echo "::warning::pas de clé de release : manifeste non signé (essai seulement)"
-            exit 0
+            echo "::error::secret HOMESMART_RELEASE_KEY absent de l'environnement release : homesmart-cli release keygen (docs/RELEASES.md)"
+            exit 1
           fi
           umask 077
           k="$RUNNER_TEMP/release-key"
@@ -188,16 +206,39 @@ jobs:
           openssl pkey -inform DER -in "$k.v1" -out "$k.pem"
           openssl pkeyutl -sign -inkey "$k.pem" -rawin -in manifest.json | base64 -w0 > manifest.json.sig
           echo >> manifest.json.sig
-      - name: Vérification par les programmes de la release
-        if: github.ref_type == 'tag' || hashFiles('dist/manifest.json.sig') != ''
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signature
+          path: dist/manifest.json.sig
+          if-no-files-found: error
+
+  publish:
+    name: Vérification et release
+    needs: [check, manifest, sign]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-files
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: signature
+          path: dist
+      - name: Les programmes de la release acceptent leur manifeste
         run: |
-          # Les programmes de cette release doivent accepter leur propre manifeste : la clé
-          # publique inscrite dans src/update.rs est bien celle du secret.
+          # La clé publique inscrite dans src/update.rs est bien celle du secret : sinon, les
+          # programmes installés refuseraient cette release, et elle n'est pas publiée.
+          mkdir tools
+          tar -xzf dist/homesmart-server-linux-x86_64.tar.gz -C tools
           cd dist
-          "$PWD/../tools/homesmart-server-linux-x86_64/homesmart-cli" release verify .
+          ../tools/homesmart-server-linux-x86_64/homesmart-cli release verify .
           ls -la
       - name: Release
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
@@ -216,8 +257,3 @@ jobs:
           Chaque fichier est listé dans \`manifest.json\`, signé (\`manifest.json.sig\`) : les programmes installés refusent une mise à jour dont la signature n'est pas celle de HomeSmart.
           EOF
           gh release create "$GITHUB_REF_NAME" dist/* --title "HomeSmart $VERSION" --notes-file notes.md --generate-notes --verify-tag
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: github.ref_type != 'tag'
-        with:
-          name: release-essai
-          path: dist/*

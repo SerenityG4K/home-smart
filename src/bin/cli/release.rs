@@ -1,9 +1,9 @@
 //! `homesmart-cli release …` : la clé qui signe les releases, et ce que la CI en fait.
 //!
 //! - `keygen` (une seule fois, sur le PC du mainteneur) : crée la clé Ed25519, range la clé privée
-//!   chiffrée sur cette machine (DPAPI, Secret Service), l'envoie dans le secret GitHub
-//!   `HOMESMART_RELEASE_KEY` sans l'afficher, et affiche la clé publique à inscrire dans
-//!   `src/update.rs` ;
+//!   chiffrée sur cette machine (DPAPI, Secret Service), l'envoie sans l'afficher dans le secret
+//!   `HOMESMART_RELEASE_KEY` de l'environnement GitHub « release », réservé aux tags v*, et affiche
+//!   la clé publique à inscrire dans `src/update.rs` ;
 //! - `manifest` et `sign` (CI) : `manifest.json` des fichiers de la release, puis sa signature ;
 //! - `verify` : contrôle une release, locale ou en ligne, comme le font les programmes.
 
@@ -19,11 +19,33 @@ use std::process::{Command, Stdio};
 /// Variable d'environnement de la clé privée (base64 du PKCS#8) : le secret GitHub de la CI.
 const KEY_ENV: &str = "HOMESMART_RELEASE_KEY";
 const REPO: &str = "SerenityG4K/home-smart";
+/// Environnement GitHub qui garde la clé (réservé aux tags v*).
+const ENVIRONMENT: &str = "release";
+
+/// Lance `gh` (GitHub CLI) ; `input` : son entrée standard. Sa sortie n'est pas affichée.
+fn gh(args: &[&str], input: Option<&[u8]>) -> Result<()> {
+    let mut child = Command::new("gh")
+        .args(args)
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("gh (GitHub CLI) introuvable : installe-le et connecte-toi (gh auth login), ou relance avec --no-github")?;
+    if let Some(bytes) = input {
+        child.stdin.take().context("entrée de gh")?.write_all(bytes)?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!("gh {} : {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
 
 #[derive(Subcommand)]
 pub enum ReleaseCmd {
     /// Crée la clé de signature des releases (une seule fois) : clé privée rangée chiffrée ici et
-    /// envoyée dans le secret GitHub HOMESMART_RELEASE_KEY, clé publique affichée
+    /// envoyée dans le secret GitHub HOMESMART_RELEASE_KEY (environnement « release », tags v*
+    /// seulement), clé publique affichée
     Keygen {
         /// Dépôt GitHub qui reçoit le secret
         #[arg(long, default_value = REPO)]
@@ -123,18 +145,17 @@ fn keygen(config: &Path, repo: &str, no_github: bool, resend: bool) -> Result<()
     };
     let public = update::public_of(&pkcs8)?;
     if !no_github {
-        // Envoyée par l'entrée standard de `gh` : jamais affichée ni passée en argument.
+        // Environnement « release » réservé aux tags v* : seul le travail qui signe une release
+        // (.github/workflows/release.yml, sur un tag) reçoit la clé ; aucune branche, aucun
+        // lancement à la main ne peut s'en servir.
+        gh(&["api", "-X", "PUT", &format!("repos/{repo}/environments/{ENVIRONMENT}"), "--input", "-"], Some(br#"{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}"#))
+            .context("création de l'environnement GitHub « release »")?;
+        // Règle « tags v* » (déjà posée : l'erreur « existe déjà » est sans effet).
+        let _ = gh(&["api", "-X", "POST", &format!("repos/{repo}/environments/{ENVIRONMENT}/deployment-branch-policies"), "-f", "name=v*", "-f", "type=tag"], None);
+        // Clé envoyée par l'entrée standard de `gh` : jamais affichée ni passée en argument.
         let b64 = base64::engine::general_purpose::STANDARD.encode(&pkcs8);
-        let mut child = Command::new("gh")
-            .args(["secret", "set", KEY_ENV, "--repo", repo])
-            .stdin(Stdio::piped())
-            .spawn()
-            .context("gh (GitHub CLI) introuvable : installe-le et connecte-toi (gh auth login), ou relance avec --no-github")?;
-        child.stdin.take().context("entrée de gh")?.write_all(b64.as_bytes())?;
-        if !child.wait()?.success() {
-            bail!("gh n'a pas pu enregistrer le secret {KEY_ENV} dans {repo} (gh auth status ?)");
-        }
-        println!("Secret {KEY_ENV} enregistré dans {repo} (la CI signe les releases avec).");
+        gh(&["secret", "set", KEY_ENV, "--env", ENVIRONMENT, "--repo", repo], Some(b64.as_bytes())).with_context(|| format!("enregistrement du secret {KEY_ENV}"))?;
+        println!("Secret {KEY_ENV} enregistré dans l'environnement « {ENVIRONMENT} » de {repo}, réservé aux tags v* (la CI signe les releases avec).");
     }
     let pub_path = config.with_file_name("release-key.pub");
     std::fs::write(&pub_path, format!("{public}\n"))?;

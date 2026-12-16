@@ -29,8 +29,10 @@ homesmart-cli release keygen
 
 It creates the Ed25519 key, stores the private key **encrypted on this PC** (next to the
 configuration: `release-key.json`, DPAPI on Windows, Secret Service on Linux; keep a backup of that
-file with the same account), sends it to the repository secret `HOMESMART_RELEASE_KEY` through
-`gh secret set` (never printed), and prints the public key, also written to `release-key.pub`.
+file with the same account), creates the GitHub environment `release` restricted to tags `v*`, puts
+the key in its secret `HOMESMART_RELEASE_KEY` through `gh secret set` (never printed), and prints
+the public key, also written to `release-key.pub`. Only the job that signs a tagged release enters
+that environment: no branch and no run started by hand can use the key.
 Put that public key in `OFFICIAL_KEY` and commit it.
 
 - `--resend` sends the stored key to GitHub again (secret deleted, another repository).
@@ -52,14 +54,14 @@ Put that public key in `OFFICIAL_KEY` and commit it.
 
 3. The **Release** workflow (`.github/workflows/release.yml`) checks that the tag matches
    `Cargo.toml`, runs the server tests, builds the four archives (Linux x86_64 and ARM, Windows,
-   Linux client), writes `SHA256SUMS` and `manifest.json`, signs the manifest with
-   `HOMESMART_RELEASE_KEY`, verifies it with the key built into the programs it just made (a release
-   that its own programs would refuse is never published), then creates the GitHub release with
-   every file and the notes.
+   Linux client), writes `SHA256SUMS` and `manifest.json` (job `manifest`, without the key), signs
+   the manifest (job `sign`, the only one in the `release` environment), verifies the signature with
+   the key built into the programs it just made (a release that its own programs would refuse is
+   never published), then creates the GitHub release with every file and the notes.
 
    The chain is kept short: no third-party action (Rust comes from the `rustup` already on GitHub's
    machines), GitHub's own actions pinned by commit, no build cache, and the key only reaches the
-   signing step, done by the system's `openssl`, never by a program built in the workflow.
+   signing job, which runs nothing built in the workflow: the system's `openssl` signs.
 
 A run started by hand (Actions › Release › Run workflow) builds and checks everything without
 publishing: the files are attached to the run. That is the way to try a change to the workflow.

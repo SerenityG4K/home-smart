@@ -303,7 +303,24 @@ install -d -m 0750 -o root -g homesmart /etc/homesmart
 install -d -m 0700 -o homesmart -g homesmart /var/lib/homesmart
 install -d -m 0750 -o homesmart -g homesmart /var/log/homesmart
 # fail2ban refuses to start (all its jails, ssh included) while a jail's log file is missing.
-[ -e /var/log/homesmart/connections.log ] || install -m 0640 -o homesmart -g homesmart /dev/null /var/log/homesmart/connections.log
+# The service's folders belong to it: root reads and writes in them only with the service's rights
+# (a link planted there cannot lead root to another file).
+as_service() { runuser -u homesmart -- "$@"; }
+as_service sh -c 'umask 027; [ -e "$1" ] || : > "$1"' _ /var/log/homesmart/connections.log
+# The server's certificate, pinned by nginx / Apache: read with the service's rights, and installed
+# only if it is a certificate (never a key, never anything else).
+copy_service_cert() {
+    local tmp
+    tmp="$(mktemp)"
+    if as_service cat /var/lib/homesmart/tls/cert.pem > "$tmp" 2>/dev/null \
+        && grep -q '^-----BEGIN CERTIFICATE-----' "$tmp" && ! grep -q 'PRIVATE KEY' "$tmp" \
+        && { ! command -v openssl >/dev/null || openssl x509 -noout -in "$tmp" 2>/dev/null; }; then
+        install -m 0644 "$tmp" "$1"
+    else
+        warn "$(t "server certificate unreadable or not a certificate: $1 not updated" "certificat du serveur illisible ou pas un certificat : $1 pas mis à jour")"
+    fi
+    rm -f "$tmp"
+}
 
 if [ "$PACKAGE" -eq 0 ]; then
     say "$(t "binaries in /usr/local/bin" "programmes dans /usr/local/bin")"
@@ -332,10 +349,9 @@ if [ "$CONFIGURE_ACCESS" -eq 1 ] || [ ! -f /etc/homesmart/server.json ]; then
     # Settings changed from the web page (/var/lib/homesmart/server.web.json) would override these:
     # only "first configuration done" is kept.
     WEB=/var/lib/homesmart/server.web.json
-    if [ -f "$WEB" ]; then
-        if grep -q '"setup_done": *true' "$WEB"; then
-            printf '{\n  "setup_done": true\n}\n' > "$WEB"
-            chown homesmart:homesmart "$WEB"; chmod 0600 "$WEB"
+    if [ -e "$WEB" ] || [ -L "$WEB" ]; then
+        if as_service grep -q '"setup_done": *true' "$WEB" 2>/dev/null; then
+            printf '{\n  "setup_done": true\n}\n' | as_service sh -c 'umask 077; rm -f "$1"; cat > "$1"' _ "$WEB"
         else
             rm -f "$WEB"
         fi
@@ -348,8 +364,8 @@ LISTEN_NOW="${LISTEN_NOW:-$LISTEN}"
 # Listening address changed from the web page (applied over server.json by the server). That file
 # belongs to the service: what it says is used only if it is a plain address:port (it ends up in
 # root's sed, the fail2ban jail and the nginx / Apache configuration).
-if [ -f /var/lib/homesmart/server.web.json ] && [ ! -L /var/lib/homesmart/server.web.json ]; then
-    WEB_LISTEN="$(tr -d '\n' < /var/lib/homesmart/server.web.json | grep -oE '"listen"[^]]*' | grep -oE '"[^"]+"' | sed -n '2p' | tr -d '"' || true)"
+if [ -f /var/lib/homesmart/server.web.json ]; then
+    WEB_LISTEN="$(as_service cat /var/lib/homesmart/server.web.json 2>/dev/null | tr -d '\n' | grep -oE '"listen"[^]]*' | grep -oE '"[^"]+"' | sed -n '2p' | tr -d '"' || true)"
     if [[ "$WEB_LISTEN" =~ ^([0-9.]+|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}$ ]]; then
         LISTEN_NOW="$WEB_LISTEN"
     elif [ -n "$WEB_LISTEN" ]; then
@@ -639,7 +655,7 @@ if [ -n "$PROXY" ] && [ "$CONFIGURE_ACCESS" -eq 1 ]; then
         else UPSTREAM_PEM=/etc/httpd/homesmart-upstream.pem; WEB_UNIT=httpd; fi
     fi
     # Certificate of the HomeSmart server, pinned by the proxy.
-    install -m 0644 /var/lib/homesmart/tls/cert.pem "$UPSTREAM_PEM"
+    copy_service_cert "$UPSTREAM_PEM"
     LE_DIR="/etc/letsencrypt/live/$DOMAIN"
     if [ "$TEST_CERT" = 1 ]; then
         LE_DIR="/etc/homesmart/test-cert"
@@ -668,7 +684,7 @@ if [ -n "$PROXY" ] && [ "$CONFIGURE_ACCESS" -eq 1 ]; then
 elif [ -n "$(ls /etc/nginx/homesmart-upstream.pem /etc/apache2/homesmart-upstream.pem /etc/httpd/homesmart-upstream.pem 2>/dev/null)" ]; then
     # Update: the proxy keeps pinning the server's certificate (copied again in case it changed).
     for pem in /etc/nginx/homesmart-upstream.pem /etc/apache2/homesmart-upstream.pem /etc/httpd/homesmart-upstream.pem; do
-        [ -f "$pem" ] && install -m 0644 /var/lib/homesmart/tls/cert.pem "$pem"
+        [ -f "$pem" ] && copy_service_cert "$pem"
     done
 fi
 
@@ -681,7 +697,7 @@ if [ "$OPEN_FW" = 1 ] && [ -n "$PORTS" ]; then
 fi
 
 # --- What next -----------------------------------------------------------------------------------
-FP="$("$BIN" --data /var/lib/homesmart --settings /etc/homesmart/server.json --logs /var/log/homesmart fingerprint 2>/dev/null || true)"
+FP="$(as_service "$BIN" --data /var/lib/homesmart --settings /etc/homesmart/server.json --logs /var/log/homesmart fingerprint 2>/dev/null || true)"
 IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
 echo
 say "$(t "HomeSmart server installed and started." "Serveur HomeSmart installé et démarré.")"
