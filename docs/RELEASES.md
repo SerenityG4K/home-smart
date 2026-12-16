@@ -16,8 +16,8 @@ the README.
 | `manifest.json`, `manifest.json.sig` | version, size and SHA-256 of every file, and their Ed25519 signature: what the installed programs check before updating |
 
 The server is built on Ubuntu 24.04: ONNX Runtime (local AI vision), linked into it as shipped by
-its authors, needs a C library 2.38 and a recent C++ library. So the ready-made server runs on
-Ubuntu 24.04, Debian 13 (and Raspberry Pi OS on it), Fedora 39, RHEL 10, Arch or newer;
+its authors, needs a recent C and C++ library (glibc 2.39, GLIBCXX 3.4.31, checked by the workflow). So the
+ready-made server runs on Ubuntu 24.04, Debian 13 (and Raspberry Pi OS on it), Fedora 40, RHEL 10, Arch or newer;
 `install-server.sh` and the updater try it before installing it. On older systems (Debian 12,
 RHEL 9…), build it from the sources. The desktop client for Linux, which does not run the AI, is
 built on Ubuntu 22.04.

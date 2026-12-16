@@ -57,7 +57,7 @@ Apache), Let's Encrypt, fail2ban, moving your data from the PC, security model:
 
 ### Server (Linux)
 
-On the machine that stays on (Ubuntu 24.04, Debian 13, Raspberry Pi OS on Debian 13, Fedora 39,
+On the machine that stays on (Ubuntu 24.04, Debian 13, Raspberry Pi OS on Debian 13, Fedora 40,
 RHEL 10, Arch or newer; a PC or a 64-bit ARM board such as a Raspberry Pi 4 / 5; older systems:
 build it from the sources):
 

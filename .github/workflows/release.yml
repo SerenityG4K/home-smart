@@ -65,7 +65,7 @@ jobs:
       - name: Tests du serveur
         run: cargo test --release --no-default-features --features server --lib
       # Ubuntu 24.04 : ONNX Runtime (vision par IA, livré compilé) exige une bibliothèque C 2.38 et
-      # une bibliothèque C++ récentes. Le serveur tourne donc sur Ubuntu 24.04, Debian 13, Fedora 39,
+      # une bibliothèque C++ récentes. Le serveur tourne donc sur Ubuntu 24.04, Debian 13, Fedora 40,
       # RHEL 10, Arch ou plus récents ; ailleurs, il se compile depuis les sources.
       - name: "Compilation (Ubuntu 24.04, Debian 13, RHEL 10 et plus récents)"
         run: cargo build --release --no-default-features --features server --bin homesmart-server --bin homesmart-cli
@@ -149,7 +149,7 @@ jobs:
   manifest:
     name: Manifeste (sans la clé)
     needs: [check, server, windows, client-linux]
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -183,7 +183,7 @@ jobs:
     name: Signature (tags seulement)
     needs: manifest
     if: github.ref_type == 'tag'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     # La clé est un secret de l'environnement « release », réservé aux tags v* (règle posée par
     # `homesmart-cli release keygen`) : aucune autre branche ni exécution ne peut s'en servir. Ce
     # travail ne lance aucun programme compilé ici : seulement l'openssl du système.
@@ -223,7 +223,7 @@ jobs:
     name: Vérification et release
     needs: [check, manifest, sign]
     if: github.ref_type == 'tag'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
