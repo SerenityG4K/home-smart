@@ -208,6 +208,11 @@ if [ "$CONFIGURE_ACCESS" -eq 1 ]; then
         custom) LISTEN="$LISTEN_OPT" ;;
     esac
     [ -n "$LISTEN_OPT" ] && LISTEN="$LISTEN_OPT"
+    # Written as is into server.json: only an address and a port, only an https:// address.
+    [[ "$LISTEN" =~ ^([0-9.]+|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}$ ]] || die "$(t "listening address must be address:port (e.g. 0.0.0.0:8130 or [::]:8130)" "l'adresse d'écoute doit être adresse:port (ex. 0.0.0.0:8130 ou [::]:8130)") : $LISTEN"
+    PUBLIC_URL="${PUBLIC_URL%/}"
+    [ -n "$PUBLIC_URL" ] && [[ "$PUBLIC_URL" != *://* ]] && PUBLIC_URL="https://$PUBLIC_URL"
+    [ -z "$PUBLIC_URL" ] || [[ "$PUBLIC_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] || die "$(t "public address must be https://name or https://name:port" "l'adresse publique doit être https://nom ou https://nom:port") : $PUBLIC_URL"
 fi
 
 if [ -z "$WITH_FFMPEG" ]; then ask_yn WITH_FFMPEG "$(t "Install FFmpeg (H.265 cameras, exporting recordings)?" "Installer FFmpeg (caméras H.265, export des enregistrements) ?")" "$([ "$INTERACTIVE" -eq 1 ] && echo y || echo n)"; fi
@@ -226,7 +231,8 @@ fi
 if [ -z "$OPEN_FW" ]; then
     OPEN_FW=0
     if [ -n "$FIREWALL" ] && [ -n "$PORTS" ]; then
-        ask_yn OPEN_FW "$(t "Open port(s) $PORTS in $FIREWALL?" "Ouvrir le(s) port(s) $PORTS dans $FIREWALL ?")" y
+        # Without questions (--yes, packages): never opened unless --open-firewall is given.
+        ask_yn OPEN_FW "$(t "Open port(s) $PORTS in $FIREWALL?" "Ouvrir le(s) port(s) $PORTS dans $FIREWALL ?")" "$([ "$INTERACTIVE" -eq 1 ] && echo y || echo n)"
     fi
 fi
 
@@ -339,6 +345,11 @@ chown root:homesmart /etc/homesmart/server.json
 chmod 0640 /etc/homesmart/server.json
 LISTEN_NOW="$(tr -d '\n' < /etc/homesmart/server.json | grep -oE '"listen"[^]]*' | grep -oE '"[^"]+"' | sed -n '2p' | tr -d '"' || true)"
 LISTEN_NOW="${LISTEN_NOW:-$LISTEN}"
+# Listening address changed from the web page (applied over server.json by the server).
+if [ -f /var/lib/homesmart/server.web.json ]; then
+    WEB_LISTEN="$(tr -d '\n' < /var/lib/homesmart/server.web.json | grep -oE '"listen"[^]]*' | grep -oE '"[^"]+"' | sed -n '2p' | tr -d '"' || true)"
+    [ -n "$WEB_LISTEN" ] && LISTEN_NOW="$WEB_LISTEN"
+fi
 PORT="${LISTEN_NOW##*:}"
 PUBLIC_NOW="$(tr -d '\n' < /etc/homesmart/server.json | grep -oE '"public_url" *: *"[^"]*"' | sed -E 's/.*"([^"]*)"$/\1/' || true)"
 
@@ -468,6 +479,7 @@ $h2
     server_name $DOMAIN;
     ssl_certificate     $cert;
     ssl_certificate_key $key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
     client_max_body_size 16m;
 
     location / {

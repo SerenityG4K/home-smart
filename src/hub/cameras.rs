@@ -577,6 +577,10 @@ impl Hub {
 
     /// Jours qui ont de la vidéo sur la carte (un sondage par jour). Lecture (non journalisée).
     pub async fn camera_recording_days(&self, id: &str, dates: Vec<NaiveDate>) -> Result<Vec<(NaiveDate, Option<bool>)>> {
+        // Un calendrier d'un mois au plus (chaque jour interroge la caméra).
+        if dates.len() > 62 {
+            bail!("trop de jours demandés ({}) : 62 au plus", dates.len());
+        }
         let cfg = self.playback_config(id)?;
         playback::ensure_sd_playback_supported(&cfg)?;
         Ok(playback::scan_days(&cfg, &dates).await)
@@ -584,6 +588,7 @@ impl Hub {
 
     /// Vignette d'une séquence (première image à partir de `at`). Lecture (non journalisée).
     pub async fn camera_thumbnail(&self, id: &str, at: DateTime<Utc>, width: u32, height: u32) -> Result<Frame> {
+        playback::check_thumbnail_size(width, height)?;
         let cfg = self.playback_config(id)?;
         tokio::task::spawn_blocking(move || playback::thumbnail_blocking(&cfg, at, width, height)).await.map_err(|e| anyhow!("{e}"))?
     }

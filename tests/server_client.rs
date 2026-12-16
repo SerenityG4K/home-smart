@@ -156,7 +156,7 @@ async fn thin_client_drives_the_server() {
     // Double authentification activée (comme depuis la page web) : le client demande le code.
     use homesmart::server::totp;
     let g = server.auth.login("maison", "Cheval-Batterie-42", None, &homesmart::server::auth::Origin::local("page web"), false, true).await.unwrap();
-    let (secret, _) = server.auth.mfa_start("maison", &g.session_hash).unwrap();
+    let (secret, _) = server.auth.mfa_start("maison", "Cheval-Batterie-42", &g.session_hash, &homesmart::server::auth::Origin::local("page web")).await.unwrap();
     let code = |delta: u64| totp::code_at(&totp::base32_decode(&secret).unwrap(), totp::step_of(chrono::Utc::now().timestamp() as u64) + delta);
     server.auth.mfa_confirm("maison", &g.session_hash, &code(0), &homesmart::server::auth::Origin::local("page web")).unwrap();
     remote.login(&format!("https://127.0.0.1:{port}"), "maison", "Cheval-Batterie-42", false).unwrap();

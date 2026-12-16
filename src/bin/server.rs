@@ -127,7 +127,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Fingerprint => {
-            let settings = ServerSettings::load_or_create(&paths.settings)?;
+            let settings = ServerSettings::effective(&paths)?;
             println!("{}", homesmart::server::tls::fingerprint_of(&settings.tls, &paths.data)?);
             Ok(())
         }
@@ -154,7 +154,7 @@ fn run(paths: ServerPaths, config_path: PathBuf, demo: bool, listen: Vec<String>
     let _lock = paths.lock()?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
-        let mut settings = ServerSettings::load_or_create(&paths.settings)?;
+        let mut settings = ServerSettings::effective(&paths)?;
         if !listen.is_empty() {
             settings.listen = listen;
         }

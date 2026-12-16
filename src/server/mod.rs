@@ -11,6 +11,7 @@
 pub mod auth;
 pub mod connlog;
 mod http;
+pub mod lan;
 mod media;
 mod rpc;
 pub mod tls;
@@ -60,6 +61,25 @@ impl Default for ServerSettings {
 }
 
 impl ServerSettings {
+    /// `server.json` tel quel (valeurs par défaut s'il manque ou s'il est illisible), sans le créer.
+    pub fn read(path: &Path) -> ServerSettings {
+        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    /// Réglages en vigueur : `server.json`, puis l'écoute et le certificat réglés depuis la page
+    /// d'administration (`server.web.json`) par-dessus.
+    pub fn effective(paths: &ServerPaths) -> Result<ServerSettings> {
+        let mut s = ServerSettings::load_or_create(&paths.settings)?;
+        let web = WebSettings::load(&paths.web_settings());
+        if let Some(l) = web.listen.filter(|l| !l.is_empty()) {
+            s.listen = l;
+        }
+        if let Some(t) = web.tls {
+            s.tls = t;
+        }
+        Ok(s)
+    }
+
     /// Lit les réglages ; les crée avec les valeurs par défaut s'ils n'existent pas.
     pub fn load_or_create(path: &Path) -> Result<ServerSettings> {
         match std::fs::read_to_string(path) {
@@ -126,6 +146,14 @@ impl ServerPaths {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = options.open(&path).with_context(|| format!("verrou {}", path.display()))?;
+        // Redémarrage demandé par la page : l'ancien processus libère le verrou en quittant.
+        let wait_until = std::env::var_os("HOMESMART_WAIT_LOCK").map(|_| std::time::Instant::now() + std::time::Duration::from_secs(20));
+        while let Some(t) = wait_until {
+            if file.try_lock().is_ok() || std::time::Instant::now() > t {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
         match file.try_lock() {
             Ok(()) => Ok(DataLock(file)),
             Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
@@ -153,6 +181,12 @@ pub struct WebSettings {
     /// Guide de première configuration terminé (ou passé).
     #[serde(default)]
     pub setup_done: bool,
+    /// Écoute réglée depuis la page (appliquée au redémarrage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<Vec<String>>,
+    /// Certificat réglé depuis la page (appliqué au redémarrage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<tls::TlsSettings>,
 }
 
 impl WebSettings {
@@ -193,6 +227,45 @@ pub struct Access {
     pub trusted_proxies: Vec<IpAddr>,
 }
 
+/// Code de sortie qui demande à systemd de relancer le service (`RestartForceExitStatus=75`).
+pub const RESTART_EXIT: i32 = 75;
+
+/// Proxy écrit par l'installateur (nginx ou Apache) et le port vers lequel il envoie.
+pub fn installed_proxy() -> Option<(&'static str, u16)> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let candidates = [
+        ("nginx", "/etc/nginx/sites-available/homesmart.conf"),
+        ("nginx", "/etc/nginx/conf.d/homesmart.conf"),
+        ("apache", "/etc/apache2/sites-available/homesmart.conf"),
+        ("apache", "/etc/httpd/conf.d/homesmart.conf"),
+        ("apache", "/etc/httpd/conf/extra/homesmart.conf"),
+    ];
+    candidates.iter().find_map(|(name, path)| {
+        let text = std::fs::read_to_string(path).ok()?;
+        let port = text.split("https://127.0.0.1:").nth(1)?.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()?;
+        Some((*name, port))
+    })
+}
+
+/// Écoute tapée dans la page : 1 à 4 adresses `ip:port` valables.
+pub fn parse_listen(list: &[String]) -> Result<Vec<std::net::SocketAddr>> {
+    let addrs: Vec<std::net::SocketAddr> = list
+        .iter()
+        .map(|a| a.trim())
+        .filter(|a| !a.is_empty())
+        .map(|a| a.parse::<std::net::SocketAddr>().map_err(|_| anyhow::anyhow!("« {a} » : écris adresse:port, ex. 0.0.0.0:8130 ou [::]:8130")))
+        .collect::<Result<_>>()?;
+    if addrs.is_empty() || addrs.len() > 4 {
+        anyhow::bail!("de une à quatre adresses d'écoute");
+    }
+    if addrs.iter().any(|a| a.port() == 0) {
+        anyhow::bail!("port 0 : choisis un port (8130 par défaut)");
+    }
+    Ok(addrs)
+}
+
 /// Adresse publique tapée dans la page : `https://nom[:port]`, sans chemin. `""` : aucune.
 pub fn normalize_public_url(text: &str) -> Result<Option<String>> {
     let text = text.trim();
@@ -223,6 +296,9 @@ pub struct Server {
     pub certs: Arc<tls::Certs>,
     /// `server.json` tel que lu au démarrage (écoute, certificat).
     pub settings: ServerSettings,
+    /// Adresses où le serveur écoute vraiment (celles de `server.json` si celles de la page n'ont
+    /// pas pu servir).
+    listening: Mutex<Vec<String>>,
     pub paths: ServerPaths,
     pub demo: bool,
     media: media::Media,
@@ -230,6 +306,18 @@ pub struct Server {
     /// Réglages de la page web, et l'accès qui en résulte.
     web: Mutex<WebSettings>,
     access: RwLock<Access>,
+    /// Adresses privées traitées comme Internet (la box, un proxy non déclaré), pour la page.
+    outside: Mutex<Vec<OutsideNote>>,
+    /// Plafonds de connexions.
+    limits: http::Limits,
+}
+
+/// Adresse privée traitée comme Internet, et pourquoi (`lan`).
+#[derive(Clone, Debug)]
+pub struct OutsideNote {
+    pub ip: IpAddr,
+    pub why: lan::Outside,
+    pub last: chrono::DateTime<chrono::Local>,
 }
 
 impl Server {
@@ -238,11 +326,124 @@ impl Server {
         let conns = Arc::new(connlog::ConnLog::open(Some(paths.connections_log())));
         let alert_hub = hub.clone();
         let auth = auth::Auth::open(paths.accounts(), conns.clone(), Box::new(move |level, msg| alert_hub.log(level, Source::Security, "", msg)))?;
-        let certs = tls::Certs::load(&settings.tls, &paths.data)?;
-        let media = media::Media::new(&hub);
         let web = WebSettings::load(&paths.web_settings());
+        let mut settings = settings;
+        let certs = match tls::Certs::load(&settings.tls, &paths.data) {
+            Ok(c) => c,
+            // Certificat réglé depuis la page et devenu illisible : celui de server.json, plutôt
+            // qu'un serveur qui ne démarre plus (et une page injoignable pour corriger).
+            Err(e) if web.tls.is_some() => {
+                let base = ServerSettings::read(&paths.settings);
+                hub.log(Level::Warning, Source::Security, "", format!("Certificat réglé depuis la page inutilisable ({e:#}) : retour à celui de l'installation"));
+                settings.tls = base.tls.clone();
+                tls::Certs::load(&settings.tls, &paths.data)?
+            }
+            Err(e) => return Err(e),
+        };
+        let media = media::Media::new(&hub);
         let access = RwLock::new(web.apply(&settings));
-        Ok(Arc::new(Server { hub, auth, conns, certs, settings, paths, demo, media, next_conn: AtomicU64::new(1), web: Mutex::new(web), access }))
+        let listening = Mutex::new(settings.listen.clone());
+        Ok(Arc::new(Server { hub, auth, conns, certs, settings, listening, paths, demo, media, next_conn: AtomicU64::new(1), web: Mutex::new(web), access, outside: Mutex::default(), limits: http::Limits::default() }))
+    }
+
+    /// Une adresse privée vient d'être traitée comme Internet : dit une fois au journal (par
+    /// adresse et par raison), et gardé pour la page Réseau.
+    pub fn note_outside(&self, ip: IpAddr, why: lan::Outside) {
+        let first = {
+            let mut list = self.outside.lock().unwrap();
+            match list.iter_mut().find(|n| n.ip == ip && n.why == why) {
+                Some(n) => {
+                    n.last = chrono::Local::now();
+                    false
+                }
+                None => {
+                    if list.len() >= 16 {
+                        list.remove(0);
+                    }
+                    list.push(OutsideNote { ip, why, last: chrono::Local::now() });
+                    true
+                }
+            }
+        };
+        if first {
+            let msg = match why {
+                lan::Outside::Gateway => format!(
+                    "Connexions venant de {ip}, la passerelle de ce réseau, traitées comme venant d'Internet (la box réécrit sans doute l'adresse des connexions qu'elle redirige, ou c'est Docker) : double authentification exigée, admin/admin refusé"
+                ),
+                lan::Outside::UndeclaredProxy => format!(
+                    "Connexions relayées par {ip}, un proxy absent des proxys de confiance, traitées comme venant d'Internet (le vrai client est inconnu) : double authentification exigée, admin/admin refusé. Si c'est ton proxy, déclare-le sur la page Réseau"
+                ),
+            };
+            self.hub.log(Level::Warning, Source::Security, "", msg);
+        }
+    }
+
+    pub fn outside_notes(&self) -> Vec<OutsideNote> {
+        self.outside.lock().unwrap().clone()
+    }
+
+    /// Réglages d'écoute et de certificat faits dans la page (`None` : ceux de l'installation).
+    pub fn network_from_page(&self) -> (Option<Vec<String>>, Option<tls::TlsSettings>) {
+        let w = self.web.lock().unwrap();
+        (w.listen.clone(), w.tls.clone())
+    }
+
+    /// Écoute et certificat réglés depuis la page (`None` : revenir à ceux de l'installation) ;
+    /// appliqués au redémarrage.
+    pub fn set_network(&self, listen: Option<Vec<String>>, tls: Option<tls::TlsSettings>, by: &str) -> Result<()> {
+        let mut web = self.web.lock().unwrap();
+        let mut next = web.clone();
+        next.listen = listen.clone();
+        next.tls = tls.clone();
+        next.save(&self.paths.web_settings())?;
+        *web = next;
+        let what = match (&listen, &tls) {
+            (None, None) => "retour aux réglages de l'installation".to_string(),
+            _ => format!(
+                "écoute {}, certificat {}",
+                listen.map(|l| l.join(", ")).unwrap_or_else(|| "de l'installation".into()),
+                match tls {
+                    Some(tls::TlsSettings::Files { cert, .. }) => format!("fichiers ({})", cert.display()),
+                    Some(tls::TlsSettings::Auto) => "auto-signé".into(),
+                    None => "de l'installation".into(),
+                }
+            ),
+        };
+        self.hub.log(Level::Warning, Source::Security, "", format!("Réseau réglé depuis la page d'administration par « {by} » : {what} ; le serveur redémarre"));
+        Ok(())
+    }
+
+    /// Redémarre le serveur dans une seconde (le temps de répondre à la page) : sous systemd, en
+    /// quittant avec `RESTART_EXIT` (le service est relancé) ; sinon en se relançant lui-même.
+    pub fn restart_soon(self: &Arc<Self>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            me.hub.shutdown();
+            if std::env::var_os("INVOCATION_ID").is_some() {
+                std::process::exit(RESTART_EXIT);
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                let mut cmd = std::process::Command::new(exe);
+                cmd.args(std::env::args_os().skip(1)).env("HOMESMART_WAIT_LOCK", "1");
+                cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000 | 0x0000_0008); // CREATE_NO_WINDOW | DETACHED_PROCESS
+                }
+                if let Err(e) = cmd.spawn() {
+                    tracing::error!("redémarrage du serveur impossible : {e}");
+                    return;
+                }
+            }
+            std::process::exit(0);
+        });
+    }
+
+    /// Adresses où le serveur écoute.
+    pub fn listening(&self) -> Vec<String> {
+        self.listening.lock().unwrap().clone()
     }
 
     /// Accès en vigueur (adresse publique, proxys de confiance).
@@ -293,7 +494,7 @@ impl Server {
         SecurityInfo {
             version: env!("CARGO_PKG_VERSION").into(),
             host: tls::host_name().unwrap_or_default(),
-            listen: self.settings.listen.clone(),
+            listen: self.listening(),
             tls_mode: self.certs.mode().into(),
             fingerprint: self.certs.fingerprint(),
             trusted_proxies: self.access().trusted_proxies.iter().map(|p| p.to_string()).collect(),
@@ -312,11 +513,25 @@ impl Server {
 
     /// Écoute sur les adresses réglées (HTTPS) ; ne rend la main qu'en cas d'erreur d'écoute.
     pub async fn serve(self: &Arc<Self>) -> Result<()> {
-        let mut listeners = Vec::new();
-        for addr in &self.settings.listen {
-            let l = tokio::net::TcpListener::bind(addr.as_str()).await.with_context(|| format!("écoute sur {addr}"))?;
-            listeners.push(l);
+        async fn bind_all(addrs: &[String]) -> Result<Vec<tokio::net::TcpListener>> {
+            let mut listeners = Vec::new();
+            for addr in addrs {
+                listeners.push(tokio::net::TcpListener::bind(addr.as_str()).await.with_context(|| format!("écoute sur {addr}"))?);
+            }
+            Ok(listeners)
         }
+        let listeners = match bind_all(&self.settings.listen).await {
+            Ok(l) => l,
+            // Écoute réglée depuis la page impossible : celle de l'installation, pour rester joignable.
+            Err(e) if self.web.lock().unwrap().listen.is_some() => {
+                let base = ServerSettings::read(&self.paths.settings).listen;
+                self.hub.log(Level::Warning, Source::Security, "", format!("Écoute réglée depuis la page impossible ({e:#}) : retour à {} (installation)", base.join(", ")));
+                let l = bind_all(&base).await?;
+                *self.listening.lock().unwrap() = base;
+                l
+            }
+            Err(e) => return Err(e),
+        };
         self.serve_on(listeners).await
     }
 
@@ -370,7 +585,7 @@ mod tests {
         assert_eq!(WebSettings::default().apply(&base).public_url.as_deref(), Some("https://maison.example.com"));
         let cleared = WebSettings { public_url: Some(String::new()), ..Default::default() };
         assert_eq!(cleared.apply(&base).public_url, None);
-        let web = WebSettings { public_url: Some("https://autre.example.com".into()), trusted_proxies: Some(vec![IpAddr::from([10, 0, 0, 2])]), setup_done: true };
+        let web = WebSettings { public_url: Some("https://autre.example.com".into()), trusted_proxies: Some(vec![IpAddr::from([10, 0, 0, 2])]), setup_done: true, ..Default::default() };
         let a = web.apply(&base);
         assert_eq!(a.public_url.as_deref(), Some("https://autre.example.com"));
         assert_eq!(a.trusted_proxies, vec![IpAddr::from([10, 0, 0, 2])]);
@@ -392,6 +607,28 @@ mod tests {
         assert!(normalize_public_url("http://maison.example.com").is_err());
         assert!(normalize_public_url("https://maison.example.com/admin").is_err());
         assert!(normalize_public_url("https://moi@maison.example.com").is_err());
+    }
+
+
+    #[test]
+    fn listen_from_the_page() {
+        assert_eq!(parse_listen(&["0.0.0.0:8130".into()]).unwrap().len(), 1);
+        assert_eq!(parse_listen(&[" 127.0.0.1:9000 ".into(), "[::]:9000".into(), "".into()]).unwrap().len(), 2);
+        assert!(parse_listen(&[]).is_err());
+        assert!(parse_listen(&["maison:8130".into()]).is_err());
+        assert!(parse_listen(&["0.0.0.0:0".into()]).is_err());
+        assert!(parse_listen(&vec!["127.0.0.1:1".to_string(); 5]).is_err());
+        // Écoute et certificat de la page par-dessus server.json, gardés au rechargement.
+        let dir = std::env::temp_dir().join(format!("hs-net-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = ServerPaths { data: dir.clone(), settings: dir.join("server.json"), logs: dir.clone() };
+        std::fs::write(&paths.settings, r#"{"listen":["0.0.0.0:8130"]}"#).unwrap();
+        assert_eq!(ServerSettings::effective(&paths).unwrap().listen, vec!["0.0.0.0:8130".to_string()]);
+        let web = WebSettings { listen: Some(vec!["127.0.0.1:9130".into()]), tls: Some(tls::TlsSettings::Auto), ..Default::default() };
+        web.save(&paths.web_settings()).unwrap();
+        assert_eq!(ServerSettings::effective(&paths).unwrap().listen, vec!["127.0.0.1:9130".to_string()]);
+        assert_eq!(ServerSettings::read(&paths.settings).listen, vec!["0.0.0.0:8130".to_string()], "server.json inchangé");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

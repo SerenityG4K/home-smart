@@ -31,6 +31,23 @@ account is refused from the Internet), and the Internet access.
 `install.sh` installs what your answers need: `ca-certificates` always; `ffmpeg`, `fail2ban`, and
 nginx or Apache with `certbot` and `openssl` when you choose them.
 
+## Installation procedure, in short
+
+1. **Get the programs**: build them on the server (next section), or copy `homesmart-server` and
+   `homesmart-cli` built on a machine with the same or an older Linux release.
+2. **Run the installer** as root and answer its questions (access, domain, FFmpeg, fail2ban…):
+   `sudo deploy/linux/install.sh target/release/homesmart-server target/release/homesmart-cli`.
+   It prints the address of the web administration page and the certificate fingerprint.
+3. **Open the web page** at that address. Compare the fingerprint the browser shows with the one
+   printed, sign in with admin / admin and follow the **first configuration guide**: your password,
+   two-factor authentication, Internet access.
+4. **Connect the clients** (desktop, mobile) with the same address and account; they ask for the
+   6-digit code after the password.
+5. **Later**: the listening address, the port and the certificate can be changed in the page
+   (**Réseau**, applied by a restart of a few seconds); changing the web server (nginx / Apache), the
+   domain, Let's Encrypt or the firewall is done by running the installer again, which offers to
+   reconfigure. Updating the programs: run it again with the new binaries and choose "update".
+
 ## Build
 
 The server is built without the desktop interface (no graphics or sound libraries needed):
@@ -62,7 +79,8 @@ keeps the proposed answer):
    Let's Encrypt terms**, and whether the server stays reachable directly on the home network
    (port 8130, handy when the box cannot loop back to its own public address).
 4. FFmpeg, fail2ban (proposed with Internet access), opening the ports in ufw / firewalld when one is
-   active, and an optional **export file to import** (e.g. from your Windows PC, see below).
+   active (never without `--open-firewall` when there are no questions), and an optional **export
+   file to import** (e.g. from your Windows PC, see below).
 5. A summary, then a confirmation.
 
 With nginx / Apache it installs the web server and certbot, writes the virtual host (HTTP on port 80
@@ -70,8 +88,9 @@ for the Let's Encrypt challenge and a redirection, HTTPS on 443 to `https://127.
 server's certificate pinned, WebSocket included), gets the certificate (`certbot certonly --webroot`,
 renewed by certbot's timer, which then reloads the web server), allows the proxy under SELinux, and
 sets `public_url`. Choosing another access later removes the virtual host it wrote before. Settings
-made in the web page (`/var/lib/homesmart/server.web.json`) are reset when you reconfigure, except
-"first configuration done".
+made in the web page (`/var/lib/homesmart/server.web.json`: listening address, certificate, public
+address, trusted proxies) are reset when you reconfigure, except "first configuration done"; an
+update keeps them.
 
 Without questions (scripts, provisioning): `--yes` plus options, e.g.
 
@@ -130,17 +149,24 @@ step can wait ("Later") and stays available further down the page afterwards.
 
 1. **Identifier and password**: keep `admin` or choose another identifier, and a real password
    (10 characters at least). Until then the red banner stays.
-2. **Two-factor authentication**: scan the QR code with an authenticator app (Aegis or 2FAS, free and
+2. **Two-factor authentication**: confirm your password, scan the QR code with an authenticator app (Aegis or 2FAS, free and
    open source; Google or Microsoft Authenticator, Bitwarden…), or type the key shown under it, then
    type the 6-digit code it displays. You then get **10 recovery codes**, shown once (download them
    as a text file and keep them away from the phone): each one replaces a code once if the phone is
    lost. From then on, every sign-in with a password asks for a code: web page, desktop client,
    mobile app. Resuming a session ("stay connected") does not. **An account without two-factor
-   authentication is refused from the Internet** (it still works from the home network).
+   authentication is refused from the Internet** (it still works from the home network), and so are
+   its sessions opened at home: they cannot be used from outside either. From the Internet, every
+   refusal reads the same (wrong password, unknown account, admin / admin, account without two-factor
+   authentication): the answer never tells whether the password was right. A right password followed
+   by a wrong code is an alert in the log each time (the password is known to someone); after
+   **10 wrong codes in 24 h the account is locked** for 1 h, then twice as long at each new wrong
+   code (24 h at most), whatever the addresses they come from; open sessions keep working.
 3. **Internet access**: what the installer set up (listening address, certificate, proxy), a
    checklist (password changed, two-factor authentication, fail2ban, proxy), and the **public
-   address** and **trusted proxies**, applied at once. Changing the listening address, the proxy or
-   the certificate is the installer's job: rerun it, it offers to reconfigure.
+   address** and **trusted proxies**, applied at once. Changing the trusted proxies asks for your
+   password (and code) again. Changing the proxy (nginx / Apache) or the domain is the installer's
+   job: rerun it, it offers to reconfigure.
 
 Lost phone and no recovery code left: `sudo homesmart-admin reset-admin` on the server puts the
 administrator back to admin / admin **without** two-factor authentication, and closes its sessions.
@@ -193,12 +219,26 @@ Settings, `/etc/homesmart/server.json`:
 |---|---|
 | `listen` | HTTPS listening addresses. `127.0.0.1:8130` behind a proxy on the same machine; `[::]:8130` for IPv6 |
 | `tls` | `{"mode": "auto"}`: self-signed certificate created on first start (pinned by the clients). `{"mode": "files", "cert": "…/fullchain.pem", "key": "…/privkey.pem"}`: your certificate |
-| `trusted_proxies` | the only addresses whose `X-Forwarded-For` is believed (real client address for the logs and the login throttling) |
+| `trusted_proxies` | the only addresses whose `X-Forwarded-For` is believed (real client address for the logs, the login throttling and the home network rule). On this machine or the home network only (a remote proxy: through a VPN) |
 | `public_url` | your public address, accepted as origin of the web page behind a proxy |
 
-Restart after editing: `sudo systemctl restart homesmart`. The web page can change `public_url` and
-`trusted_proxies` without a restart; it writes them to `/var/lib/homesmart/server.web.json` (the
-service cannot write in `/etc`), which takes precedence over `server.json`.
+Restart after editing: `sudo systemctl restart homesmart`.
+
+The web page (**Réseau**) changes these settings too, without editing the file: it writes them to
+`/var/lib/homesmart/server.web.json` (the service cannot write in `/etc`), which takes precedence
+over `server.json`.
+
+- `public_url` and `trusted_proxies`: applied at once. Changing the trusted proxies asks for the
+  password (and the two-factor code) again: a session left open is not enough.
+- `listen` (all the network, this machine only, or given addresses; the port) and `tls` (self-signed,
+  or your certificate files, readable by the `homesmart` user, e.g. `/etc/homesmart/tls/`): checked
+  first (free address, readable certificate), confirmed with the password (and the two-factor
+  code), then applied by a restart of the server (systemd
+  restarts it on exit code 75; elsewhere it relaunches itself). Behind the nginx / Apache set up by
+  the installer, the port it forwards to stays served.
+- If a setting made in the page cannot be used at start-up (address gone, certificate unreadable),
+  the server falls back to `server.json` and says so in the log: the page stays reachable to fix it.
+  "Revenir à ceux de l'installation" in the page, or rerunning the installer, removes them.
 
 ## Access from outside (like Home Assistant)
 
@@ -234,6 +274,7 @@ server {
     server_name maison.example.com;
     ssl_certificate     /etc/letsencrypt/live/maison.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/maison.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
     client_max_body_size 16m;
 
     location / {
@@ -361,13 +402,29 @@ keeps its own (admin / admin until changed).
   sent in parallel are throttled like successive ones; changing the credentials (current password)
   is throttled the same way. Made-up account names never wipe the throttling of a real account.
 - **Default credentials**: permanent warning; refused from the Internet.
+- **Home network or Internet**: a private address is not enough to count as home, because the
+  Internet often arrives with one. Treated as the Internet: the machine's default gateway (a box that
+  rewrites the address of the connections it forwards, Docker's gateway: never a client of the
+  house), and any connection carrying proxy headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`)
+  without coming from a trusted proxy (its real client is unknown). The **Réseau** page and the log
+  show such addresses. Behind a proxy, declare it in `trusted_proxies` (it must send
+  `X-Forwarded-For`, as nginx, Apache, Caddy, Traefik and cloudflared do). One case cannot be seen:
+  a tunnel running on the server itself that relays connections without any header (ngrok or frp
+  in TCP mode, `ssh -R`): everything then comes from 127.0.0.1, which is home. Do not use one, or
+  keep two-factor authentication on (it is asked at every sign-in anyway).
 - **Two-factor authentication**: TOTP (RFC 6238: HMAC-SHA1, 6 digits, 30 s, one step of clock
   tolerance each way), asked at every sign-in with a password; a code is never accepted twice; the
   secret is kept encrypted with the accounts; 10 single-use recovery codes, of which the server keeps
   only a SHA-256. A wrong code counts as a failed try (same throttling, `MFA_FAILED` in the log,
-  fail2ban). **Accounts without it are refused from the Internet** (`MFA_REQUIRED`). Turning it off
-  takes the password and a code; `reset-admin` (root on the server) removes it.
-- **Web page**: cookie `Secure; HttpOnly; SameSite=Strict`, custom header required on every change
+  fail2ban). **Accounts without it are refused from the Internet** (`MFA_REQUIRED`), sign-in and
+  sessions alike, with the same answer as a wrong password. A right password followed by a wrong code
+  raises an alert; 10 wrong codes in 24 h lock the account (1 h, doubled at each new wrong code,
+  24 h at most), however many addresses the tries come from. Turning it on takes the password (an
+  unattended open session is not enough), turning it off the password and a code; `reset-admin`
+  (root on the server) removes it.
+- **Critical settings** (trusted proxies, listening address, certificate): the password, and the
+  code, are asked again.
+- **Web page**: cookie `__Host-` prefixed, `Secure; HttpOnly; SameSite=Strict`, custom header required on every change
   (CSRF), strict Content-Security-Policy (no inline or external script), `X-Frame-Options: DENY`,
   HSTS. The real-time channel refuses pages from other sites (`Origin`).
 - **Reverse proxy**: `X-Forwarded-For` believed only from `trusted_proxies`.
@@ -382,8 +439,18 @@ keeps its own (admin / admin until changed).
 - **Traceability**: every action of a client is written to the log with its account, address and
   client name; every connection, failure, logout, revocation, password change and refused attempt
   goes to `connections.log` (and journald), readable in the client and on the web page.
+- **Denial of service**: 2048 connections at most at once, 64 per address (trusted proxies apart),
+  32 real-time channels waiting for their sign-in (4 per address); beyond, the connection is closed
+  and `THROTTLED` is written to the connection log (fail2ban bans the address that insists). Sizes
+  asked by a client are bounded (camera thumbnails up to 1920 × 1080, a month of recordings at most).
 - **Service**: dedicated user, no capability, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`,
-  `NoNewPrivileges`, writes limited to its two folders.
+  `NoNewPrivileges`, system calls of an ordinary service only (`SystemCallFilter=@system-service`),
+  writes limited to its two folders. With the service key, an `accounts.json` in clear is refused at
+  start-up (the server never writes it so: someone else put it there).
+- **Camera passwords and FFmpeg**: for recordings, FFmpeg receives the camera password in its
+  command line, which other accounts of the machine can read in `/proc`. On a server shared with
+  other people, mount `/proc` with `hidepid=invisible` (`proc /proc proc defaults,hidepid=invisible 0 0`
+  in `/etc/fstab`).
 
 ## Checklist before opening to the Internet
 

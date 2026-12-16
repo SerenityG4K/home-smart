@@ -4,167 +4,115 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark light">
 <title>HomeSmart · Administration</title>
 <link rel="stylesheet" href="/admin/app.css">
 <script src="/admin/app.js" defer></script>
 </head>
 <body>
-<main id="login" class="center hidden">
-  <div class="brand"><div class="logo">⌂</div><h1>HomeSmart</h1><p class="muted">Administration du serveur</p></div>
-  <form id="login-form" class="card narrow" autocomplete="on">
-    <label>Identifiant<input name="user" autocomplete="username" required value="admin"></label>
-    <label>Mot de passe<input name="password" type="password" autocomplete="current-password" required></label>
-    <label id="code-row" class="hidden">Code de double authentification
-      <input name="code" autocomplete="one-time-code" inputmode="numeric" placeholder="123 456" maxlength="11">
-      <span class="faint small">Le code à 6 chiffres de ton application (Aegis, 2FAS, Google Authenticator…), ou un code de secours.</span>
-    </label>
-    <p id="login-error" class="error"></p>
-    <div class="actions"><button class="primary" type="submit">Se connecter</button></div>
-    <p class="faint small">Premier démarrage : admin / admin. La page te guide ensuite : identifiants, double authentification, accès depuis Internet.</p>
-  </form>
+<div id="loading" class="loading" aria-hidden="true"><svg class="house house-sm" viewBox="0 0 120 110"><path class="seg on" d="M10 55 L60 12 L110 55"/><path class="seg on" d="M22 46 V100 H98 V46"/></svg></div>
+
+<main id="login" class="login" hidden>
+  <div class="login-card">
+    <svg class="house house-logo" viewBox="0 0 120 110" aria-hidden="true">
+      <path class="seg on" d="M10 55 L60 12 L110 55"/>
+      <path class="seg on" d="M22 46 V100 H98 V46"/>
+      <path class="seg on" d="M50 100 V74 Q50 67 57 67 H63 Q70 67 70 74 V100"/>
+    </svg>
+    <h1>HomeSmart</h1>
+    <p class="muted">Administration du serveur <span id="login-host"></span></p>
+    <form id="login-form" autocomplete="on" novalidate>
+      <div class="login-pane" id="pane-password">
+        <label class="field"><span>Identifiant</span><input name="user" autocomplete="username" required value="admin"></label>
+        <label class="field"><span>Mot de passe</span><input name="password" type="password" autocomplete="current-password" required></label>
+      </div>
+      <div class="login-pane" id="pane-code" hidden>
+        <p class="pane-title">Code de double authentification</p>
+        <p class="muted small">Le code à 6 chiffres affiché par ton application.</p>
+        <div class="otp" id="login-otp"></div>
+        <label class="field" id="login-recovery" hidden><span>Code de secours</span><input name="recovery" autocomplete="off" placeholder="abcd-efgh" maxlength="11"></label>
+        <button type="button" class="link" id="toggle-recovery">Utiliser un code de secours</button>
+      </div>
+      <p id="login-error" class="form-error" role="alert"></p>
+      <div class="login-actions">
+        <button type="button" class="ghost" id="login-back" hidden>Retour</button>
+        <button class="primary wide" type="submit" id="login-submit"><span>Se connecter</span></button>
+      </div>
+    </form>
+    <p class="faint small login-hint">Premier démarrage : <strong>admin</strong> / <strong>admin</strong>. La page te guide ensuite.</p>
+  </div>
 </main>
 
-<div id="app" class="hidden">
-  <header class="top">
-    <div class="brand-row"><div class="logo small">⌂</div><strong>HomeSmart</strong><span class="muted" id="host"></span></div>
-    <div class="who"><span id="who"></span><button id="logout">Se déconnecter</button></div>
-  </header>
-  <div id="defaults" class="banner hidden">Identifiants par défaut (admin / admin) encore en service : n'importe qui sur ton réseau peut prendre la main. Change-les.</div>
-  <div id="nomfa" class="banner warn hidden">Double authentification pas activée : ce compte est refusé depuis Internet.</div>
-  <div class="page">
-    <section id="setup" class="card setup hidden">
-      <div class="setup-head">
-        <div>
-          <h2>Première configuration</h2>
-          <p class="muted small">Trois étapes ; chacune peut attendre et se retrouve ensuite plus bas dans cette page.</p>
-        </div>
-        <button id="setup-skip" type="button">Passer le guide</button>
-      </div>
-      <ol class="steps">
-        <li data-step="1"><span class="num">1</span>Identifiants</li>
-        <li data-step="2"><span class="num">2</span>Double authentification</li>
-        <li data-step="3"><span class="num">3</span>Accès depuis Internet</li>
-      </ol>
-    </section>
-
-    <section class="card" id="account-card" data-step="1">
-      <h2>Mon compte</h2>
-      <p class="muted small step-help">Choisis ton identifiant (tu peux garder « admin ») et un vrai mot de passe, 10 caractères au moins. Tes autres sessions seront fermées.</p>
-      <form id="cred-form" class="grid" autocomplete="off">
-        <label>Identifiant<input name="name" autocomplete="username" required></label>
-        <label>Mot de passe actuel<input name="current" type="password" autocomplete="current-password" required></label>
-        <label>Nouveau mot de passe<input name="password" type="password" autocomplete="new-password" minlength="10" placeholder="10 caractères au moins" required></label>
-        <label>Encore une fois<input name="confirm" type="password" autocomplete="new-password" required></label>
-        <p id="cred-msg" class="msg"></p>
-        <div class="actions"><button class="primary" type="submit">Enregistrer</button></div>
-      </form>
-    </section>
-
-    <section class="card" id="mfa-card" data-step="2">
-      <h2>Double authentification</h2>
-      <div id="mfa-off">
-        <p class="muted">En plus du mot de passe, un code à 6 chiffres qui change toutes les 30 secondes, donné par une application de ton téléphone : <strong>Aegis</strong> ou <strong>2FAS</strong> (libres), Google Authenticator, Microsoft Authenticator, Bitwarden… Sans elle, ce compte est refusé depuis Internet.</p>
-        <div class="actions"><button id="mfa-start" class="primary" type="button">Activer</button></div>
-      </div>
-      <div id="mfa-enrol" class="hidden">
-        <div class="enrol">
-          <img id="mfa-qr" class="qr" alt="QR code à scanner avec l'application">
-          <div>
-            <ol class="howto">
-              <li>Dans l'application, ajoute un compte en scannant ce QR code.</li>
-              <li>Pas de caméra ? Saisis cette clé à la main : <span id="mfa-secret" class="mono key"></span></li>
-              <li>Tape le code à 6 chiffres qu'elle affiche.</li>
-            </ol>
-            <form id="mfa-confirm-form" class="inline" autocomplete="off">
-              <input name="code" autocomplete="one-time-code" inputmode="numeric" placeholder="123 456" maxlength="7" required>
-              <button class="primary" type="submit">Confirmer</button>
-              <button id="mfa-cancel" type="button">Annuler</button>
-            </form>
-            <p id="mfa-enrol-msg" class="msg"></p>
-          </div>
-        </div>
-      </div>
-      <div id="mfa-codes" class="hidden">
-        <p><strong>Codes de secours.</strong> <span class="muted">Chacun remplace une fois le code de l'application (téléphone perdu ou changé). Range-les hors du téléphone ; ils ne seront plus affichés.</span></p>
-        <ul id="mfa-code-list" class="codes mono"></ul>
-        <div class="actions">
-          <button id="mfa-download" type="button">Télécharger (.txt)</button>
-          <button id="mfa-codes-done" class="primary" type="button">Je les ai rangés</button>
-        </div>
-      </div>
-      <div id="mfa-on" class="hidden">
-        <p><span class="yes">✓ Activée</span> <span id="mfa-since" class="muted"></span></p>
-        <p class="muted small">Un code est demandé à chaque connexion par mot de passe (page web, client de bureau, application mobile). <span id="mfa-left"></span></p>
-        <details>
-          <summary>Nouveaux codes de secours</summary>
-          <form id="mfa-recovery-form" class="inline" autocomplete="off">
-            <input name="code" autocomplete="one-time-code" inputmode="numeric" placeholder="code de l'application" maxlength="7" required>
-            <button type="submit">Remplacer les codes de secours</button>
-          </form>
-        </details>
-        <details>
-          <summary>Désactiver</summary>
-          <p class="muted small">Ce compte sera de nouveau refusé depuis Internet.</p>
-          <form id="mfa-disable-form" class="inline" autocomplete="off">
-            <input name="password" type="password" autocomplete="current-password" placeholder="mot de passe" required>
-            <input name="code" autocomplete="one-time-code" placeholder="code (ou de secours)" maxlength="11" required>
-            <button class="danger" type="submit">Désactiver</button>
-          </form>
-        </details>
-        <p id="mfa-msg" class="msg"></p>
-      </div>
-    </section>
-
-    <section class="card" id="access-card" data-step="3">
-      <h2>Accès depuis Internet</h2>
-      <p class="muted small step-help">Ce que l'installation a mis en place, et ce qu'il reste à vérifier avant d'ouvrir la maison sur Internet.</p>
-      <ul id="checks" class="checks"></ul>
-      <dl id="access-info"></dl>
-      <form id="access-form" class="grid" autocomplete="off">
-        <label>Adresse publique<input name="public_url" placeholder="https://maison.exemple.fr"></label>
-        <label>Proxys de confiance<input name="trusted_proxies" placeholder="127.0.0.1, ::1"></label>
-        <p class="faint small span">Adresse publique : celle de nginx ou Apache (vide : pas d'accès depuis Internet). Proxys de confiance : les seuls dont l'adresse du client (X-Forwarded-For) est crue. Pris en compte tout de suite.</p>
-        <p id="access-msg" class="msg"></p>
-        <div class="actions"><button class="primary" type="submit">Enregistrer</button></div>
-      </form>
-      <p class="faint small">Changer l'écoute, le proxy (nginx ou Apache) ou le certificat : relance <span class="mono">sudo ./install.sh</span> sur le serveur, qui propose de reconfigurer.</p>
-    </section>
-
-    <div id="setup-nav" class="setup-nav hidden">
-      <button id="setup-prev" type="button">Précédent</button>
+<div id="guide" class="guide" hidden>
+  <aside class="guide-rail">
+    <div class="brand"><svg class="house house-xs" viewBox="0 0 120 110" aria-hidden="true"><path class="seg on" d="M10 55 L60 12 L110 55"/><path class="seg on" d="M22 46 V100 H98 V46"/></svg><span>HomeSmart</span></div>
+    <h1 class="guide-title">Première configuration</h1>
+    <p class="muted">Trois réglages pour que ta maison ne s'ouvre qu'à toi. Chacun peut attendre : tu les retrouveras dans la page.</p>
+    <ol class="stepper" id="stepper">
+      <li data-step="1"><span class="dot"></span><span class="txt"><strong>Ton mot de passe</strong><small>À la place de admin / admin</small></span></li>
+      <li data-step="2"><span class="dot"></span><span class="txt"><strong>Double authentification</strong><small>Un code de ton téléphone</small></span></li>
+      <li data-step="3"><span class="dot"></span><span class="txt"><strong>Accès depuis Internet</strong><small>Ce qui est prêt, ce qui manque</small></span></li>
+    </ol>
+    <button type="button" class="ghost" id="guide-skip">Passer le guide</button>
+  </aside>
+  <section class="guide-stage">
+    <div class="guide-view" id="guide-view"></div>
+    <footer class="guide-nav">
+      <button type="button" class="ghost" id="guide-prev">Précédent</button>
       <span class="grow"></span>
-      <button id="setup-later" type="button">Plus tard</button>
-      <button id="setup-next" class="primary" type="button">Suivant</button>
-    </div>
-
-    <section class="card rest" id="sessions-card">
-      <h2>Sessions ouvertes</h2>
-      <table id="sessions"><thead><tr><th>Client</th><th>Adresse</th><th>Vue</th><th>Ouverte</th><th></th></tr></thead><tbody></tbody></table>
-    </section>
-
-    <section class="card rest" id="conn-card">
-      <h2>Journal des connexions</h2>
-      <form id="conn-filter" class="filters">
-        <label class="check"><input type="checkbox" name="failures_only"> Échecs seulement</label>
-        <input name="user" placeholder="compte">
-        <input name="ip" placeholder="adresse">
-        <button type="submit">Actualiser</button>
-      </form>
-      <div class="scroll"><table id="conns"><thead><tr><th>Date</th><th>Événement</th><th>Compte</th><th>Adresse</th><th>Client</th><th>Détail</th></tr></thead><tbody></tbody></table></div>
-    </section>
-
-    <section class="card rest" id="perm-card">
-      <h2>Comptes et permissions</h2>
-      <p class="muted">Pour l'instant, un seul compte administrateur. La création de comptes aux droits limités arrive ensuite ; chaque appel au serveur vérifie déjà l'un de ces droits.</p>
-      <table id="perms"><thead><tr><th>Droit</th><th>Ce qu'il permet</th><th id="perm-user">Ton compte</th></tr></thead><tbody></tbody></table>
-    </section>
-
-    <section class="card rest" id="server-card">
-      <h2>Serveur</h2>
-      <dl id="server"></dl>
-      <div class="actions"><button id="setup-again" type="button">Revoir le guide de première configuration</button></div>
-    </section>
-  </div>
+      <button type="button" class="ghost" id="guide-later">Plus tard</button>
+      <button type="button" class="primary" id="guide-next">Suivant</button>
+    </footer>
+  </section>
 </div>
+
+<div id="shell" class="shell" hidden>
+  <nav class="rail" aria-label="Sections">
+    <div class="brand"><svg class="house house-xs" viewBox="0 0 120 110" aria-hidden="true"><path class="seg on" d="M10 55 L60 12 L110 55"/><path class="seg on" d="M22 46 V100 H98 V46"/></svg><span>HomeSmart</span></div>
+    <div class="nav" id="nav">
+      <a href="#apercu" data-view="apercu">Aperçu</a>
+      <a href="#compte" data-view="compte">Mon compte</a>
+      <a href="#acces" data-view="acces" data-sec>Réseau</a>
+      <a href="#sessions" data-view="sessions">Sessions</a>
+      <a href="#connexions" data-view="connexions" data-sec>Connexions</a>
+      <a href="#serveur" data-view="serveur" data-sec>Serveur</a>
+      <span class="nav-ink" id="nav-ink" aria-hidden="true"></span>
+    </div>
+    <div class="rail-foot">
+      <div class="me"><span class="avatar" id="avatar"></span><span><strong id="who"></strong><small class="muted" id="host"></small></span></div>
+      <button type="button" class="ghost" id="logout">Se déconnecter</button>
+    </div>
+  </nav>
+  <main class="main">
+    <div id="banners" class="banners"></div>
+    <div id="view" class="view"></div>
+  </main>
+</div>
+
+<div id="toasts" class="toasts" aria-live="polite"></div>
+
+<dialog id="dialog" class="dialog">
+  <form method="dialog">
+    <h2 id="dialog-title"></h2>
+    <p id="dialog-text" class="muted"></p>
+    <div class="dialog-actions">
+      <button value="cancel" class="ghost" id="dialog-cancel">Annuler</button>
+      <button value="ok" class="primary" id="dialog-ok">Confirmer</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="confirm-dialog" class="dialog">
+  <form method="dialog" autocomplete="off">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-text" class="muted"></p>
+    <label class="field"><span>Ton mot de passe</span><input id="confirm-password" type="password" autocomplete="current-password"></label>
+    <div id="confirm-code" class="field"></div>
+    <div class="dialog-actions">
+      <button type="button" class="ghost" id="confirm-cancel">Annuler</button>
+      <button value="ok" class="primary" id="confirm-ok">Confirmer</button>
+    </div>
+  </form>
+</dialog>
 </body>
 </html>

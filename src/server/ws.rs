@@ -25,7 +25,7 @@ fn text(m: &ServerMsg) -> Message {
 }
 
 /// Une connexion, du premier message à la fermeture.
-pub async fn session(server: Arc<Server>, socket: WebSocket, mut from: Origin) {
+pub async fn session(server: Arc<Server>, socket: WebSocket, mut from: Origin, preauth: super::http::PreAuth) {
     let (mut sink, mut stream) = socket.split();
     // 1. Authentification.
     let first = tokio::time::timeout(AUTH_TIMEOUT, stream.next()).await;
@@ -55,6 +55,8 @@ pub async fn session(server: Arc<Server>, socket: WebSocket, mut from: Origin) {
             return;
         }
     };
+    // Authentification terminée (acceptée ou non) : la place d'attente est rendue.
+    drop(preauth);
     let granted = match granted {
         Ok(g) => g,
         Err(d) => {
@@ -150,6 +152,13 @@ pub async fn session(server: Arc<Server>, socket: WebSocket, mut from: Origin) {
                 }
                 // Droits et avertissement à jour (identifiants changés depuis une autre session).
                 if let Some(fresh) = server.auth.refresh(&g.session_hash) {
+                    // Double authentification désactivée pendant la connexion : depuis Internet,
+                    // le canal se ferme, comme une nouvelle connexion serait refusée.
+                    if !fresh.mfa && !from.home {
+                        let _ = tx.send(text(&ServerMsg::Closed { reason: "depuis Internet, ce compte doit d'abord activer la double authentification".into() })).await;
+                        server.conns.record(ConnRecord::new(ConnEvent::MfaRequired, from.ip).via(from.via).user(&g.user).client(&from.client).session(&g.short()).detail("canal fermé : double authentification désactivée"));
+                        break "double authentification désactivée".into();
+                    }
                     conn.set_granted(fresh);
                 }
             }

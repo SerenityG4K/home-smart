@@ -1072,9 +1072,23 @@ fn export_once(ffmpeg: &Path, url: &str, max_secs: i64, out: &Path, cancel: &Arc
     Ok(())
 }
 
+/// Plus grande vignette acceptée (largeur, hauteur).
+pub const THUMBNAIL_MAX: (u32, u32) = (1920, 1080);
+
+/// Taille d'une vignette : de 16 × 16 à `THUMBNAIL_MAX`.
+pub fn check_thumbnail_size(width: u32, height: u32) -> Result<()> {
+    if !(16..=THUMBNAIL_MAX.0).contains(&width) || !(16..=THUMBNAIL_MAX.1).contains(&height) {
+        bail!("taille de vignette refusée ({width} × {height}) : de 16 × 16 à {} × {}", THUMBNAIL_MAX.0, THUMBNAIL_MAX.1);
+    }
+    Ok(())
+}
+
 /// Vignette d'une séquence : la première image relue à partir de `at`, en `width`×`height` RGBA.
 /// Bloquant (une connexion RTSP, une image H.265 décodée) ; abandonne au bout de 20 s.
 pub fn thumbnail_blocking(cfg: &CameraConfig, at: DateTime<Utc>, width: u32, height: u32) -> Result<Frame> {
+    // Taille demandée par un client : bornée avant toute allocation (4 Tio demandés arrêtaient le
+    // processus entier).
+    check_thumbnail_size(width, height)?;
     ensure_sd_playback_supported(cfg)?;
     let ffmpeg = ffmpeg::find().ok_or_else(|| anyhow!("FFmpeg introuvable"))?;
     let url = playback_url_with_creds(cfg, at, at + ChronoDuration::seconds(120));
@@ -1123,6 +1137,20 @@ mod tests {
 
     fn utc(h: u32, m: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 10, 20, h, m, 0).unwrap()
+    }
+
+    /// Une taille démesurée est refusée avant toute allocation (le processus entier s'arrêtait).
+    #[test]
+    fn thumbnail_size_is_bounded() {
+        assert!(check_thumbnail_size(192, 108).is_ok());
+        assert!(check_thumbnail_size(1920, 1080).is_ok());
+        for (w, h) in [(1 << 20, 1 << 20), (u32::MAX, u32::MAX), (1921, 100), (100, 1081), (0, 0), (15, 100)] {
+            assert!(check_thumbnail_size(w, h).is_err(), "{w} × {h}");
+        }
+        let mut cfg = CameraConfig::new("127.0.0.1");
+        cfg.password = "x".into();
+        let e = thumbnail_blocking(&cfg, Utc::now(), 1 << 20, 1 << 20).unwrap_err();
+        assert!(format!("{e}").contains("refusée"), "{e}");
     }
 
     #[test]

@@ -172,7 +172,8 @@ homesmart-cam = { path = "cam/agent" }
 ort = { version = "=2.0.0-rc.15", features = ["directml"] }
 # Galerie des visages chiffrée au repos : DPAPI (compte Windows).
 # Démarrage du système (arrêt brutal du PC) : GetTickCount64.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_SystemInformation"] }
+# Serveur : passerelle par défaut (table de routage), jamais un client de la maison.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_SystemInformation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [target.'cfg(not(windows))'.dependencies]
 # Les fonctions par défaut, sauf le TLS natif : le moteur est téléchargé à la compilation via

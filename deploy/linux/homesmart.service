@@ -18,6 +18,9 @@ ExecReload=/bin/kill -HUP $MAINPID
 @CREDENTIAL@
 Restart=on-failure
 RestartSec=5
+# Exit code 75: restart asked by the web administration page (network settings changed).
+SuccessExitStatus=75
+RestartForceExitStatus=75
 UMask=0077
 
 # Hardening: a dedicated user, no privileges, read-only system, nothing but its own folders.
@@ -40,6 +43,16 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# System calls of an ordinary service only (FFmpeg included); anything else fails with EPERM.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# The service sees only its own processes in /proc; no shared IPC. (To hide FFmpeg's command line,
+# which holds a camera password, from the other accounts: mount /proc with hidepid=invisible.)
+ProtectProc=invisible
+PrivateIPC=yes
+RemoveIPC=yes
+# The server caps its connections itself (2048); room for them, the cameras and the models.
+LimitNOFILE=65536
 ReadWritePaths=/var/lib/homesmart /var/log/homesmart
 ReadOnlyPaths=/etc/homesmart
 

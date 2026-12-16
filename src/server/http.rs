@@ -20,14 +20,100 @@ use tokio::net::{TcpListener, TcpStream};
 
 /// Délai pour commencer la poignée de main TLS.
 const HANDSHAKE: Duration = Duration::from_secs(10);
-/// Nom du cookie de session de la page web.
-const COOKIE: &str = "hs_session";
+/// Nom du cookie de session de la page web (`__Host-` : le navigateur ne l'accepte que sécurisé,
+/// pour ce seul nom de machine et sans sous-domaine qui puisse l'écraser).
+const COOKIE: &str = "__Host-hs_session";
 /// En-tête exigé sur toute requête qui modifie quelque chose (protection CSRF).
 const CSRF_HEADER: &str = "x-homesmart";
 
 /// Adresse de la connexion TCP.
 #[derive(Clone, Copy, Debug)]
 pub struct Peer(pub SocketAddr);
+
+/// Connexions en cours (de l'arrivée à la fin de la requête, ou au passage en WebSocket).
+const MAX_CONNS: usize = 2048;
+/// Par adresse (sauf les proxys de confiance, par où passent tous leurs clients).
+const MAX_CONNS_PER_IP: u32 = 64;
+/// Canaux temps réel pas encore authentifiés (le premier message peut peser 16 Mo) : au total, et
+/// par adresse réelle du client.
+const MAX_PREAUTH: usize = 32;
+const MAX_PREAUTH_PER_IP: u32 = 4;
+
+/// Plafonds de connexions : sans compte, personne ne doit pouvoir épuiser la mémoire ni les
+/// descripteurs de fichiers du serveur.
+pub struct Limits {
+    conns: Arc<tokio::sync::Semaphore>,
+    conns_by_ip: Arc<Counter>,
+    preauth: Arc<tokio::sync::Semaphore>,
+    preauth_by_ip: Arc<Counter>,
+    /// Dernière fois qu'un dépassement a été noté, par adresse (une ligne par minute au plus).
+    noted: std::sync::Mutex<std::collections::HashMap<IpAddr, std::time::Instant>>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            conns: Arc::new(tokio::sync::Semaphore::new(MAX_CONNS)),
+            conns_by_ip: Arc::default(),
+            preauth: Arc::new(tokio::sync::Semaphore::new(MAX_PREAUTH)),
+            preauth_by_ip: Arc::default(),
+            noted: Default::default(),
+        }
+    }
+}
+
+impl Limits {
+    /// Dépassement noté dans le journal des connexions (`THROTTLED` : fail2ban bannit l'adresse
+    /// qui insiste), une fois par minute et par adresse.
+    fn note(&self, server: &Server, ip: IpAddr, what: &str) {
+        let now = std::time::Instant::now();
+        {
+            let mut noted = self.noted.lock().unwrap();
+            if noted.get(&ip).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60)) {
+                return;
+            }
+            if noted.len() > 4096 {
+                noted.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
+            }
+            noted.insert(ip, now);
+        }
+        server.conns.record(ConnRecord::new(ConnEvent::Throttled, ip).detail(what.to_string()));
+    }
+}
+
+/// Places occupées par adresse.
+#[derive(Default)]
+struct Counter(std::sync::Mutex<std::collections::HashMap<IpAddr, u32>>);
+
+/// Une place, rendue à sa fin.
+pub struct Slot(Arc<Counter>, IpAddr);
+
+impl Counter {
+    fn take(self: &Arc<Self>, ip: IpAddr, cap: u32) -> Option<Slot> {
+        let mut m = self.0.lock().unwrap();
+        let n = m.entry(ip).or_insert(0);
+        if *n >= cap {
+            return None;
+        }
+        *n += 1;
+        Some(Slot(self.clone(), ip))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut m = self.0 .0.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Place d'un canal temps réel en attente d'authentification.
+pub struct PreAuth(#[allow(dead_code)] tokio::sync::OwnedSemaphorePermit, #[allow(dead_code)] Slot);
 
 /// Accepte les connexions : TLS obligatoire.
 pub async fn accept_loop(server: Arc<Server>, listener: TcpListener, tls: Arc<rustls::ServerConfig>) -> anyhow::Result<()> {
@@ -42,8 +128,24 @@ pub async fn accept_loop(server: Arc<Server>, listener: TcpListener, tls: Arc<ru
                 continue;
             }
         };
+        // Plafonds : au-delà, la connexion est fermée tout de suite.
+        let Ok(permit) = server.limits.conns.clone().try_acquire_owned() else {
+            server.limits.note(&server, peer.ip(), &format!("serveur saturé ({MAX_CONNS} connexions en cours) : connexion fermée"));
+            continue;
+        };
+        let trusted = server.access().trusted_proxies.iter().any(|t| canonical(*t) == canonical(peer.ip()));
+        let slot = if trusted { None } else {
+            match server.limits.conns_by_ip.take(canonical(peer.ip()), MAX_CONNS_PER_IP) {
+                Some(s) => Some(s),
+                None => {
+                    server.limits.note(&server, peer.ip(), &format!("plus de {MAX_CONNS_PER_IP} connexions simultanées depuis cette adresse : connexion fermée"));
+                    continue;
+                }
+            }
+        };
         let (server, acceptor, app) = (server.clone(), acceptor.clone(), app.clone());
         tokio::spawn(async move {
+            let _held = (permit, slot);
             if !is_tls(&server, &tcp, peer).await {
                 return;
             }
@@ -101,6 +203,7 @@ fn router(server: Arc<Server>) -> Router {
         .route("/api/auth/mfa/recovery", post(web_mfa_recovery))
         .route("/api/auth/mfa/disable", post(web_mfa_disable))
         .route("/api/settings/access", get(web_access).post(web_set_access))
+        .route("/api/settings/network", post(web_set_network))
         .route("/api/setup", post(web_setup))
         .route("/api/security", get(web_security))
         .route("/api/connections", get(web_connections))
@@ -113,8 +216,10 @@ fn router(server: Arc<Server>) -> Router {
         .with_state(server)
 }
 
+/// Fichiers de la page, jamais gardés tels quels par le navigateur : après une mise à jour du
+/// serveur, la nouvelle page est servie tout de suite.
 fn page(kind: &'static str, body: &'static str) -> Response {
-    ([(header::CONTENT_TYPE, kind)], body).into_response()
+    ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
 /// En-têtes de sécurité sur toutes les réponses ; CSRF : toute modification exige notre en-tête
@@ -126,6 +231,22 @@ async fn security_headers(State(server): State<Arc<Server>>, req: Request<Body>,
         let origin_ok = req.headers().get(header::ORIGIN).and_then(|o| o.to_str().ok()).is_none_or(|o| same_origin(&server, req.headers(), o));
         if !has_csrf || !origin_ok {
             return (StatusCode::FORBIDDEN, Json(json!({ "error": "requête refusée (protection contre les sites étrangers)" }))).into_response();
+        }
+    }
+    // Comme à la connexion : sans double authentification, une session de la page n'est pas
+    // utilisable depuis Internet (même ouverte à la maison avant).
+    if path.starts_with("/api/") && path != "/api/auth/login" && path != "/api/auth/logout" {
+        if let (Some(token), Some(Peer(peer))) = (cookie_token(req.headers()), req.extensions().get::<Peer>().copied()) {
+            if let Some(g) = server.auth.by_token(&token) {
+                let from = origin_of(&server, peer, req.headers(), "");
+                if !g.mfa && !from.home {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "error": "depuis Internet, ce compte doit d'abord activer la double authentification (page d'administration, depuis le réseau local)" })),
+                    )
+                        .into_response();
+                }
+            }
         }
     }
     let mut res = next.run(req).await;
@@ -181,9 +302,26 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// En-têtes qu'ajoute un proxy (le vrai client est derrière lui).
+fn relayed(headers: &HeaderMap) -> bool {
+    ["x-forwarded-for", "forwarded", "x-real-ip"].iter().any(|h| headers.contains_key(*h))
+}
+
+/// D'où vient une demande : adresse réelle, proxy de confiance, et maison ou Internet (`lan`).
 pub fn origin_of(server: &Server, peer: SocketAddr, headers: &HeaderMap, client: &str) -> Origin {
-    let (ip, via) = client_ip(peer.ip(), headers, &server.access().trusted_proxies);
-    Origin { ip, via, client: client.chars().filter(|c| !c.is_control()).take(80).collect() }
+    let trusted = server.access().trusted_proxies;
+    let (ip, via) = client_ip(peer.ip(), headers, &trusted);
+    // Des en-têtes de proxy depuis une machine qui n'est pas un proxy de confiance : le vrai
+    // client est inconnu.
+    let peer_trusted = trusted.iter().any(|t| canonical(*t) == canonical(peer.ip()));
+    let home = match super::lan::classify(ip, !peer_trusted && relayed(headers)) {
+        Ok(home) => home,
+        Err(why) => {
+            server.note_outside(ip, why);
+            false
+        }
+    };
+    Origin { ip, via, client: client.chars().filter(|c| !c.is_control()).take(80).collect(), home }
 }
 
 fn user_agent(headers: &HeaderMap) -> String {
@@ -202,7 +340,19 @@ async fn ws_upgrade(State(server): State<Arc<Server>>, Extension(Peer(peer)): Ex
             return (StatusCode::FORBIDDEN, "origine refusée").into_response();
         }
     }
-    ws.max_message_size(16 << 20).max_frame_size(16 << 20).on_upgrade(move |socket| super::ws::session(server, socket, from))
+    // Avant l'authentification, un message peut peser 16 Mo (photo d'un visage) : peu de canaux
+    // en attente à la fois, par adresse réelle et au total.
+    let busy = || (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")], "trop de connexions en attente : réessaie dans quelques secondes").into_response();
+    let Some(slot) = server.limits.preauth_by_ip.take(from.ip, MAX_PREAUTH_PER_IP) else {
+        server.limits.note(&server, from.ip, &format!("plus de {MAX_PREAUTH_PER_IP} canaux non authentifiés depuis cette adresse"));
+        return busy();
+    };
+    let Ok(permit) = server.limits.preauth.clone().try_acquire_owned() else {
+        server.limits.note(&server, from.ip, &format!("{MAX_PREAUTH} canaux non authentifiés en cours : refusé"));
+        return busy();
+    };
+    let preauth = PreAuth(permit, slot);
+    ws.max_message_size(16 << 20).max_frame_size(16 << 20).on_upgrade(move |socket| super::ws::session(server, socket, from, preauth))
 }
 
 // ---------- Page web ----------
@@ -339,13 +489,19 @@ struct DisableMfaForm {
     code: String,
 }
 
-/// Nouveau secret et son QR code (image SVG en `data:`, permise par la CSP).
-async fn web_mfa_start(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct PasswordForm {
+    password: String,
+}
+
+/// Nouveau secret et son QR code (image SVG en `data:`, permise par la CSP), sur le mot de passe.
+async fn web_mfa_start(State(server): State<Arc<Server>>, Extension(Peer(peer)): Extension<Peer>, headers: HeaderMap, Json(f): Json<PasswordForm>) -> Response {
     let g = match web_session(&server, &headers) {
         Ok(g) => g,
         Err(r) => return r,
     };
-    let started = server.auth.mfa_start(&g.user, &g.session_hash).and_then(|(secret, uri)| Ok((super::totp::qr_svg(&uri)?, secret, uri)));
+    let from = origin_of(&server, peer, &headers, &user_agent(&headers));
+    let started = server.auth.mfa_start(&g.user, &f.password, &g.session_hash, &from).await.and_then(|(secret, uri)| Ok((super::totp::qr_svg(&uri)?, secret, uri)));
     match started {
         Ok((svg, secret, uri)) => {
             use base64::Engine;
@@ -417,17 +573,28 @@ async fn web_access(State(server): State<Arc<Server>>, Extension(Peer(peer)): Ex
     };
     let access = server.access();
     let from = origin_of(&server, peer, &headers, "");
-    let loopback_only = server.settings.listen.iter().all(|a| a.parse::<SocketAddr>().is_ok_and(|s| s.ip().is_loopback()));
+    let listening = server.listening();
+    let loopback_only = listening.iter().all(|a| a.parse::<SocketAddr>().is_ok_and(|s| s.ip().is_loopback()));
+    let (page_listen, page_tls) = server.network_from_page();
+    let base = super::ServerSettings::read(&server.paths.settings);
+    let proxy = super::installed_proxy();
     Json(json!({
         "public_url": access.public_url,
         "trusted_proxies": access.trusted_proxies.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
-        "listen": server.settings.listen,
+        "listen": listening,
+        "install_listen": base.listen,
+        "tls": serde_json::to_value(&server.settings.tls).unwrap_or_default(),
+        "install_tls": serde_json::to_value(&base.tls).unwrap_or_default(),
+        "network_from_page": page_listen.is_some() || page_tls.is_some(),
+        "proxy": proxy.map(|(name, port)| json!({ "name": name, "port": port })),
         "tls_mode": server.certs.mode(),
         "fingerprint": server.certs.fingerprint(),
         "loopback_only": loopback_only,
         "via_proxy": from.via.is_some(),
         "client_ip": from.ip.to_string(),
-        "client_local": super::auth::is_local(from.ip),
+        "client_local": from.home,
+        // Adresses privées traitées comme Internet (la box, un proxy non déclaré).
+        "outside": server.outside_notes().iter().map(|n| json!({ "ip": n.ip.to_string(), "reason": n.why.describe(), "last": n.last })).collect::<Vec<_>>(),
         "checks": {
             "default_credentials": server.auth.default_credentials(),
             "mfa": server.auth.mfa_status(&g.user).enabled,
@@ -439,15 +606,42 @@ async fn web_access(State(server): State<Arc<Server>>, Extension(Peer(peer)): Ex
     .into_response()
 }
 
+/// Mot de passe (et code) qui reconfirment un réglage critique.
+#[derive(Deserialize, Default)]
+struct Confirmation {
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    code: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct AccessForm {
     #[serde(default)]
     public_url: String,
     #[serde(default)]
     trusted_proxies: Vec<String>,
+    #[serde(flatten)]
+    confirm: Confirmation,
 }
 
-async fn web_set_access(State(server): State<Arc<Server>>, headers: HeaderMap, Json(f): Json<AccessForm>) -> Response {
+/// Un proxy de confiance peut faire passer n'importe qui pour la maison : seulement sur cette
+/// machine ou sur le réseau local (un proxy distant passe par un VPN, aux adresses privées).
+fn parse_trusted_proxies(list: &[String]) -> Result<Vec<IpAddr>, String> {
+    let mut proxies = Vec::new();
+    for p in list.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        let ip = p.parse::<IpAddr>().map_err(|_| format!("« {p} » n'est pas une adresse IP"))?;
+        if !super::auth::is_local(ip) {
+            return Err(format!("« {p} » n'est pas une adresse de cette machine ni du réseau local : un proxy de confiance doit y être (un proxy distant : à travers un VPN)"));
+        }
+        if !proxies.contains(&ip) {
+            proxies.push(ip);
+        }
+    }
+    Ok(proxies)
+}
+
+async fn web_set_access(State(server): State<Arc<Server>>, Extension(Peer(peer)): Extension<Peer>, headers: HeaderMap, Json(f): Json<AccessForm>) -> Response {
     let g = match security_session(&server, &headers) {
         Ok(g) => g,
         Err(r) => return r,
@@ -456,17 +650,91 @@ async fn web_set_access(State(server): State<Arc<Server>>, headers: HeaderMap, J
         Ok(u) => u,
         Err(e) => return denied(StatusCode::BAD_REQUEST, format!("{e:#}")),
     };
-    let mut proxies = Vec::new();
-    for p in f.trusted_proxies.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
-        match p.parse::<IpAddr>() {
-            Ok(ip) => proxies.push(ip),
-            Err(_) => return denied(StatusCode::BAD_REQUEST, format!("« {p} » n'est pas une adresse IP")),
+    let proxies = match parse_trusted_proxies(&f.trusted_proxies) {
+        Ok(p) => p,
+        Err(e) => return denied(StatusCode::BAD_REQUEST, e),
+    };
+    // Les proxys de confiance décident de qui est « à la maison » : les changer demande le mot de
+    // passe (et le code), pas seulement une session ouverte.
+    let current = server.access().trusted_proxies;
+    if proxies.len() != current.len() || proxies.iter().any(|p| !current.contains(p)) {
+        let from = origin_of(&server, peer, &headers, &user_agent(&headers));
+        if let Err(e) = server.auth.confirm(&g.user, &f.confirm.password, f.confirm.code.as_deref(), "proxys de confiance", &from).await {
+            return confirm_refused(e);
         }
     }
     match server.set_access(url, proxies, &g.user) {
         Ok(a) => Json(json!({ "public_url": a.public_url, "trusted_proxies": a.trusted_proxies.iter().map(|p| p.to_string()).collect::<Vec<_>>() })).into_response(),
         Err(e) => denied(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     }
+}
+
+#[derive(Deserialize)]
+struct NetworkForm {
+    /// Revenir aux réglages de l'installation.
+    #[serde(default)]
+    reset: bool,
+    #[serde(default)]
+    listen: Vec<String>,
+    #[serde(default)]
+    tls: Option<super::tls::TlsSettings>,
+    #[serde(flatten)]
+    confirm: Confirmation,
+}
+
+/// Reconfirmation refusée : 403 avec `need_confirm` (la page redemande), sans renvoyer à la
+/// connexion.
+fn confirm_refused(e: anyhow::Error) -> Response {
+    (StatusCode::FORBIDDEN, Json(json!({ "error": format!("{e:#}"), "need_confirm": true }))).into_response()
+}
+
+/// Écoute et certificat réglés depuis la page : vérifiés tout de suite (adresses libres, certificat
+/// lisible), appliqués par un redémarrage du serveur. Mot de passe (et code) exigés.
+async fn web_set_network(State(server): State<Arc<Server>>, Extension(Peer(peer)): Extension<Peer>, headers: HeaderMap, Json(f): Json<NetworkForm>) -> Response {
+    let g = match security_session(&server, &headers) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    let bad = |m: String| denied(StatusCode::BAD_REQUEST, m);
+    let (listen, tls) = if f.reset {
+        (None, None)
+    } else {
+        let addrs = match super::parse_listen(&f.listen) {
+            Ok(a) => a,
+            Err(e) => return bad(format!("{e:#}")),
+        };
+        // Le proxy de l'installation envoie vers 127.0.0.1:port : il doit rester servi.
+        if let Some((name, port)) = super::installed_proxy() {
+            if !addrs.iter().any(|a| a.port() == port && (a.ip().is_unspecified() || a.ip().is_loopback())) {
+                return bad(format!("{name} envoie vers 127.0.0.1:{port} : garde le port {port} sur 127.0.0.1 ou 0.0.0.0 (pour changer de port, relance install.sh)"));
+            }
+        }
+        // Adresses nouvelles : libres et disponibles sur cette machine ?
+        let current: Vec<u16> = server.listening().iter().filter_map(|a| a.parse::<SocketAddr>().ok()).map(|a| a.port()).collect();
+        for a in addrs.iter().filter(|a| !current.contains(&a.port())) {
+            if let Err(e) = std::net::TcpListener::bind(a) {
+                return bad(format!("impossible d'écouter sur {a} : {e}"));
+            }
+        }
+        let tls = f.tls.unwrap_or_default();
+        if let Err(e) = super::tls::Certs::load(&tls, &server.paths.data) {
+            return bad(format!("certificat inutilisable : {e:#}"));
+        }
+        let listen: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
+        let base = super::ServerSettings::read(&server.paths.settings);
+        (if listen == base.listen { None } else { Some(listen) }, if tls == base.tls { None } else { Some(tls) })
+    };
+    // Vérifié en dernier : un réglage refusé ne consomme pas le code à usage unique.
+    let from = origin_of(&server, peer, &headers, &user_agent(&headers));
+    if let Err(e) = server.auth.confirm(&g.user, &f.confirm.password, f.confirm.code.as_deref(), "écoute et certificat", &from).await {
+        return confirm_refused(e);
+    }
+    if let Err(e) = server.set_network(listen, tls, &g.user) {
+        return denied(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
+    }
+    let effective = super::ServerSettings::effective(&server.paths).map(|s| s.listen).unwrap_or_default();
+    server.restart_soon();
+    Json(json!({ "restarting": true, "listen": effective })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -524,10 +792,44 @@ mod tests {
     #[test]
     fn cookie_is_read() {
         let mut h = HeaderMap::new();
-        h.insert(header::COOKIE, HeaderValue::from_static("a=1; hs_session=abc; b=2"));
+        h.insert(header::COOKIE, HeaderValue::from_static("a=1; __Host-hs_session=abc; b=2"));
         assert_eq!(cookie_token(&h).as_deref(), Some("abc"));
         let c = session_cookie("abc", 60);
         let c = c.to_str().unwrap();
         assert!(c.contains("Secure") && c.contains("HttpOnly") && c.contains("SameSite=Strict"), "{c}");
+        assert!(c.starts_with("__Host-") && c.contains("Path=/") && !c.contains("Domain"), "{c}");
+    }
+
+    /// Un proxy de confiance fait passer ses clients pour la maison : jamais une adresse publique.
+    #[test]
+    fn trusted_proxies_stay_local() {
+        let ok = parse_trusted_proxies(&["127.0.0.1".into(), " ::1 ".into(), "192.168.1.2".into(), "10.8.0.1".into(), "".into(), "127.0.0.1".into()]).unwrap();
+        assert_eq!(ok.len(), 4);
+        for bad in ["203.0.113.5", "0.0.0.0", "2001:db8::1", "maison"] {
+            assert!(parse_trusted_proxies(&[bad.into()]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn proxy_headers_are_seen() {
+        assert!(!relayed(&HeaderMap::new()));
+        for name in ["x-forwarded-for", "forwarded", "x-real-ip"] {
+            let mut h = HeaderMap::new();
+            h.insert(name, HeaderValue::from_static("203.0.113.9"));
+            assert!(relayed(&h), "{name}");
+        }
+    }
+
+    /// Plafonds par adresse : une place rendue se reprend.
+    #[test]
+    fn per_address_slots() {
+        let c: Arc<Counter> = Arc::default();
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        let held: Vec<Slot> = (0..3).map(|_| c.take(ip, 3).unwrap()).collect();
+        assert!(c.take(ip, 3).is_none());
+        assert!(c.take("203.0.113.10".parse().unwrap(), 3).is_some());
+        drop(held);
+        assert!(c.take(ip, 3).is_some());
+        assert!(c.0.lock().unwrap().is_empty(), "plus rien de compté une fois tout rendu");
     }
 }

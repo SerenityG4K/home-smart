@@ -63,9 +63,9 @@ class WebAdmin {
     }
     req.write(jsonEncode(body));
     final res = await req.close();
-    final set = res.cookies.where((c) => c.name == 'hs_session');
+    final set = res.cookies.where((c) => c.name == '__Host-hs_session');
     if (set.isNotEmpty) {
-      cookie = 'hs_session=${set.first.value}';
+      cookie = '__Host-hs_session=${set.first.value}';
     }
     final data = jsonDecode(await res.transform(utf8.decoder).join()) as Map<String, Object?>;
     if (res.statusCode != 200) {
@@ -150,7 +150,7 @@ void main() {
     final web = WebAdmin(server!);
     addTearDown(() => web.http.close(force: true));
     await web.post('/api/auth/login', {'user': 'admin', 'password': 'admin'});
-    final secret = (await web.post('/api/auth/mfa/start', {}))['secret'] as String;
+    final secret = (await web.post('/api/auth/mfa/start', {'password': 'admin'}))['secret'] as String;
     final recovery = ((await web.post('/api/auth/mfa/confirm', {'code': totp(secret, 0)}))['recovery'] as List).cast<String>();
     expect(recovery, hasLength(10));
     // Quoi qu'il arrive, le serveur de démonstration retrouve son état (les essais suivants).
