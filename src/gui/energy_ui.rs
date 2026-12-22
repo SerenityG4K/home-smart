@@ -190,7 +190,7 @@ impl App {
                         ui.add_space(8.0);
                     }
                     ui.add_space(4.0);
-                    ui.label(RichText::new(format!("Prix du kWh : {} € (Préférences)", fr(price, 4))).size(12.0).color(theme::faint()));
+                    ui.label(RichText::new(format!("Prix du kWh : {} € (Préférences)", fr(price, 4))).size(12.5).color(theme::faint()));
                 });
             };
             if wide {
@@ -212,7 +212,7 @@ impl App {
                 list(ui);
             }
             ui.add_space(10.0);
-            ui.label(RichText::new("Calculé par HomeSmart à partir des mesures des prises, pendant que l'application est ouverte.").size(12.0).color(theme::faint()));
+            ui.label(RichText::new("Calculé à partir des mesures des prises, relevées par le serveur HomeSmart même quand cette fenêtre est fermée.").size(12.5).color(theme::faint()));
         });
     }
 

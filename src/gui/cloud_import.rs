@@ -91,7 +91,7 @@ impl App {
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new("Dans l'app, la demande d'accès apparaîtra au nom de « Home Assistant » : HomeSmart utilise le même mécanisme que l'intégration Tuya officielle de Home Assistant.")
-                            .size(11.5)
+                            .size(12.5)
                             .color(theme::faint()),
                     );
                     ui.add_space(12.0);
@@ -227,7 +227,7 @@ fn choice_row(ui: &mut egui::Ui, d: &CloudChoice, selected: &mut bool, lan_ip: O
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.label(RichText::new(&d.name).strong());
                 let detail = [d.product_name.as_str(), d.home.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("  ·  ");
-                ui.label(RichText::new(detail).size(11.5).color(theme::muted()));
+                ui.label(RichText::new(detail).size(12.5).color(theme::muted()));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if d.sub {

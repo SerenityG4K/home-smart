@@ -59,13 +59,11 @@ fn device_state(app: &App, d: &DeviceView, kind: &Kind) -> (bool, String) {
     if !d.online {
         return (false, "Hors ligne".into());
     }
+    // Les mêmes mots que sur les tuiles : « Ouvert à 60 % », « 1,4 kW », « Éteinte »…
     let on = app.is_on(d, kind);
-    let text = match (on, kinds::power_w(&d.dps, &d.schema)) {
-        (true, Some(w)) => format!("{} W", kinds::fr(w, 0)),
-        (true, None) => "Allumé".into(),
-        (false, _) => "Éteint".into(),
-    };
-    (on, text)
+    let text = app.tile_state(d, kind, on);
+    // Un volet ouvert n'éclaire pas : il ne brille pas comme un appareil allumé.
+    (on && *kind != Kind::Cover, text)
 }
 
 impl App {
@@ -109,7 +107,7 @@ impl App {
                     self.house.selected_room = Some(id);
                     self.house.rename = name;
                 }
-                ui.label(RichText::new("Glisse une pièce pour la déplacer, son coin pour la redimensionner, un appareil pour le placer.").size(12.0).color(theme::faint()));
+                ui.label(RichText::new("Glisse une pièce pour la déplacer, son coin pour la redimensionner, un appareil pour le placer.").size(12.5).color(theme::faint()));
             }
         });
         ui.add_space(10.0);
@@ -144,7 +142,7 @@ impl App {
                 }
             });
             ui.add_space(6.0);
-            ui.label(RichText::new("Tu pourras ensuite ajuster la taille et la place de chaque pièce dans l'onglet « Plan ».").size(12.0).color(theme::faint()));
+            ui.label(RichText::new("Tu pourras ensuite ajuster la taille et la place de chaque pièce dans l'onglet « Plan ».").size(12.5).color(theme::faint()));
         });
     }
 
@@ -217,7 +215,7 @@ impl App {
             s.labels.push((to3(c[0], r.y + r.d * 0.12, 0.02), r.name.clone(), theme::bold(12.0), theme::alpha(theme::muted(), 0.9)));
             // Personnes vues : une silhouette par personne (jusqu'à 4), et le compte.
             match people_in(&r.name) {
-                Some(0) => s.labels.push((to3(c[0], r.y + r.d * 0.22, 0.02), "vide · surveillée".into(), FontId::proportional(11.0), theme::alpha(theme::muted(), 0.7))),
+                Some(0) => s.labels.push((to3(c[0], r.y + r.d * 0.22, 0.02), "vide · surveillée".into(), FontId::proportional(12.0), theme::alpha(theme::muted(), 0.7))),
                 Some(n) => {
                     for k in 0..n.min(4) {
                         let px = c[0] + (k as f32 - (n.min(4) as f32 - 1.0) / 2.0) * 0.5;
@@ -324,7 +322,7 @@ impl App {
                 rr.center_top() + vec2(0.0, 30.0),
                 Align2::CENTER_TOP,
                 format!("{} × {} m", kinds::fr(r.w as f64, 1), kinds::fr(r.d as f64, 1)),
-                FontId::proportional(11.0),
+                FontId::proportional(12.0),
                 theme::muted(),
             );
             let hr = handle_rect(r);
@@ -344,7 +342,7 @@ impl App {
             p.circle_filled(c, 13.0, if on { theme::mix(theme::raised(), accent, 0.35) } else { theme::raised_hi() });
             p.circle_stroke(c, 13.0, Stroke::new(if sel { 2.0 } else { 1.0 }, if sel { Color32::WHITE } else { theme::mix(theme::line(), accent, 0.6) }));
             icons::paint(&p, Rect::from_center_size(c, vec2(14.0, 14.0)), Icon::from(&kind), if on { accent } else { theme::muted() });
-            p.text(c + vec2(0.0, 17.0), Align2::CENTER_TOP, &d.name, FontId::proportional(11.0), theme::muted());
+            p.text(c + vec2(0.0, 17.0), Align2::CENTER_TOP, &d.name, FontId::proportional(12.0), theme::muted());
         }
 
         // Glisser : appareil (prioritaire), poignée de coin, ou pièce.
@@ -421,7 +419,7 @@ impl App {
             let box_rect = Rect::from_min_size(rect.left_top() + vec2(14.0, 14.0), vec2(250.0, 96.0));
             let mut ui2 = ui.new_child(egui::UiBuilder::new().max_rect(box_rect).layout(Layout::top_down(Align::Min)));
             egui::Frame::new().fill(theme::alpha(theme::surface(), 0.95)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(12)).stroke(Stroke::new(1.0, theme::line())).show(&mut ui2, |ui| {
-                ui.label(RichText::new("Pièce").size(11.5).color(theme::muted()));
+                ui.label(RichText::new("Pièce").size(12.5).color(theme::muted()));
                 let r = ui.add(egui::TextEdit::singleline(&mut self.house.rename).desired_width(220.0));
                 if r.lost_focus() && !self.house.rename.trim().is_empty() && self.house.rename.trim() != room.name {
                     let mut p2 = self.hub.house();

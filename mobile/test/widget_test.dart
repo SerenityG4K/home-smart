@@ -97,5 +97,13 @@ void main() {
     expect(delta.entries.first.who, startsWith('admin · '));
     expect(delta.entries.last.who, 'Système');
     expect(delta.entries.first.important, isTrue);
+    expect(delta.entries.first.shown, 'Allumé');
+  });
+
+  test('un appareil inconnu qui s\'annonce est affiché sans son identifiant technique', () {
+    JournalEntry entry(String message) =>
+        JournalEntry(id: 1, at: DateTime(2026), level: Level.info, source: 'System', device: '', deviceName: '', message: message, by: '');
+    expect(entry('Nouvel appareil détecté sur le Wi-Fi : bf1234 (192.168.1.42, protocole 3.4)').shown, 'Nouvel appareil détecté sur le Wi-Fi · 192.168.1.42');
+    expect(entry('Recherche d\'appareils sur le Wi-Fi').shown, 'Recherche d\'appareils sur le Wi-Fi');
   });
 }

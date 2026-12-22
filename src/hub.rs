@@ -863,7 +863,7 @@ impl Hub {
             (prev.as_ref().map_or(true, |p| p.ip != d.ip || p.version != d.version), prev.is_none())
         };
         if first && self.handle(&d.id).is_none() {
-            self.log(Level::Info, Source::System, "", format!("Nouvel appareil détecté sur le Wi-Fi : {} ({}, protocole {})", d.id, d.ip, d.version));
+            self.log(Level::Info, Source::System, "", discovery::notice(&d));
         }
         if let Some(h) = self.handle(&d.id) {
             let ip_changed = {

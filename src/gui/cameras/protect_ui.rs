@@ -41,7 +41,7 @@ impl App {
         }
         let mut apply: Option<MotionConfig> = None;
         egui::CollapsingHeader::new(RichText::new("Mouvement (léger, sans IA)").font(theme::bold(14.0))).id_salt(("cam-motion", &c.id)).show(ui, |ui| {
-            ui.label(RichText::new("Repère ce qui bouge en comparant les images entre elles : aucun modèle à télécharger, presque pas de processeur. Une lampe qui s'allume ou la vision de nuit ne comptent pas.").size(11.5).color(theme::faint()));
+            ui.label(RichText::new("Repère ce qui bouge en comparant les images entre elles : aucun modèle à télécharger, presque pas de processeur. Une lampe qui s'allume ou la vision de nuit ne comptent pas.").size(12.5).color(theme::faint()));
             let Some((_, m)) = self.cams.protect.motion.as_mut() else { return };
             let mut changed = false;
             changed |= ui.checkbox(&mut m.detect, "Signaler les mouvements au journal").changed();
@@ -72,7 +72,7 @@ impl App {
         }
         let mut apply: Option<TamperConfig> = None;
         egui::CollapsingHeader::new(RichText::new("Détection de sabotage").font(theme::bold(14.0))).id_salt(("cam-tamper", &c.id)).show(ui, |ui| {
-            ui.label(RichText::new("Alerte si l'objectif est masqué, la caméra détournée ou l'image floutée. L'alerte va au journal, aux problèmes et aux scénarios.").size(11.5).color(theme::faint()));
+            ui.label(RichText::new("Alerte si l'objectif est masqué, la caméra détournée ou l'image floutée. L'alerte va au journal, aux problèmes et aux scénarios.").size(12.5).color(theme::faint()));
             let Some((_, t)) = self.cams.protect.tamper.as_mut() else { return };
             let mut changed = false;
             changed |= ui.checkbox(&mut t.image, "Analyser l'image dans HomeSmart").on_hover_text("Garde le flux fluide ouvert ; un peu de processeur, aucun modèle d'IA").changed();
@@ -89,7 +89,7 @@ impl App {
                 }
             });
             if !t.image && !t.camera {
-                ui.label(RichText::new("Désactivée.").size(11.5).color(theme::faint()));
+                ui.label(RichText::new("Désactivée.").size(12.5).color(theme::faint()));
             }
             if changed {
                 apply = Some(*t);
@@ -128,7 +128,7 @@ impl App {
     fn tapo_password_ui(&mut self, ui: &mut Ui, c: &super::CameraView) {
         ui.label(
             RichText::new("Pour l'alarme, le suivi des mouvements et la carte SD, HomeSmart a besoin du mot de passe du compte TP-Link (celui de l'application Tapo, pas le « compte de la caméra »). Seules ses empreintes sont gardées, jamais le mot de passe.")
-                .size(11.5)
+                .size(12.5)
                 .color(theme::faint()),
         );
         ui.horizontal(|ui| {
@@ -219,15 +219,15 @@ impl App {
             if ui.checkbox(&mut track, "La caméra tourne toute seule pour suivre ce qui bouge").changed() {
                 set_track = Some(track);
             }
-            ui.label(RichText::new("Suivi intégré à la caméra. (Le suivi par l'IA de HomeSmart est dans l'onglet Vision.)").size(11.0).color(theme::faint()));
+            ui.label(RichText::new("Suivi intégré à la caméra. (Le suivi par l'IA de HomeSmart est dans l'onglet Vision.)").size(12.0).color(theme::faint()));
             // --- Carte SD ---
             if !st.sd.is_empty() {
                 ui.add_space(8.0);
                 ui.label(RichText::new("Carte SD").font(theme::bold(13.0)));
                 for card in &st.sd {
-                    ui.label(RichText::new(format!("{} — {} libres sur {}", card.status, card.video_free, card.video_total)).size(12.0).color(theme::muted()));
+                    ui.label(RichText::new(format!("{} — {} libres sur {}", card.status, card.video_free, card.video_total)).size(12.5).color(theme::muted()));
                 }
-                ui.label(RichText::new("La liste des enregistrements est dans l'onglet « Enregistrements ». La lecture et l'export passent par le flux propriétaire de la caméra, que HomeSmart ne sait pas ouvrir.").size(11.0).color(theme::faint()));
+                ui.label(RichText::new("La liste des enregistrements est dans l'onglet « Enregistrements ». La lecture et l'export passent par le flux propriétaire de la caméra, que HomeSmart ne sait pas ouvrir.").size(12.0).color(theme::faint()));
             }
         }
         if reload {

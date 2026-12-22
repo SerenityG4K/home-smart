@@ -12,8 +12,8 @@ abstract final class Palette {
   static const raisedHi = Color(0xFF2B3340);
   static const line = Color(0xFF262D38);
   static const text = Color(0xFFEEF2F6);
-  static const muted = Color(0xFF98A2B1);
-  static const faint = Color(0xFF6B7584);
+  static const muted = Color(0xFFA8B2C0);
+  static const faint = Color(0xFF8791A0);
   static const accent = Color(0xFF22B8B0);
   static const onAccent = Color(0xFF04201E);
   static const sun = Color(0xFFFFC145);

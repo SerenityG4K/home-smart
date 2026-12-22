@@ -1,7 +1,7 @@
 /* Page d'administration HomeSmart : mêmes couleurs que les applications (bureau, mobile). */
 :root {
   --bg: #0d1014; --rail: #11151b; --surface: #171c23; --raised: #20262f; --line: #262d38; --line-soft: #1e242d;
-  --text: #eef2f6; --muted: #98a2b1; --faint: #6b7584; --accent: #22b8b0; --accent-soft: rgba(34, 184, 176, 0.14);
+  --text: #eef2f6; --muted: #a8b2c0; --faint: #8791a0; --accent: #22b8b0; --accent-soft: rgba(34, 184, 176, 0.14);
   --on-accent: #04201e; --warn: #ff8a3d; --warn-soft: rgba(255, 138, 61, 0.13); --crit: #ff5c6c; --crit-soft: rgba(255, 92, 108, 0.13);
   --field: #0a0d11; --shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
   --radius-l: 20px; --radius-m: 12px; --radius-s: 8px;
@@ -13,8 +13,8 @@
 @media (prefers-color-scheme: light) {
   :root {
     --bg: #eef1f4; --rail: #f8f9fb; --surface: #ffffff; --raised: #e9edf1; --line: #dbe1e8; --line-soft: #e8ecf0;
-    --text: #131820; --muted: #566070; --faint: #737d8b; --accent: #0b7f7a; --accent-soft: rgba(11, 127, 122, 0.1);
-    --on-accent: #ffffff; --warn: #b8500f; --warn-soft: rgba(194, 81, 14, 0.1); --crit: #cf2b3d; --crit-soft: rgba(207, 43, 61, 0.09);
+    --text: #131820; --muted: #4c5665; --faint: #5c6675; --accent: #08726d; --accent-soft: rgba(8, 114, 109, 0.1);
+    --on-accent: #ffffff; --warn: #ad470c; --warn-soft: rgba(194, 81, 14, 0.1); --crit: #c42439; --crit-soft: rgba(207, 43, 61, 0.09);
     --field: #f3f5f8; --shadow: 0 18px 50px rgba(20, 30, 40, 0.14);
   }
 }

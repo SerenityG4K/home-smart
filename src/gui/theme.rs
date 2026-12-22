@@ -14,6 +14,8 @@ pub const GREEN: Color32 = Color32::from_rgb(0x2f, 0xbf, 0x8a);
 pub const BLUE: Color32 = Color32::from_rgb(0x4c, 0x9b, 0xf0);
 pub const VIOLET: Color32 = Color32::from_rgb(0xa7, 0x8b, 0xfa);
 pub const RED: Color32 = Color32::from_rgb(0xf0, 0x55, 0x66);
+/// Point du direct, posé sur une image de caméra assombrie : le même lagon vif dans les deux thèmes.
+pub const LIVE: Color32 = Color32::from_rgb(0x22, 0xb8, 0xb0);
 
 /// Rôles de couleur d'un thème.
 struct Palette {
@@ -54,14 +56,14 @@ const DARK: Palette = Palette {
     raised_hi: c(0x2b3340),
     line: c(0x262d38),
     text: c(0xeef2f6),
-    muted: c(0x98a2b1),
-    faint: c(0x6b7584),
+    muted: c(0xa8b2c0),
+    faint: c(0x8791a0),
     accent: c(0x22b8b0),
     on_accent: c(0x04201e),
     sun: c(0xffc145),
     warn: c(0xff8a3d),
     crit: c(0xff5c6c),
-    off: c(0x7c8594),
+    off: c(0x8b95a4),
     tile_off: c(0x181d24),
     tile_on: c(0xf7f5f0),
     tile_ink: c(0x15181d),
@@ -79,15 +81,15 @@ const LIGHT: Palette = Palette {
     raised_hi: c(0xd3d8df),
     line: c(0xdde2e8),
     text: c(0x131820),
-    muted: c(0x5b6574),
-    faint: c(0x6a7483),
-    accent: c(0x0b7f7a),
+    muted: c(0x4c5665),
+    faint: c(0x586271),
+    accent: c(0x096f6b),
     on_accent: c(0xffffff),
     sun: c(0xf5a623),
-    warn: c(0xc2510e),
-    crit: c(0xd92d3f),
-    off: c(0x6a7483),
-    tile_off: c(0xe8ebef),
+    warn: c(0xaa460b),
+    crit: c(0xc22337),
+    off: c(0x586271),
+    tile_off: c(0xe0e5eb),
     tile_on: c(0xffffff),
     tile_ink: c(0x131820),
     tile_ink_2: c(0x5b6574),
@@ -178,9 +180,9 @@ pub fn crit() -> Color32 {
 pub fn off() -> Color32 {
     p().off
 }
-/// Tuile d'un appareil éteint.
-pub fn tile_off() -> Color32 {
-    p().tile_off
+/// Tuile d'un appareil éteint, un peu plus marquée sous la souris (`h` de 0 à 1).
+pub fn tile_hover(h: f32) -> Color32 {
+    mix(p().tile_off, if is_light() { p().raised_hi } else { p().raised }, 0.7 * h)
 }
 /// Tuile d'un appareil allumé (claire dans les deux thèmes), et ses textes.
 pub fn tile_on() -> Color32 {
@@ -205,13 +207,42 @@ pub fn kind_accent(_kind: &Kind) -> Color32 {
     sun()
 }
 
-/// Texte lisible sur un fond donné : presque noir sur un fond clair, blanc sur un fond sombre.
+/// Contraste entre deux couleurs opaques (WCAG) : de 1 (identiques) à 21 (noir sur blanc).
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let lum = |c: Color32| {
+        let l = |x: u8| {
+            let x = x as f32 / 255.0;
+            if x <= 0.03928 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * l(c.r()) + 0.7152 * l(c.g()) + 0.0722 * l(c.b())
+    };
+    let (a, b) = (lum(a), lum(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Texte posé sur un fond donné : presque noir ou blanc, celui des deux qui se lit le mieux.
 pub fn ink_on(fill: Color32) -> Color32 {
-    let lum = 0.2126 * fill.r() as f32 + 0.7152 * fill.g() as f32 + 0.0722 * fill.b() as f32;
-    if lum > 150.0 {
-        c(0x11151b)
+    const DARK_INK: Color32 = c(0x11151b);
+    if contrast(DARK_INK, fill) >= contrast(Color32::WHITE, fill) {
+        DARK_INK
     } else {
         Color32::WHITE
+    }
+}
+
+/// Tailles de texte proposées (toute l'interface suit) : nom affiché et facteur.
+pub const TEXT_SIZES: [(&str, f32); 3] = [("Normale", 1.0), ("Grande", 1.15), ("Très grande", 1.3)];
+
+/// Facteur accepté pour la taille du texte (un profil abîmé ne rend pas l'interface illisible).
+pub fn text_scale(x: f32) -> f32 {
+    if x.is_finite() {
+        x.clamp(0.7, 2.0)
+    } else {
+        1.0
     }
 }
 
@@ -276,7 +307,7 @@ pub fn apply(ctx: &egui::Context) {
     for (theme, pal) in [(Theme::Dark, &DARK), (Theme::Light, &LIGHT)] {
         ctx.style_mut_of(theme, |style| {
             style.text_styles = [
-                (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
+                (TextStyle::Small, FontId::new(12.5, FontFamily::Proportional)),
                 (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
                 (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
                 (TextStyle::Heading, FontId::new(22.0, FontFamily::Proportional)),
@@ -365,4 +396,36 @@ pub fn window_icon() -> egui::IconData {
         }
     }
     egui::IconData { rgba, width: N as u32, height: N as u32 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Chaque texte garde au moins 4,5 : 1 sur tous les fonds où il est posé, dans les deux thèmes.
+    #[test]
+    fn texts_stay_readable() {
+        for (theme, p) in [("sombre", &DARK), ("clair", &LIGHT)] {
+            let inks = [("text", p.text), ("muted", p.muted), ("faint", p.faint), ("accent", p.accent), ("warn", p.warn), ("crit", p.crit), ("off", p.off)];
+            let fills = [("bg", p.bg), ("nav", p.nav), ("surface", p.surface), ("raised", p.raised), ("tile_off", p.tile_off)];
+            for (ink, a) in inks {
+                for (fill, b) in fills {
+                    let k = contrast(a, b);
+                    assert!(k >= 4.5, "{theme} : {ink} sur {fill} = {k:.2}");
+                }
+            }
+            assert!(contrast(p.tile_ink_2, p.tile_on) >= 4.5, "{theme} : tuile allumée");
+            assert!(contrast(p.on_accent, p.accent) >= 4.5, "{theme} : texte sur l'accent");
+            for fill in [p.accent, p.sun, p.warn, p.crit, AMBER, GREEN, BLUE, VIOLET, RED] {
+                assert!(contrast(ink_on(fill), fill) >= 4.5, "{theme} : encre sur {fill:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_scale_is_bounded() {
+        assert_eq!(text_scale(1.15), 1.15);
+        assert_eq!((text_scale(0.0), text_scale(9.0), text_scale(f32::NAN)), (0.7, 2.0, 1.0));
+        assert!(TEXT_SIZES.iter().all(|(_, x)| text_scale(*x) == *x));
+    }
 }

@@ -22,6 +22,9 @@ pub struct Profile {
     /// Garder la session d'un lancement à l'autre.
     #[serde(default = "yes")]
     pub remember: bool,
+    /// Taille du texte sur ce poste (1 = normale) : elle dépend de l'écran, pas du serveur.
+    #[serde(default = "one")]
+    pub text_scale: f32,
 }
 
 fn default_server() -> String {
@@ -32,9 +35,13 @@ fn yes() -> bool {
     true
 }
 
+fn one() -> f32 {
+    1.0
+}
+
 impl Default for Profile {
     fn default() -> Self {
-        Profile { server: default_server(), user: String::new(), pins: BTreeMap::new(), remember: true }
+        Profile { server: default_server(), user: String::new(), pins: BTreeMap::new(), remember: true, text_scale: one() }
     }
 }
 
@@ -122,6 +129,15 @@ pub fn endpoint(server: &str) -> Result<Endpoint> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_profiles_still_load() {
+        // Un profil écrit avant le réglage de la taille du texte : taille normale.
+        let p: Profile = serde_json::from_str(r#"{"server":"https://192.168.1.10:8130","user":"admin","pins":{},"remember":false}"#).unwrap();
+        assert_eq!((p.text_scale, p.remember), (1.0, false));
+        let p = Profile { text_scale: 1.15, ..p };
+        assert_eq!(serde_json::from_str::<Profile>(&serde_json::to_string(&p).unwrap()).unwrap(), p);
+    }
 
     #[test]
     fn server_addresses() {

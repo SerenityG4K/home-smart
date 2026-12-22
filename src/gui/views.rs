@@ -2,7 +2,7 @@
 
 use super::panel::{SchedForm, Target};
 use super::icons::Icon;
-use super::{autostart, theme, widgets, App};
+use super::{autostart, one_line, theme, widgets, AddForm, App};
 use chrono::{Datelike, Local, Timelike};
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use homesmart::automation::{self, Action};
@@ -42,8 +42,11 @@ impl Default for JournalFilter {
     }
 }
 
-fn device_color(devices: &[Target], id: &str) -> Color32 {
-    PALETTE[devices.iter().position(|d| d.id == id).unwrap_or(0) % PALETTE.len()]
+/// Couleur d'un appareil dans les programmes : son rang parmi ceux qui en ont un (deux appareils
+/// programmés n'ont la même couleur qu'au-delà de sept).
+fn device_color(devices: &[Target], schedules: &[automation::Schedule], id: &str) -> Color32 {
+    let rank = devices.iter().filter(|d| schedules.iter().any(|s| s.device == d.id)).position(|d| d.id == id);
+    PALETTE[rank.unwrap_or(0) % PALETTE.len()]
 }
 
 /// « s'allume », « nettoie »…
@@ -113,14 +116,24 @@ impl App {
                     if list.is_empty() {
                         continue;
                     }
-                    widgets::section_title(ui, &d.name, None);
+                    // La même couleur que dans la semaine type.
+                    ui.horizontal(|ui| {
+                        widgets::dot(ui, device_color(devices, &schedules, &d.id));
+                        ui.label(RichText::new(&d.name).font(theme::bold(14.0)).color(theme::muted()));
+                    });
+                    ui.add_space(2.0);
                     for s in &list {
                         this.schedule_row(ui, s, None, theme::accent());
                         ui.add_space(6.0);
                     }
                     ui.add_space(8.0);
                 }
-                ui.label(RichText::new("Exécutés par HomeSmart : laisse-le ouvert (même réduit) et active « Lancer à l'ouverture de session » dans les préférences.").size(12.0).color(theme::faint()));
+                let note = match (this.hub.server_on_this_pc(), this.autostart) {
+                    (false, _) => "Exécutés par le serveur HomeSmart, même quand cette fenêtre est fermée.",
+                    (true, true) => "Exécutés par le serveur HomeSmart, qui tourne sur ce PC : tu peux fermer cette fenêtre, mais laisse le PC allumé.",
+                    (true, false) => "Exécutés par le serveur HomeSmart, qui tourne sur ce PC : tu peux fermer cette fenêtre, mais laisse le PC allumé. Pour qu'il reparte après un redémarrage, active « Lancer à l'ouverture de session » dans les préférences.",
+                };
+                ui.label(RichText::new(note).size(12.5).color(theme::faint()));
             };
             if wide {
                 let side = (ui.available_width() * 0.42).clamp(340.0, 520.0);
@@ -147,7 +160,7 @@ impl App {
         let width = ui.available_width();
         let (rect, resp) = ui.allocate_exact_size(vec2(width, 24.0 * 15.0 + 26.0), Sense::click());
         let p = ui.painter();
-        let left = 40.0;
+        let left = 34.0;
         let grid = Rect::from_min_max(rect.min + vec2(left, 22.0), rect.max - vec2(0.0, 4.0));
         let col = grid.width() / 7.0;
         let hour_h = grid.height() / 24.0;
@@ -162,24 +175,36 @@ impl App {
         for h in (0..=24).step_by(3) {
             let y = grid.top() + hour_h * h as f32;
             p.line_segment([pos2(grid.left(), y), pos2(grid.right(), y)], Stroke::new(1.0, theme::line().gamma_multiply(0.6)));
-            p.text(pos2(grid.left() - 6.0, y), Align2::RIGHT_CENTER, format!("{h} h"), FontId::proportional(10.5), theme::faint());
+            p.text(pos2(grid.left() - 6.0, y), Align2::RIGHT_CENTER, format!("{h} h"), FontId::proportional(11.5), theme::faint());
         }
         let y_of = |h: u32, m: u32| grid.top() + hour_h * (h as f32 + m as f32 / 60.0);
         let mut hits: Vec<(Rect, u64)> = Vec::new();
+        // Noms des actions ponctuelles, au-dessus de leur trait : (trait, nom).
+        let mut names: Vec<(Rect, &str)> = Vec::new();
         for s in schedules {
-            let color = device_color(devices, &s.device);
+            let color = device_color(devices, schedules, &s.device);
             let color = if s.enabled { color } else { color.gamma_multiply(0.3) };
+            let name = devices.iter().find(|d| d.id == s.device).map(|d| d.name.as_str()).unwrap_or("?");
             let Some(start) = automation::parse_hm(&s.start) else { continue };
             for day in (0..7).filter(|d| s.days[*d]) {
-                let x0 = grid.left() + col * day as f32 + 4.0;
-                let x1 = x0 + col - 8.0;
+                let x0 = grid.left() + col * day as f32 + 2.0;
+                let x1 = x0 + col - 4.0;
                 match s.end.as_deref().and_then(automation::parse_hm) {
                     Some(end) => {
                         let mut seg = |d: usize, y0: f32, y1: f32| {
-                            let x0 = grid.left() + col * d as f32 + 4.0;
-                            let r = Rect::from_min_max(pos2(x0, y0), pos2(x0 + col - 8.0, y1.max(y0 + 3.0)));
-                            let fill = if matches!(s.action, Action::On | Action::Clean) { color.gamma_multiply(0.75) } else { color.gamma_multiply(0.25) };
-                            p.rect_filled(r, CornerRadius::same(4), fill);
+                            let x0 = grid.left() + col * d as f32 + 2.0;
+                            let r = Rect::from_min_max(pos2(x0, y0), pos2(x0 + col - 4.0, y1.max(y0 + 3.0)));
+                            let k = if matches!(s.action, Action::On | Action::Clean) { 0.75 } else { 0.25 };
+                            p.rect_filled(r, CornerRadius::same(4), color.gamma_multiply(k));
+                            // Nom dans le bloc, sur autant de lignes qu'il en tient.
+                            let lines = ((r.height() - 2.0) / 14.0) as usize;
+                            if lines > 0 && r.width() >= 36.0 {
+                                let seen = theme::mix(theme::raised(), color.to_opaque(), if s.enabled { k } else { k * 0.3 });
+                                let ink = theme::ink_on(seen);
+                                let mut job = egui::text::LayoutJob::simple(name.to_string(), FontId::proportional(11.5), ink, r.width() - 6.0);
+                                (job.wrap.max_rows, job.wrap.overflow_character) = (lines, Some('…'));
+                                p.galley(r.min + vec2(4.0, 1.0), p.layout_job(job), ink);
+                            }
                             hits.push((r, s.id));
                         };
                         if end > start {
@@ -199,11 +224,28 @@ impl App {
                             p.circle_filled(c, 4.5, theme::bg());
                             p.circle_stroke(c, 4.5, Stroke::new(1.8, color));
                         }
-                        hits.push((Rect::from_center_size(pos2((x0 + x1) / 2.0, y), vec2(col - 8.0, 10.0)), s.id));
+                        let line = Rect::from_center_size(pos2((x0 + x1) / 2.0, y), vec2(col - 4.0, 10.0));
+                        hits.push((line, s.id));
+                        names.push((line, name));
                     }
                 }
             }
         }
+        // Le nom d'une action ponctuelle ne s'écrit que s'il ne recouvre rien (la couleur et le survol
+        // le disent sinon).
+        let mut taken: Vec<Rect> = hits.iter().map(|(r, _)| *r).collect();
+        for (line, name) in names {
+            let r = Rect::from_min_max(pos2(line.left(), line.top() - 14.0), pos2(line.right(), line.top() - 0.5));
+            if r.top() >= grid.top() && !taken.iter().any(|t| t.intersects(r)) {
+                let g = one_line(p, name, FontId::proportional(11.5), theme::muted(), r.width() - 4.0);
+                p.galley(r.min + vec2(2.0, -1.0), g, theme::muted());
+                taken.push(r);
+            }
+        }
+        if schedules.iter().any(|s| s.end.is_none()) {
+            ui.label(RichText::new("Point plein : allumage · point vide : extinction").size(12.5).color(theme::faint()));
+        }
+        let p = ui.painter();
         // Heure actuelle.
         let y = y_of(now.hour(), now.minute());
         let x = grid.left() + col * today as f32;
@@ -303,6 +345,7 @@ impl App {
                 rows
             }
         };
+        let mut add = None;
         ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             widgets::cap_width(ui, 1000.0);
             if rows.is_empty() {
@@ -310,6 +353,7 @@ impl App {
             }
             let today = Local::now().date_naive();
             let mut current_day = None;
+            let mut offered: Vec<&str> = Vec::new();
             for e in rows.iter() {
                 let day = e.at.date_naive();
                 if current_day != Some(day) {
@@ -338,8 +382,22 @@ impl App {
                         if !e.device_name.is_empty() {
                             ui.label(RichText::new(&e.device_name).strong());
                         }
-                        ui.label(&e.message);
-                        ui.label(RichText::new(format!("· {}", e.source.label())).size(12.0).color(theme::faint()));
+                        // Appareil inconnu qui s'annonce : des mots simples, les détails au survol, et
+                        // « Ajouter » tant qu'il ne l'est pas (sur sa ligne la plus récente seulement).
+                        if let Some((id, ip, version)) = homesmart::discovery::parse_notice(&e.message) {
+                            let known = devices.iter().find(|d| d.id == id);
+                            ui.label("Nouvel appareil détecté sur le Wi-Fi").on_hover_text(format!("Identifiant : {id}\nAdresse : {ip}\nProtocole : {version}"));
+                            ui.label(RichText::new(format!("· {}", known.map_or(ip, |d| d.name.as_str()))).color(theme::muted()));
+                            if known.is_none() && !offered.contains(&id) {
+                                offered.push(id);
+                                if ui.small_button("Ajouter").clicked() {
+                                    add = Some(AddForm { id: id.into(), ip: ip.into(), version: version.into(), ..Default::default() });
+                                }
+                            }
+                        } else {
+                            ui.label(&e.message);
+                        }
+                        ui.label(RichText::new(format!("· {}", e.source.label())).size(12.5).color(theme::faint()));
                     });
                 });
                 if tint.is_none() {
@@ -354,8 +412,11 @@ impl App {
                 }
             }
             ui.add_space(10.0);
-            ui.label(RichText::new(format!("{} entrée(s) sur {total} · journal : {}", rows.len(), journal_path.display())).size(12.0).color(theme::faint()));
+            ui.label(RichText::new(format!("{} entrée(s) sur {total} · journal : {}", rows.len(), journal_path.display())).size(12.5).color(theme::faint()));
         });
+        if let Some(form) = add {
+            self.open_add_for(form);
+        }
     }
 
     // ---- Fenêtres --------------------------------------------------------------------------
@@ -380,11 +441,19 @@ impl App {
                     self.hub.set_prefs(prefs.clone());
                 }
             });
+            widgets::row(ui, "Taille du texte", Some("sur ce poste ; aussi Ctrl + et Ctrl −"), |ui| {
+                let current = theme::TEXT_SIZES.iter().position(|(_, x)| (x - self.text_scale).abs() < 0.01);
+                if let Some(i) = widgets::segmented(ui, &theme::TEXT_SIZES.map(|(name, _)| name), current, theme::accent()) {
+                    // Gardée par `text_scale_tick`, comme avec le clavier.
+                    ctx.set_zoom_factor(theme::TEXT_SIZES[i].1);
+                }
+            });
             ui.add_space(12.0);
 
             widgets::section_title(ui, "Au démarrage", None);
             let mut auto = self.autostart;
-            widgets::row(ui, "Lancer à l'ouverture de session", Some("ce client, réduit ; le serveur, lui, tourne de son côté"), |ui| {
+            let hint = if self.hub.server_on_this_pc() { "fenêtre réduite ; relance aussi le serveur de ce PC" } else { "fenêtre réduite ; le serveur, lui, tourne de son côté" };
+            widgets::row(ui, "Lancer à l'ouverture de session", Some(hint), |ui| {
                 if widgets::toggle(ui, auto, theme::accent(), true).clicked() {
                     auto = !auto;
                 }
@@ -428,9 +497,9 @@ impl App {
             ui.add_space(10.0);
             egui::CollapsingHeader::new(RichText::new("Fichiers du serveur").size(13.5).color(theme::muted())).id_salt("prefs-files").show(ui, |ui| {
                 let journal = self.hub.journal_path();
-                ui.label(RichText::new(format!("Configuration : {}", journal.with_file_name("homesmart.json").display())).size(12.0).color(theme::faint()));
-                ui.label(RichText::new(format!("Énergie : {}", journal.with_file_name("energy.json").display())).size(12.0).color(theme::faint()));
-                ui.label(RichText::new(format!("Journal : {}", journal.display())).size(12.0).color(theme::faint()));
+                ui.label(RichText::new(format!("Configuration : {}", journal.with_file_name("homesmart.json").display())).size(12.5).color(theme::faint()));
+                ui.label(RichText::new(format!("Énergie : {}", journal.with_file_name("energy.json").display())).size(12.5).color(theme::faint()));
+                ui.label(RichText::new(format!("Journal : {}", journal.display())).size(12.5).color(theme::faint()));
             });
             });
             ui.add_space(12.0);

@@ -147,6 +147,8 @@ pub struct Remote {
     local_certs: Mutex<Vec<PathBuf>>,
     /// Toujours télécharger les fichiers, même d'un serveur sur ce PC (essais).
     always_download: AtomicBool,
+    /// Démarrer le serveur de ce PC s'il est éteint (jamais en démo).
+    starts_server: AtomicBool,
     me: std::sync::Weak<Remote>,
 }
 
@@ -187,6 +189,7 @@ impl Remote {
             // Le serveur que ce client démarre lui-même range ses données à côté de la configuration.
             local_certs: Mutex::new(crate::config::default_path().parent().map(|d| d.join("tls").join("cert.pem")).into_iter().collect()),
             always_download: AtomicBool::new(false),
+            starts_server: AtomicBool::new(true),
         });
         rt.spawn(r.clone().link_loop());
         rt.spawn(r.clone().poller());
@@ -205,6 +208,23 @@ impl Remote {
 
     pub fn profile(&self) -> Profile {
         self.profile.lock().unwrap().clone()
+    }
+
+    /// Garde la taille du texte de ce poste, et l'inscrit au journal.
+    pub fn set_text_scale(&self, scale: f32) {
+        {
+            let mut p = self.profile.lock().unwrap();
+            if (p.text_scale - scale).abs() < 0.001 {
+                return;
+            }
+            p.text_scale = scale;
+            if let Err(e) = p.save() {
+                tracing::warn!("taille du texte non gardée : {e:#}");
+            }
+        }
+        if self.is_online() {
+            self.log(Level::Info, Source::User, "", format!("Taille du texte de l'application : {:.0} %", scale * 100.0));
+        }
     }
 
     pub fn is_online(&self) -> bool {
@@ -327,7 +347,7 @@ impl Remote {
             match conn::open(&ep, prof.pin_for(&prof.server)).await {
                 Err(Failure::Network(e)) => {
                     // Serveur sur ce PC et éteint : on le démarre (une fois).
-                    if ep.is_loopback() && !tried_local {
+                    if ep.is_loopback() && !tried_local && self.starts_server.load(Ordering::Relaxed) {
                         tried_local = true;
                         self.start_local_server(ep.port);
                         backoff = Duration::from_millis(700);
@@ -400,6 +420,12 @@ impl Remote {
                 },
             }
         }
+    }
+
+    /// Démo : si son serveur tarde à répondre, ne pas lancer à sa place le vrai serveur, avec les
+    /// vraies données (à appeler avant `login`).
+    pub fn never_start_server(&self) {
+        self.starts_server.store(false, Ordering::Relaxed);
     }
 
     /// Attend une décision de l'utilisateur (connexion, confiance, abandon).

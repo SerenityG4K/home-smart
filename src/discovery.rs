@@ -33,6 +33,21 @@ pub struct Discovered {
     pub seen: u64,
 }
 
+const NOTICE: &str = "Nouvel appareil détecté sur le Wi-Fi : ";
+
+/// Phrase du journal pour un appareil inconnu qui s'annonce : complète (identifiant, adresse,
+/// protocole), et relue par `parse_notice` pour l'affichage.
+pub fn notice(d: &Discovered) -> String {
+    format!("{NOTICE}{} ({}, protocole {})", d.id, d.ip, d.version)
+}
+
+/// Appareil annoncé par une phrase de `notice` : identifiant, adresse IP, protocole.
+pub fn parse_notice(message: &str) -> Option<(&str, &str, &str)> {
+    let (id, rest) = message.strip_prefix(NOTICE)?.split_once(" (")?;
+    let (ip, version) = rest.strip_suffix(')')?.split_once(", protocole ")?;
+    (!id.is_empty()).then_some((id, ip, version))
+}
+
 fn udp_key() -> &'static Key {
     static K: OnceLock<Key> = OnceLock::new();
     K.get_or_init(crypto::udp_key)
@@ -192,6 +207,15 @@ mod tests {
         let raw = build_announce("bf1234", "192.168.1.42", "3.4");
         let d = parse_datagram(&raw, None).unwrap();
         assert_eq!((d.id.as_str(), d.ip.as_str(), d.version.as_str()), ("bf1234", "192.168.1.42", "3.4"));
+    }
+
+    #[test]
+    fn notice_roundtrip() {
+        let d = parse_datagram(&build_announce("bf1234", "192.168.1.42", "3.4"), None).unwrap();
+        assert_eq!(notice(&d), "Nouvel appareil détecté sur le Wi-Fi : bf1234 (192.168.1.42, protocole 3.4)");
+        assert_eq!(parse_notice(&notice(&d)), Some(("bf1234", "192.168.1.42", "3.4")));
+        assert_eq!(parse_notice("Nouvelle adresse IP : 192.168.1.42"), None);
+        assert_eq!(parse_notice("Nouvel appareil détecté sur le Wi-Fi : "), None);
     }
 
     #[test]

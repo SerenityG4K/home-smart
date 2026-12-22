@@ -171,7 +171,7 @@ fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 fn note(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(11.5).color(theme::faint()));
+    ui.label(RichText::new(text).size(12.5).color(theme::faint()));
 }
 
 impl App {
@@ -296,7 +296,7 @@ impl App {
         ui.label(RichText::new("Consommation").font(theme::bold(14.0)));
         ui.add_space(4.0);
         self.device_energy_chart(ui, d);
-        note(ui, "Calculé par HomeSmart à partir des mesures de la prise, pendant que l'application est ouverte. Prix du kWh modifiable dans les préférences.");
+        note(ui, "Calculé à partir des mesures de la prise, relevées par le serveur HomeSmart même quand cette fenêtre est fermée. Prix du kWh modifiable dans les préférences.");
     }
 
     // ---- Programmes ---------------------------------------------------------------------
@@ -339,7 +339,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     if let Some(n) = device_name {
-                        ui.label(RichText::new(n).size(12.0).color(theme::muted()));
+                        ui.label(RichText::new(n).size(12.5).color(theme::muted()));
                     }
                     ui.add(egui::Label::new(RichText::new(s.summary()).strong().color(if s.enabled { theme::text() } else { theme::faint() })).wrap());
                     if let Some(ev) = s.enabled.then(|| s.next_event(Local::now().naive_local())).flatten() {
@@ -424,7 +424,7 @@ impl App {
                     ui.label("à");
                     time_edit(ui, &mut f.end);
                     if f.end <= f.start {
-                        ui.label(RichText::new("(le lendemain)").size(11.5).color(theme::faint()));
+                        ui.label(RichText::new("(le lendemain)").size(12.5).color(theme::faint()));
                     }
                 }
             });
@@ -548,7 +548,7 @@ impl App {
                     save = true;
                 }
                 if f.dirty {
-                    ui.label(RichText::new("Modifications non enregistrées").size(12.0).color(theme::warn()));
+                    ui.label(RichText::new("Modifications non enregistrées").size(12.5).color(theme::warn()));
                 }
             });
         });
@@ -570,7 +570,7 @@ impl App {
                 if let (true, Some(off)) = (f.s.enabled, off) {
                     if current != Some(off.as_str()) {
                         ui.add_space(4.0);
-                        ui.label(RichText::new("Pour un appareil à risque, il est plus sûr qu'il reste éteint au retour du courant.").size(12.0).color(theme::warn()));
+                        ui.label(RichText::new("Pour un appareil à risque, il est plus sûr qu'il reste éteint au retour du courant.").size(12.5).color(theme::warn()));
                         if ui.button("Régler sur « Rester éteinte »").clicked() {
                             self.set(&d.id, &dp, json!(off));
                         }
@@ -590,7 +590,7 @@ impl App {
             }
         }
         ui.add_space(8.0);
-        note(ui, "Les garde-fous agissent tant que HomeSmart est ouvert ; la minuterie de sécurité et le comportement après coupure sont gérés par la prise elle-même.");
+        note(ui, "Les garde-fous sont appliqués par le serveur HomeSmart, même quand cette fenêtre est fermée ; la minuterie de sécurité et le comportement après coupure sont gérés par la prise elle-même.");
         self.safety_form = Some(f);
     }
 

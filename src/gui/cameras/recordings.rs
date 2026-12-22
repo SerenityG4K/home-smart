@@ -655,7 +655,7 @@ impl App {
         }
         // Pastille d'état.
         let (label, dot) = if pb.paused { ("EN PAUSE", theme::muted()) } else { ("RELECTURE", theme::accent()) };
-        let g = p.layout_no_wrap(label.to_string(), theme::bold(10.0), Color32::WHITE);
+        let g = p.layout_no_wrap(label.to_string(), theme::bold(11.0), Color32::WHITE);
         let pill_size = g.size() + vec2(26.0, 8.0);
         let pill = Rect::from_min_size(pos2(rect.right() - 10.0 - pill_size.x, rect.top() + 10.0), pill_size);
         p.rect_filled(pill, CornerRadius::same(10), Color32::from_black_alpha(150));
@@ -743,7 +743,7 @@ impl App {
                     None if any => format!("{} séquence{}", clips.len(), if clips.len() > 1 { "s" } else { "" }),
                     None => "aucune séquence".to_string(),
                 };
-                ui.label(RichText::new(sub).size(11.5).color(theme::muted()));
+                ui.label(RichText::new(sub).size(12.5).color(theme::muted()));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // Fenêtre étroite : versions compactes (icône seule, barre plus courte).
@@ -775,7 +775,7 @@ impl App {
         if let Some(path) = &pb.export_done {
             ui.horizontal_wrapped(|ui| {
                 let name = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-                ui.label(RichText::new(format!("Séquence exportée : {name}")).size(12.0).color(theme::accent()));
+                ui.label(RichText::new(format!("Séquence exportée : {name}")).size(12.5).color(theme::accent()));
                 if ui.small_button("Ouvrir le dossier").clicked() {
                     open_folder(Some(path.as_path()));
                 }
@@ -784,7 +784,7 @@ impl App {
         }
         if let Some(e) = &pb.export_error {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("Export impossible : {e}")).size(12.0).color(theme::warn()));
+                ui.label(RichText::new(format!("Export impossible : {e}")).size(12.5).color(theme::warn()));
                 close = ui.small_button("×").on_hover_text("Masquer").clicked();
             });
         }
@@ -822,7 +822,7 @@ impl App {
         ui.horizontal(|ui| {
             // L'aide s'efface quand la place manque (les boutons de zoom restent).
             if width > 540.0 {
-                ui.label(RichText::new("Molette : zoom · glisser : se déplacer · clic : relire à partir de là").size(11.0).color(theme::faint()));
+                ui.label(RichText::new("Molette : zoom · glisser : se déplacer · clic : relire à partir de là").size(12.0).color(theme::faint()));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 reset = ui.small_button("Journée").on_hover_text("Toute la journée").clicked();
@@ -890,7 +890,7 @@ impl App {
             // Pas de « 00 h » du lendemain au bout de la frise ; libellés gardés dans la largeur.
             if t < total - 1.0 {
                 let label = local(d0 + secs(t)).format(if step >= 3600.0 { "%H h" } else { "%H:%M" }).to_string();
-                let g = p.layout_no_wrap(label, FontId::proportional(10.5), theme::faint());
+                let g = p.layout_no_wrap(label, FontId::proportional(11.5), theme::faint());
                 let lx = (x - g.size().x / 2.0).clamp(rect.left(), rect.right() - g.size().x);
                 p.galley(pos2(lx, rect.bottom() + 4.0), g, theme::faint());
             }
@@ -958,7 +958,7 @@ impl App {
                 },
             };
             let tp = ui.ctx().layer_painter(LayerId::new(Order::Tooltip, Id::unique(("rec-hover", rect.min.x as i32))));
-            let g = tp.layout_no_wrap(text, FontId::proportional(11.5), theme::text());
+            let g = tp.layout_no_wrap(text, FontId::proportional(12.5), theme::text());
             let w = g.size().x + 14.0;
             let x = (hp.x - w / 2.0).clamp(rect.left(), rect.right() - w);
             let box_ = Rect::from_min_size(pos2(x, rect.top() - g.size().y - 12.0), vec2(w, g.size().y + 8.0));
@@ -995,7 +995,7 @@ impl App {
         }
         if let Some(n) = day.map(|d| d.failed).filter(|n| *n > 0) {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("{n} vérification{} restée{} sans réponse : il manque peut-être des séquences.", if n > 1 { "s" } else { "" }, if n > 1 { "s" } else { "" })).size(11.5).color(theme::warn()));
+                ui.label(RichText::new(format!("{n} vérification{} restée{} sans réponse : il manque peut-être des séquences.", if n > 1 { "s" } else { "" }, if n > 1 { "s" } else { "" })).size(12.5).color(theme::warn()));
                 if ui.small_button("Réanalyser").clicked() {
                     self.rec_ensure_day(&c.id, date, today, true);
                 }
@@ -1003,7 +1003,7 @@ impl App {
         }
         ui.label(
             RichText::new("Lecture seule : formatage, rétention et mode d'enregistrement de la carte ne sont pas accessibles en local sur ce modèle.")
-                .size(11.0)
+                .size(12.0)
                 .color(theme::faint()),
         );
     }
@@ -1013,7 +1013,7 @@ impl App {
     fn rec_list(&mut self, ui: &mut Ui, c: &CameraView, date: NaiveDate, day: Option<&DayFootage>, loading: bool, pb: &PlaybackView, height: f32) {
         let clips: Vec<Clip> = day.map(|d| d.clips.clone()).unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("SÉQUENCES").font(theme::bold(11.5)).color(theme::muted()));
+            ui.label(RichText::new("SÉQUENCES").font(theme::bold(12.5)).color(theme::muted()));
             if !clips.is_empty() {
                 widgets::pill(ui, &clips.len().to_string(), theme::text(), theme::raised_hi());
             }
@@ -1044,7 +1044,7 @@ impl App {
                     if i + 1 != clips.len() {
                         ui.add_space(6.0);
                     }
-                    ui.label(RichText::new(format!("{} h  ·  {n} séquence{}", ls.hour(), if n > 1 { "s" } else { "" })).size(11.5).color(theme::faint()));
+                    ui.label(RichText::new(format!("{} h  ·  {n} séquence{}", ls.hour(), if n > 1 { "s" } else { "" })).size(12.5).color(theme::faint()));
                     ui.add_space(2.0);
                 }
                 let (row, resp) = ui.allocate_exact_size(vec2(w, 72.0), Sense::click());
@@ -1077,14 +1077,14 @@ impl App {
                             }
                         }
                     }
-                    let g = p.layout_no_wrap(badge(cl.secs()), theme::bold(10.0), Color32::WHITE);
+                    let g = p.layout_no_wrap(badge(cl.secs()), theme::bold(11.0), Color32::WHITE);
                     let br = Rect::from_min_size(th.right_bottom() - g.size() - vec2(12.0, 7.0), g.size() + vec2(8.0, 3.0));
                     p.rect_filled(br, CornerRadius::same(5), Color32::from_black_alpha(170));
                     p.galley(br.min + vec2(4.0, 1.5), g, Color32::WHITE);
                     // Heure, durée, état.
                     let tx = th.right() + 12.0;
                     p.text(pos2(tx, row.top() + 12.0), Align2::LEFT_TOP, ls.format("%H:%M:%S").to_string(), theme::bold(14.0), theme::text());
-                    p.text(pos2(tx, row.top() + 33.0), Align2::LEFT_TOP, format!("{} · jusqu'à {}", human(cl.secs()), local(cl.end).format("%H:%M:%S")), FontId::proportional(11.5), theme::muted());
+                    p.text(pos2(tx, row.top() + 33.0), Align2::LEFT_TOP, format!("{} · jusqu'à {}", human(cl.secs()), local(cl.end).format("%H:%M:%S")), FontId::proportional(12.5), theme::muted());
                     if is_cur {
                         let (state, color) = if pb.active {
                             ("en lecture", theme::accent())
@@ -1093,7 +1093,7 @@ impl App {
                         } else {
                             ("dernière relue", theme::faint())
                         };
-                        p.text(pos2(tx, row.top() + 50.0), Align2::LEFT_TOP, state, theme::bold(11.0), color);
+                        p.text(pos2(tx, row.top() + 50.0), Align2::LEFT_TOP, state, theme::bold(12.0), color);
                     }
                     // Export de cette séquence (au survol).
                     if hover || is_cur {

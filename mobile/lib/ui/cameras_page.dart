@@ -98,7 +98,7 @@ class _CamerasPageState extends State<CamerasPage> {
                       ]),
                     ),
                     Icon(c.online == false ? Icons.videocam_off_rounded : Icons.fiber_manual_record_rounded,
-                        size: 14, color: c.online == false ? Palette.faint : (c.streaming != null ? Palette.crit : Palette.muted)),
+                        size: 14, color: c.online == false ? Palette.faint : (c.streaming != null ? Palette.accent : Palette.muted)),
                   ]),
                 ),
               ),

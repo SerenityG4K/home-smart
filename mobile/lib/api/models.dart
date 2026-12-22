@@ -285,6 +285,15 @@ class JournalEntry {
 
   bool get important => level != Level.info;
 
+  static final _found = RegExp(r'^Nouvel appareil détecté sur le Wi-Fi : \S+ \((.+), protocole .+\)$');
+
+  /// Le message tel qu'on l'affiche : un appareil inconnu qui s'annonce y perd son identifiant
+  /// technique (le journal du serveur, lui, le garde).
+  String get shown {
+    final ip = _found.firstMatch(message)?.group(1);
+    return ip == null ? message : 'Nouvel appareil détecté sur le Wi-Fi · $ip';
+  }
+
   /// Qui : l'auteur s'il est connu, sinon l'origine.
   String get who => by.isNotEmpty ? by : sourceLabel(source);
 

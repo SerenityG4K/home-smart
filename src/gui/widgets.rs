@@ -90,7 +90,7 @@ pub fn dot(ui: &mut Ui, color: Color32) {
 /// Étiquette colorée ; le texte prend la couleur lisible sur `bg` (le premier argument est ignoré).
 pub fn pill(ui: &mut Ui, text: &str, _fg: Color32, bg: Color32) {
     let fg = theme::ink_on(bg);
-    let galley = ui.painter().layout_no_wrap(text.to_string(), theme::bold(10.5), fg);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), theme::bold(11.5), fg);
     let size = galley.size() + vec2(16.0, 6.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(10), bg);
@@ -114,7 +114,7 @@ pub fn stat(ui: &mut Ui, label: &str, value: &str, unit: &str, color: Color32, w
     let (rect, _) = ui.allocate_exact_size(vec2(width, 66.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(14), theme::raised());
-    p.text(rect.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, label, FontId::proportional(11.5), theme::muted());
+    p.text(rect.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, label, FontId::proportional(12.5), theme::muted());
     let g = p.layout_no_wrap(value.to_string(), theme::light(25.0), color);
     let base = rect.left_bottom() + vec2(12.0, -10.0);
     let w = g.size().x;
@@ -216,7 +216,7 @@ pub fn row<R>(ui: &mut Ui, label: &str, hint: Option<&str>, add: impl FnOnce(&mu
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.label(RichText::new(label).size(14.0));
             if let Some(h) = hint {
-                ui.label(RichText::new(h).size(11.5).color(theme::faint()));
+                ui.label(RichText::new(h).size(12.5).color(theme::faint()));
             }
         });
         let used = text.response.rect.height();

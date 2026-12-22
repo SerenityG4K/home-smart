@@ -178,6 +178,8 @@ pub struct App {
     confirm: Option<(String, String, Map<String, Value>)>,
     close_dialog: bool,
     allow_close: bool,
+    /// Taille du texte en vigueur (réglée dans les préférences, ou par Ctrl + et Ctrl −).
+    text_scale: f32,
     alerts_seen: u64,
     /// Dernière alerte déjà montrée en notification.
     toasted: u64,
@@ -242,7 +244,7 @@ fn nav_item(ui: &mut Ui, icon: Icon, label: &str, active: bool, badge: Option<(u
     if let Some((n, fill)) = badge {
         let text = if n > 99 { "99+".to_string() } else { n.to_string() };
         let ink = theme::ink_on(fill);
-        let g = p.layout_no_wrap(text, theme::bold(10.5), ink);
+        let g = p.layout_no_wrap(text, theme::bold(11.5), ink);
         let size = vec2((g.size().x + 10.0).max(18.0), 18.0);
         let c = if rail { pos2(rect.right() - 7.0, rect.top() + 9.0) } else { pos2(rect.right() - 12.0 - size.x / 2.0, rect.center().y) };
         let r = Rect::from_center_size(c, size);
@@ -259,6 +261,15 @@ fn nav_item(ui: &mut Ui, icon: Icon, label: &str, active: bool, badge: Option<(u
     }
 }
 
+/// « ⋯ » d'une tuile, qui ouvre le détail : toujours visible, plus marqué au survol (`k` de 0 à 1).
+/// `t` : tuile éteinte (0) ou allumée (1). Renvoie la zone à cliquer.
+fn tile_dots(p: &egui::Painter, tile: Rect, t: f32, k: f32, ink: Color32, ink2: Color32) -> Rect {
+    let dots = Rect::from_center_size(pos2(tile.right() - 26.0, tile.top() + 28.0), vec2(30.0, 30.0));
+    p.circle_filled(dots.center(), 15.0, theme::alpha(theme::mix(theme::raised_hi(), Color32::from_rgb(0xe2, 0xe5, 0xea), t), 0.9 * k));
+    icons::paint(p, dots.shrink(7.0), Icon::Dots, theme::mix(ink2, ink, k));
+    dots
+}
+
 /// Texte sur une ligne, coupé avec « … » s'il dépasse `width`.
 fn one_line(p: &egui::Painter, text: &str, font: egui::FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
@@ -269,6 +280,21 @@ fn one_line(p: &egui::Painter, text: &str, font: egui::FontId, color: Color32, w
 const VERSIONS: [&str; 6] = ["", "3.1", "3.2", "3.3", "3.4", "3.5"];
 const KINDS: [(&str, &str); 7] =
     [("", "Automatique"), ("light", "Lumière"), ("plug", "Prise"), ("switch", "Multiprise"), ("cover", "Volet"), ("vacuum", "Aspirateur robot"), ("generic", "Générique")];
+
+/// Phrase d'état de la maison : ce qui est allumé, puis les volets ouverts, comptés à part.
+fn state_sentence(on: usize, open_covers: usize) -> (String, String) {
+    let strong = match on {
+        0 => "Tout est éteint".to_string(),
+        1 => "1 appareil allumé".to_string(),
+        n => format!("{n} appareils allumés"),
+    };
+    let rest = match open_covers {
+        0 => String::new(),
+        1 => " · 1 volet ouvert".to_string(),
+        n => format!(" · {n} volets ouverts"),
+    };
+    (strong, rest)
+}
 
 fn plural(n: usize, word: &str) -> String {
     if n > 1 {
@@ -294,6 +320,9 @@ impl App {
         };
         theme::set_light(&cc.egui_ctx, light);
         theme::apply(&cc.egui_ctx);
+        // Taille du texte de ce poste (`HOMESMART_TEXT=1.3` : essai, sans la garder).
+        let text_scale = theme::text_scale(std::env::var("HOMESMART_TEXT").ok().and_then(|s| s.parse().ok()).unwrap_or(hub.profile().text_scale));
+        cc.egui_ctx.set_zoom_factor(text_scale);
         let ctx = cc.egui_ctx.clone();
 
         // Chaque changement d'état redessine la fenêtre : dans les 100 ms si elle a le focus,
@@ -374,6 +403,7 @@ impl App {
             confirm: None,
             close_dialog: false,
             allow_close: false,
+            text_scale,
             alerts_seen: 0,
             toasted: 0,
             countdown_custom: (1, 0),
@@ -503,6 +533,18 @@ impl App {
         }
     }
 
+    /// La taille du texte vient de changer (préférences, ou Ctrl + et Ctrl −) : gardée pour ce poste.
+    fn text_scale_tick(&mut self, ctx: &egui::Context) {
+        let z = theme::text_scale(ctx.zoom_factor());
+        if (z - self.text_scale).abs() > 0.001 {
+            self.text_scale = z;
+            self.hub.set_text_scale(z);
+            // Les fenêtres ouvertes se remesurent : leur taille retenue valait pour l'ancienne échelle.
+            ctx.memory_mut(|m| m.reset_areas());
+        }
+    }
+
+    /// Allumé, ou ouvert pour un volet (voir `state_sentence` : un volet n'est jamais « allumé »).
     fn is_on(&self, d: &DeviceView, kind: &Kind) -> bool {
         match kind {
             Kind::Switch { gangs } => gangs.iter().any(|g| self.flag(d, g).unwrap_or(false)),
@@ -610,6 +652,7 @@ impl App {
             ui.painter().rect_filled(r, CornerRadius::same(10), theme::accent());
             icons::paint(ui.painter(), r.shrink(7.0), Icon::House, theme::on_accent());
             if !rail {
+                ui.spacing_mut().item_spacing.x = 5.0;
                 ui.label(RichText::new("HomeSmart").font(theme::bold(16.0)));
                 if self.demo {
                     widgets::pill(ui, "DÉMO", theme::bg(), theme::violet());
@@ -665,10 +708,11 @@ impl App {
     fn armed_banner(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-            icons::paint(ui.painter(), r, Icon::Shield, Color32::WHITE);
-            ui.label(RichText::new("Mode absence activé : toute personne vue déclenche une alerte").strong().color(Color32::WHITE));
+            let ink = theme::ink_on(theme::crit());
+            icons::paint(ui.painter(), r, Icon::Shield, ink);
+            ui.label(RichText::new("Mode absence activé : toute personne vue déclenche une alerte").strong().color(ink));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let b = egui::Button::new(RichText::new("Désactiver").strong().color(theme::crit())).fill(Color32::WHITE).corner_radius(CornerRadius::same(10));
+                let b = egui::Button::new(RichText::new("Désactiver").strong().color(theme::crit())).fill(ink).corner_radius(CornerRadius::same(10));
                 if ui.add(b).clicked() {
                     self.hub.set_vision_armed(false, homesmart::hub::Source::User);
                 }
@@ -690,16 +734,19 @@ impl App {
             }
         });
         if !devices.is_empty() || !vacs.is_empty() {
-            let on = devices.iter().filter(|d| d.online && self.is_on(d, &Self::kind_of_view(d))).count();
+            let (mut on, mut open) = (0, 0);
+            for d in devices.iter().filter(|d| d.online) {
+                let kind = Self::kind_of_view(d);
+                match self.is_on(d, &kind) {
+                    true if kind == Kind::Cover => open += 1,
+                    true => on += 1,
+                    false => {}
+                }
+            }
             let offline = devices.iter().filter(|d| !d.online).count() + vacs.iter().filter(|v| !v.online && v.family != homesmart::vacuum::Family::Tuya).count();
             let power: f64 = devices.iter().filter(|d| d.online).filter_map(|d| kinds::power_w(&d.dps, &d.schema)).sum();
             let metering = devices.iter().any(|d| kinds::power_w(&d.dps, &d.schema).is_some());
-            let strong = match on {
-                0 => "Tout est éteint".to_string(),
-                1 => "1 appareil allumé".to_string(),
-                n => format!("{n} appareils allumés"),
-            };
-            let mut rest = String::new();
+            let (strong, mut rest) = state_sentence(on, open);
             if metering {
                 rest += &format!(" · {} en ce moment", widgets::watts(power));
             }
@@ -806,7 +853,12 @@ impl App {
 
     /// Ouvre l'ajout d'un appareil et demande aux appareils du Wi-Fi de s'annoncer.
     fn open_add(&mut self) {
-        self.add = Some(AddForm::default());
+        self.open_add_for(AddForm::default());
+    }
+
+    /// Comme `open_add`, avec un appareil déjà choisi (« Ajouter » dans Activité).
+    fn open_add_for(&mut self, form: AddForm) {
+        self.add = Some(form);
         if self.scan_until.is_none() {
             self.hub.trigger_scan();
             self.scan_until = Some(Instant::now() + Duration::from_secs(4));
@@ -874,7 +926,7 @@ impl App {
             if t > 0.01 {
                 fx::shadow(p, rect, 22, -0.2 + 0.4 * h);
             }
-            let off = theme::mix(theme::tile_off(), theme::raised(), 0.7 * h);
+            let off = theme::tile_hover(h);
             p.rect_filled(rect, CornerRadius::same(22), theme::mix(off, theme::tile_on(), t));
         } else {
             p.rect_stroke(rect, CornerRadius::same(22), Stroke::new(1.5, theme::line()), StrokeKind::Inside);
@@ -891,7 +943,7 @@ impl App {
         }
         // Pastille de l'icône.
         let disc = Rect::from_min_size(rect.min + vec2(16.0, 16.0), vec2(42.0, 42.0));
-        let disc_off = if light { Color32::from_rgb(0xdf, 0xe3, 0xe8) } else { theme::raised() };
+        let disc_off = if light { Color32::from_rgb(0xd0, 0xd7, 0xdf) } else { theme::raised() };
         let faded = if d.online { 1.0 } else { 0.5 };
         p.circle_filled(disc.center(), 21.0, theme::alpha(theme::mix(disc_off, theme::sun(), t), faded));
         icons::paint(p, disc.shrink(10.5), Icon::from(&kind), theme::alpha(theme::mix(theme::muted(), theme::ink_on(theme::sun()), t), faded));
@@ -913,13 +965,7 @@ impl App {
         let st = one_line(p, &state, egui::FontId::proportional(13.0), state_color, w - 32.0);
         p.galley(pos2(rect.left() + 16.0, rect.bottom() - 16.0 - st.size().y - 2.0 - name.size().y), name, ink);
         p.galley(pos2(rect.left() + 16.0, rect.bottom() - 16.0 - st.size().y), st, state_color);
-        // « ⋯ » au survol : ouvre le détail.
-        let dots = Rect::from_center_size(pos2(rect.right() - 26.0, rect.top() + 28.0), vec2(30.0, 30.0));
-        if h > 0.01 || selected {
-            let k = if selected { 1.0 } else { h };
-            p.circle_filled(dots.center(), 15.0, theme::alpha(theme::mix(theme::raised_hi(), Color32::from_rgb(0xe2, 0xe5, 0xea), t), 0.9 * k));
-            icons::paint(p, dots.shrink(7.0), Icon::Dots, theme::alpha(ink, k));
-        }
+        let dots = tile_dots(p, rect, t, if selected { 1.0 } else { h }, ink, ink2);
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
@@ -1139,7 +1185,7 @@ impl App {
         let mut pct = ((raw - lo) / (hi - lo) * 100.0).clamp(min_pct, 100.0);
         ui.label(RichText::new(label).size(14.0));
         if let Some(h) = hint {
-            ui.label(RichText::new(h).size(11.0).color(theme::faint()));
+            ui.label(RichText::new(h).size(12.0).color(theme::faint()));
         }
         ui.spacing_mut().slider_width = ui.available_width() - 70.0;
         let r = ui.add(egui::Slider::new(&mut pct, min_pct..=100.0).suffix(" %").integer().trailing_fill(true));
@@ -1180,7 +1226,7 @@ impl App {
                 let s = if v2 { kinds::encode_colour_v2(c) } else { kinds::encode_colour_v1(c) };
                 self.set(&d.id, c_dp, json!(s));
             }
-            ui.label(RichText::new("La luminosité de la couleur se règle avec la valeur (curseur du bas).").size(11.0).color(theme::faint()));
+            ui.label(RichText::new("La luminosité de la couleur se règle avec la valeur (curseur du bas).").size(12.0).color(theme::faint()));
         } else {
             self.percent_slider(ui, d, b_dp, "Luminosité", None, lo, hi, 1.0);
             if d.dps.contains_key(t_dp) {
@@ -1325,7 +1371,7 @@ impl App {
                     ui.label(RichText::new("—").color(theme::faint()));
                 }
                 other => {
-                    ui.label(RichText::new(other.to_string()).monospace().size(12.0));
+                    ui.label(RichText::new(other.to_string()).monospace().size(12.5));
                 }
             });
         }
@@ -1404,7 +1450,7 @@ impl App {
             });
             ui.end_row();
             ui.label(RichText::new("Identifiant").color(theme::muted()));
-            ui.label(RichText::new(&d.id).monospace().size(12.0).color(theme::muted()));
+            ui.label(RichText::new(&d.id).monospace().size(12.5).color(theme::muted()));
             ui.end_row();
         });
         ui.add_space(8.0);
@@ -1504,10 +1550,12 @@ impl App {
             }
             for d in unknown.iter().take(5) {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&d.device.id).monospace().size(12.5));
+                    ui.label(RichText::new("Appareil Tuya").strong()).on_hover_text(format!("Identifiant : {}", d.device.id));
                     ui.label(RichText::new(&d.device.ip).size(12.5).color(theme::muted()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Choisir").clicked() {
+                        if f.id == d.device.id {
+                            ui.label(RichText::new("Choisi").strong().color(theme::accent()));
+                        } else if ui.small_button("Choisir").clicked() {
                             (f.id, f.ip, f.version) = (d.device.id.clone(), d.device.ip.clone(), d.device.version.clone());
                         }
                     });
@@ -1525,7 +1573,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut f.key).password(!f.show_key).hint_text("16 caractères").desired_width(w - 100.0));
                     let n = f.key.trim().len();
-                    ui.label(RichText::new(format!("{n}/16")).size(12.0).color(if n == 16 { theme::accent() } else { theme::faint() }));
+                    ui.label(RichText::new(format!("{n}/16")).size(12.5).color(if n == 16 { theme::accent() } else { theme::faint() }));
                     ui.checkbox(&mut f.show_key, "voir");
                 });
                 ui.end_row();
@@ -1918,6 +1966,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let started = Instant::now();
         let ctx = ui.ctx().clone();
+        self.text_scale_tick(&ctx);
         self.updates_tick();
         // Pas de session sur le serveur : écran de connexion, rien d'autre.
         if self.needs_login() {
@@ -2056,6 +2105,24 @@ fn os_notify(e: &homesmart::hub::Alert) {
             tracing::warn!("notification du système impossible : {err}");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::state_sentence;
+
+    /// Un volet ouvert n'est pas un appareil allumé.
+    #[test]
+    fn open_covers_are_counted_apart() {
+        let s = |on, open| {
+            let (a, b) = state_sentence(on, open);
+            a + &b
+        };
+        assert_eq!(s(0, 0), "Tout est éteint");
+        assert_eq!(s(0, 1), "Tout est éteint · 1 volet ouvert");
+        assert_eq!(s(1, 0), "1 appareil allumé");
+        assert_eq!(s(3, 2), "3 appareils allumés · 2 volets ouverts");
+    }
 }
 
 #[cfg(test)]

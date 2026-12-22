@@ -208,7 +208,7 @@ fn paint_zone(p: &Painter, img: Rect, pts: &[Point], name: &str, strong: bool) {
 
 /// Pastille de texte centrée sur `at`, gardée dans l'image.
 fn label(p: &Painter, img: Rect, at: Pos2, text: &str, bg: Color32, fg: Color32) {
-    let g = p.layout(text.to_string(), theme::bold(11.5), fg, (img.width() - 24.0).max(60.0));
+    let g = p.layout(text.to_string(), theme::bold(12.5), fg, (img.width() - 24.0).max(60.0));
     let r = Rect::from_center_size(at, g.size() + vec2(14.0, 8.0));
     let shift = vec2((img.left() - r.left()).max(0.0) + (img.right() - r.right()).min(0.0), (img.top() - r.top()).max(0.0) + (img.bottom() - r.bottom()).min(0.0));
     let r = r.translate(shift);
@@ -322,7 +322,7 @@ impl App {
                 if zones.is_empty() && !z.editing(&c.id) {
                     ui.label(
                         RichText::new("Dessine sur la vidéo les endroits à surveiller (porte, couloir, lit…) : entrées, sorties et présences prolongées iront au journal.")
-                            .size(12.0)
+                            .size(12.5)
                             .color(theme::muted()),
                     );
                 }
@@ -339,13 +339,13 @@ impl App {
                             if ui.small_button("Annuler").clicked() {
                                 z.edit = None;
                             } else if let Some(pb) = problem {
-                                ui.label(RichText::new(pb).size(11.5).color(theme::warn()));
+                                ui.label(RichText::new(pb).size(12.5).color(theme::warn()));
                             }
                         }
                         None => {
                             widgets::dot(ui, ZONE);
                             ui.label(RichText::new(&zone.name).size(13.0));
-                            ui.label(RichText::new(linger_label(zone.linger_secs)).size(11.5).color(theme::faint()));
+                            ui.label(RichText::new(linger_label(zone.linger_secs)).size(12.5).color(theme::faint()));
                             if ui.small_button("Renommer").on_hover_text("Nom et délai de présence prolongée").clicked() {
                                 z.edit = Some((c.id.clone(), zone.name.clone(), zone.name.clone(), zone.linger_secs));
                             }
@@ -368,12 +368,12 @@ impl App {
                         ui.label(RichText::new(format!("Nouvelle zone : {n} point{}", if n > 1 { "s" } else { "" })).size(12.5));
                         ui.label(
                             RichText::new("Clique sur la vidéo pour poser les sommets. Double-clic, Entrée ou clic sur le premier point pour fermer ; Retour arrière retire le dernier point ; Échap annule.")
-                                .size(11.5)
+                                .size(12.5)
                                 .color(theme::faint()),
                         );
                         let problem = Polygon(d.points.clone()).problem();
                         if let Some(pb) = problem.filter(|_| n >= 3) {
-                            ui.label(RichText::new(format!("Zone impossible : {pb}.")).size(12.0).color(theme::warn()));
+                            ui.label(RichText::new(format!("Zone impossible : {pb}.")).size(12.5).color(theme::warn()));
                         }
                         ui.horizontal_wrapped(|ui| {
                             if ui.add_enabled(problem.is_none(), widgets::primary_button("Terminer", ZONE)).clicked() {
@@ -400,11 +400,11 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("Présence prolongée après").size(12.5).color(theme::muted()));
                             ui.add(egui::DragValue::new(&mut d.linger).range(0..=86_400).speed(2.0).suffix(" s"));
-                            ui.label(RichText::new("0 = jamais").size(11.5).color(theme::faint()));
+                            ui.label(RichText::new("0 = jamais").size(12.5).color(theme::faint()));
                         });
                         let problem = name_problem(&d.name, &zones, None);
                         if let Some(pb) = problem.filter(|_| !d.name.trim().is_empty()) {
-                            ui.label(RichText::new(pb).size(12.0).color(theme::warn()));
+                            ui.label(RichText::new(pb).size(12.5).color(theme::warn()));
                         }
                         ui.horizontal_wrapped(|ui| {
                             if ui.add_enabled(problem.is_none(), widgets::primary_button("Enregistrer", theme::accent())).clicked() {
@@ -428,7 +428,7 @@ impl App {
                     z.draft = None;
                 }
                 if !cv.enabled && !zones.is_empty() {
-                    ui.label(RichText::new("Les zones servent quand l'analyse de cette caméra est active.").size(11.5).color(theme::faint()));
+                    ui.label(RichText::new("Les zones servent quand l'analyse de cette caméra est active.").size(12.5).color(theme::faint()));
                 }
             });
         z.list_open = (header.openness > 0.0).then(|| c.id.clone());

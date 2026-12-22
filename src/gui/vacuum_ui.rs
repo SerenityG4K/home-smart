@@ -254,7 +254,7 @@ impl App {
             if t > 0.01 {
                 fx::shadow(p, rect, 22, -0.2 + 0.4 * h);
             }
-            let off = theme::mix(theme::tile_off(), theme::raised(), 0.7 * h);
+            let off = theme::tile_hover(h);
             p.rect_filled(rect, CornerRadius::same(22), theme::mix(off, theme::tile_on(), t));
         } else {
             p.rect_stroke(rect, CornerRadius::same(22), Stroke::new(1.5, theme::line()), StrokeKind::Inside);
@@ -267,11 +267,11 @@ impl App {
             p.rect_stroke(rect.expand(3.0), CornerRadius::same(25), Stroke::new(2.5, theme::accent()), StrokeKind::Outside);
         }
         let disc = Rect::from_min_size(rect.min + vec2(16.0, 16.0), vec2(42.0, 42.0));
-        let disc_off = if theme::is_light() { Color32::from_rgb(0xdf, 0xe3, 0xe8) } else { theme::raised() };
+        let disc_off = if theme::is_light() { Color32::from_rgb(0xd0, 0xd7, 0xdf) } else { theme::raised() };
         let faded = if v.online { 1.0 } else { 0.5 };
         p.circle_filled(disc.center(), 21.0, theme::alpha(theme::mix(disc_off, theme::sun(), t), faded));
         icons::paint(p, disc.shrink(10.5), Icon::Vacuum, theme::alpha(theme::mix(theme::muted(), theme::ink_on(theme::sun()), t), faded));
-        // Batterie : petite pile en haut à droite (sous le « ⋯ » du survol).
+        // Batterie : petite pile en haut à droite (sous le « ⋯ »).
         if let (true, Some(b)) = (v.online, v.status.battery) {
             let body = Rect::from_min_size(pos2(rect.right() - 44.0, rect.top() + 52.0), vec2(22.0, 11.0));
             let edge = theme::alpha(theme::mix(theme::muted(), theme::tile_ink_2(), t), 0.9);
@@ -297,12 +297,7 @@ impl App {
         let st = one_line(p, &state, egui::FontId::proportional(13.0), state_color, w - 32.0);
         p.galley(pos2(rect.left() + 16.0, rect.bottom() - 16.0 - st.size().y - 2.0 - name.size().y), name, ink);
         p.galley(pos2(rect.left() + 16.0, rect.bottom() - 16.0 - st.size().y), st, state_color);
-        let dots = Rect::from_center_size(pos2(rect.right() - 26.0, rect.top() + 28.0), vec2(30.0, 30.0));
-        if h > 0.01 || selected {
-            let k = if selected { 1.0 } else { h };
-            p.circle_filled(dots.center(), 15.0, theme::alpha(theme::mix(theme::raised_hi(), Color32::from_rgb(0xe2, 0xe5, 0xea), t), 0.9 * k));
-            icons::paint(p, dots.shrink(7.0), Icon::Dots, theme::alpha(ink, k));
-        }
+        let dots = super::tile_dots(p, rect, t, if selected { 1.0 } else { h }, ink, ink2);
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
@@ -841,7 +836,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.add(egui::TextEdit::singleline(&mut f.token).password(!f.show_secret).hint_text("32 caractères hexadécimaux").desired_width(w - 100.0));
                                 let n = f.token.trim().len();
-                                ui.label(RichText::new(format!("{n}/32")).size(12.0).color(if n == 32 { theme::accent() } else { theme::faint() }));
+                                ui.label(RichText::new(format!("{n}/32")).size(12.5).color(if n == 32 { theme::accent() } else { theme::faint() }));
                                 ui.checkbox(&mut f.show_secret, "voir");
                             });
                             ui.end_row();
@@ -891,7 +886,7 @@ impl App {
                             "Ces robots n'ont aucune commande locale : ils ne répondent qu'au cloud de Dreame. Pour les piloter ici sans compte, il faut installer Valetudo sur le robot. \
                              Le passage par le cloud Dreamehome n'est pas proposé : son accès imite l'application Dreame et peut cesser du jour au lendemain.",
                         )
-                        .size(12.0)
+                        .size(12.5)
                         .color(theme::muted()),
                     );
                 });

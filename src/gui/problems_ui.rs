@@ -118,7 +118,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(p.kind.title()).strong().color(color));
-                    ui.label(RichText::new(when(&p)).size(12.0).color(theme::faint()));
+                    ui.label(RichText::new(when(&p)).size(12.5).color(theme::faint()));
                     if p.kind.is_event() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.small_button("Compris").on_hover_text("Retirer des problèmes en cours (c'est inscrit au journal)").clicked() {
@@ -168,7 +168,7 @@ impl App {
                      les caméras sans image, l'analyse et l'écoute arrêtées, les erreurs des aspirateurs robots (brosse bloquée, bac plein, robot coincé…) \
                      et l'arrêt brutal de ce PC. Les problèmes graves déclenchent une notification du système (Préférences).",
                 )
-                .size(12.0)
+                .size(12.5)
                 .color(theme::faint()),
             );
         });
@@ -194,7 +194,7 @@ impl App {
                         ui.label(RichText::new(p.kind.title()).font(theme::bold(15.0)).color(color));
                     });
                     ui.label(RichText::new(&p.detail).size(13.0).color(theme::text()));
-                    ui.label(RichText::new(format!("{} · {}", when(p), p.kind.source().label())).size(12.0).color(theme::faint()));
+                    ui.label(RichText::new(format!("{} · {}", when(p), p.kind.source().label())).size(12.5).color(theme::faint()));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     if p.kind.is_event() && ui.button("Compris").on_hover_text("Retirer des problèmes en cours (c'est inscrit au journal)").clicked() {
@@ -238,7 +238,7 @@ impl App {
                     ui.label(RichText::new(&e.device_name).strong().color(if end { theme::muted() } else { theme::text() }));
                 }
                 ui.label(RichText::new(&e.message).color(if end { theme::muted() } else { theme::text() }));
-                ui.label(RichText::new(format!("· {}", e.source.label())).size(12.0).color(theme::faint()));
+                ui.label(RichText::new(format!("· {}", e.source.label())).size(12.5).color(theme::faint()));
             });
             let b = r.response.rect;
             ui.painter().line_segment([pos2(b.left(), b.bottom() + 3.0), pos2(b.right(), b.bottom() + 3.0)], Stroke::new(1.0, theme::line()));

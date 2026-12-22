@@ -163,7 +163,7 @@ impl App {
             };
             let st = &state.status;
             if let Some(e) = &s.error {
-                ui.label(RichText::new(format!("Dernière lecture ratée : {e}")).size(12.0).color(theme::warn()));
+                ui.label(RichText::new(format!("Dernière lecture ratée : {e}")).size(12.5).color(theme::warn()));
             }
             if !st.server.running {
                 let why = st.server.last_error.as_deref().unwrap_or("arrêté");
@@ -186,10 +186,10 @@ impl App {
             if st.pipeline.restarts > 0 {
                 sys.push(format!("{} relance(s) de l'encodage", st.pipeline.restarts));
             }
-            ui.label(RichText::new(sys.join(" · ")).size(12.0).color(theme::muted()));
+            ui.label(RichText::new(sys.join(" · ")).size(12.5).color(theme::muted()));
             let i = &state.info;
             let sensor = i.caps.sensor.as_deref().map(|s| format!(" · capteur {s}")).unwrap_or_default();
-            ui.label(RichText::new(format!("{}{sensor} · agent {}", i.board, i.version)).size(11.5).color(theme::faint()));
+            ui.label(RichText::new(format!("{}{sensor} · agent {}", i.board, i.version)).size(12.5).color(theme::faint()));
             ui.add_space(8.0);
 
             let caps = &i.caps;
@@ -221,7 +221,7 @@ impl App {
                         ui.add(egui::Slider::new(&mut edit.audio.gain_db, -20.0..=30.0).fixed_decimals(0).suffix(" dB"));
                     });
                 }
-                ui.label(RichText::new("Son en PCM 16 bits à 16 kHz : sans perte, au format de l'écoute IA.").size(11.5).color(theme::faint()));
+                ui.label(RichText::new("Son en PCM 16 bits à 16 kHz : sans perte, au format de l'écoute IA.").size(12.5).color(theme::faint()));
             } else {
                 ui.label(RichText::new("Aucun micro détecté sur la caméra (USB ou I²S).").size(12.5).color(theme::faint()));
             }
@@ -231,7 +231,7 @@ impl App {
 
             let invalid = edit.validate(caps).err();
             if let Some(e) = &invalid {
-                ui.label(RichText::new(e).size(12.0).color(theme::warn()));
+                ui.label(RichText::new(e).size(12.5).color(theme::warn()));
             }
             let changed = *edit != state.settings;
             ui.horizontal(|ui| {

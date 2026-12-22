@@ -104,7 +104,7 @@ class _JournalPageState extends State<JournalPage> {
           SizedBox(width: 44, child: Text('${two(e.at.hour)}:${two(e.at.minute)}', style: const TextStyle(color: Palette.muted, fontSize: 13, fontFeatures: [FontFeature.tabularFigures()]))),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(e.deviceName.isEmpty ? e.message : '${e.deviceName} — ${e.message}', style: const TextStyle(fontSize: 14)),
+              Text(e.deviceName.isEmpty ? e.shown : '${e.deviceName} — ${e.shown}', style: const TextStyle(fontSize: 14)),
               const SizedBox(height: 3),
               Text(e.who, style: const TextStyle(color: Palette.faint, fontSize: 12)),
             ]),

@@ -307,7 +307,7 @@ pub fn viewport(ui: &mut Ui, size: egui::Vec2, cam: &mut Camera, scene: &Scene) 
         rect.left_bottom() + vec2(14.0, -12.0),
         Align2::LEFT_BOTTOM,
         "Glisser pour tourner · molette pour zoomer",
-        FontId::proportional(11.0),
+        FontId::proportional(12.0),
         theme::faint(),
     );
     if hover.is_some() && !resp.dragged() {

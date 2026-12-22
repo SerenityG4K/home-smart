@@ -30,7 +30,8 @@ third-party service.
 - A simple interface that adapts to the window: navigation on the left (Maison (Home), Caméras (Cameras),
   Énergie (Energy), Problèmes (Problems), Activité (Activity), Programmes (Schedules)), collapsed to icons
   when the window is narrow; clicking a tile turns the device on or off, and its details open in a panel
-  laid over the screen; dark or light theme, in Préférences › Apparence (Preferences › Appearance).
+  laid over the screen; dark or light theme and three text sizes, in Préférences › Apparence
+  (Preferences › Appearance), or with Ctrl + and Ctrl −.
 
 ## Server and client
 
@@ -228,10 +229,10 @@ does the countdown, so HomeSmart can be closed.
 
 Time ranges ("on from 6:30 to 8:00 on weekdays", including ranges spanning midnight) or one-off actions
 ("turn off at 23:30"), day by day. The **Programmes** (Schedules) section shows the typical week of all
-devices; clicking a block edits it. Schedules are run by HomeSmart: it must
-stay open (even minimized). Turn on **Préférences › Lancer à l'ouverture de session** (Preferences › Launch at login)
-so that it starts on its own, minimized. When you close it, HomeSmart offers to minimize itself if schedules or
-safeguards are active. After the PC has been asleep, missed triggers are not
+devices, with their names; clicking a block edits it. Schedules and safeguards are run by the server:
+the app can be closed. If the server runs on your PC, leave the PC on, and turn on
+**Préférences › Lancer à l'ouverture de session** (Preferences › Launch at login) so that it comes back
+after a restart. After the server has been asleep, missed triggers are not
 caught up (no surprise late switch-on).
 
 ### Energy
@@ -244,7 +245,7 @@ new value every 2 s. To check a plug's rate:
 For each energy-monitoring plug: instantaneous power, kWh for today, this month and last month,
 estimated cost, today's power curve (in 5-min slots) and consumption over the last 14
 days. The **Énergie** (Energy) view adds up all devices over 30 days. The price per kWh is set in the
-preferences. Readings are integrated by HomeSmart while it is open; the history is
+preferences. Readings are taken by the server, whether the app is open or not; the history is
 kept for about 13 months in `energy.json`, next to the configuration.
 
 ### Log (« Activité » (Activity) section)

@@ -4,7 +4,7 @@ use super::theme;
 use super::widgets::fr;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, Sense, Shape, Stroke, Ui};
 
-const AXIS_FONT: f32 = 10.5;
+const AXIS_FONT: f32 = 11.5;
 
 /// Maximum « rond » de l'axe et nombre de graduations (pas de 1, 2 ou 5 × 10ⁿ).
 pub fn nice_axis(v: f64) -> (f64, usize) {

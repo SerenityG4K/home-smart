@@ -216,7 +216,7 @@ impl App {
         ui.add_space(10.0);
         ui.label(
             RichText::new("Premier démarrage du serveur : identifiant admin, mot de passe admin. Change-les dès la connexion (page Sécurité).")
-                .size(11.5)
+                .size(12.5)
                 .color(theme::faint()),
         );
     }
@@ -273,7 +273,7 @@ impl App {
         );
         ui.add_space(10.0);
         let mono = |ui: &mut Ui, label: &str, fp: &str, color: Color32| {
-            ui.label(RichText::new(label).size(12.0).color(theme::faint()));
+            ui.label(RichText::new(label).size(12.5).color(theme::faint()));
             ui.label(RichText::new(grouped(fp)).monospace().size(12.5).color(color));
         };
         if let Some(e) = expected {
@@ -531,14 +531,14 @@ impl App {
                         ScrollArea::vertical().id_salt("conns").max_height(340.0).show(ui, |ui| {
                             for r in &list {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(r.at.format("%d/%m %H:%M:%S").to_string()).monospace().size(12.0).color(theme::faint()));
+                                    ui.label(RichText::new(r.at.format("%d/%m %H:%M:%S").to_string()).monospace().size(12.5).color(theme::faint()));
                                     let color = if r.event.is_failure() { theme::crit() } else { theme::text() };
                                     ui.label(RichText::new(r.event.label()).strong().color(color));
                                     if !r.user.is_empty() {
                                         ui.label(RichText::new(&r.user).color(theme::text()));
                                     }
                                     let via = if r.via.is_empty() { String::new() } else { format!(" via {}", r.via) };
-                                    ui.label(RichText::new(format!("{}{via}", r.ip)).monospace().size(12.0).color(theme::muted()));
+                                    ui.label(RichText::new(format!("{}{via}", r.ip)).monospace().size(12.5).color(theme::muted()));
                                     if !r.client.is_empty() {
                                         ui.label(RichText::new(&r.client).size(12.5).color(theme::muted()));
                                     }
@@ -587,7 +587,7 @@ impl App {
                             });
                             ui.end_row();
                             ui.label("");
-                            ui.label(RichText::new(grouped(&i.fingerprint)).monospace().size(12.0).color(theme::muted()));
+                            ui.label(RichText::new(grouped(&i.fingerprint)).monospace().size(12.5).color(theme::muted()));
                             ui.end_row();
                             ui.label("Secrets au repos");
                             ui.label(RichText::new(&i.at_rest).size(12.5));
@@ -602,8 +602,8 @@ impl App {
                             }
                         });
                         egui::CollapsingHeader::new(RichText::new("Fichiers du serveur").size(13.0).color(theme::muted())).id_salt("srv-files").show(ui, |ui| {
-                            ui.label(RichText::new(format!("Réglages : {}", i.settings_file)).size(12.0).color(theme::faint()));
-                            ui.label(RichText::new(format!("Journal des connexions : {}", i.connections_log)).size(12.0).color(theme::faint()));
+                            ui.label(RichText::new(format!("Réglages : {}", i.settings_file)).size(12.5).color(theme::faint()));
+                            ui.label(RichText::new(format!("Journal des connexions : {}", i.connections_log)).size(12.5).color(theme::faint()));
                         });
                         ui.add_space(8.0);
                         actions(ui, |ui| {

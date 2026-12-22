@@ -29,7 +29,7 @@ cloud, pas de service tiers.
 - Interface simple et adaptée à la fenêtre : navigation à gauche (Maison, Caméras, Énergie,
   Problèmes, Activité, Programmes), repliée en icônes quand la fenêtre est étroite ; un clic sur une tuile
   allume ou éteint, le détail s'ouvre dans un panneau posé par-dessus l'écran ; thème sombre ou
-  clair (Préférences › Apparence).
+  clair, et trois tailles de texte (Préférences › Apparence, ou Ctrl + et Ctrl −).
 
 ## Serveur et client
 
@@ -229,11 +229,11 @@ HomeSmart peut être fermé.
 
 Plages (« allumé de 6 h 30 à 8 h en semaine », y compris à cheval sur minuit) ou actions ponctuelles
 (« éteindre à 23 h 30 »), jour par jour. La rubrique **Programmes** montre la semaine type de tous les
-appareils ; un clic sur un bloc le modifie. Les programmes sont exécutés par HomeSmart : il doit
-rester ouvert (même réduit). Active **Préférences › Lancer à l'ouverture de session** pour qu'il
-démarre tout seul, réduit. À la fermeture, HomeSmart propose de se réduire si des programmes ou
-des garde-fous sont actifs. Après une mise en veille du PC, les déclenchements manqués ne sont pas
-rattrapés (pas d'allumage surprise en retard).
+appareils, avec leur nom ; un clic sur un bloc le modifie. Les programmes et les garde-fous sont
+exécutés par le serveur : l'application peut être fermée. Si le serveur tourne sur ton PC, laisse le
+PC allumé, et active **Préférences › Lancer à l'ouverture de session** pour qu'il reparte après un
+redémarrage. Après une mise en veille du serveur, les déclenchements manqués ne sont pas rattrapés
+(pas d'allumage surprise en retard).
 
 ### Énergie
 
@@ -245,7 +245,7 @@ nouvelle valeur toutes les 2 s. Pour vérifier le rythme d'une prise :
 Pour chaque prise à mesure : puissance instantanée, kWh du jour, du mois et du mois précédent,
 coût estimé, courbe de puissance du jour (par tranches de 5 min) et consommation des 14 derniers
 jours. La vue **Énergie** cumule tous les appareils sur 30 jours. Le prix du kWh se règle dans les
-préférences. Les mesures sont intégrées par HomeSmart pendant qu'il est ouvert ; l'historique est
+préférences. Les mesures sont relevées par le serveur, application ouverte ou non ; l'historique est
 gardé environ 13 mois dans `energy.json`, à côté de la configuration.
 
 ### Journal (rubrique « Activité »)

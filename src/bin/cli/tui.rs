@@ -479,6 +479,8 @@ impl Tui {
                 } else if kind == Kind::Vacuum {
                     // Un robot ne s'allume pas : il nettoie ou attend.
                     if is_on(d, &kind) { ("● en marche", GREEN) } else { ("○ à l'arrêt", WEAK) }
+                } else if kind == Kind::Cover {
+                    if is_on(d, &kind) { ("● ouvert", GREEN) } else { ("○ fermé", WEAK) }
                 } else if is_on(d, &kind) {
                     ("● allumé", GREEN)
                 } else {
@@ -818,7 +820,12 @@ fn device_detail(d: &DeviceView) -> Vec<Line<'static>> {
         format!("hors ligne{}", d.error.as_deref().map(|e| format!(" ({e})")).unwrap_or_default())
     };
     out.push(Line::from(vec![k("Connexion"), Span::styled(conn, Style::new().fg(if d.online { GREEN } else { RED }))]));
-    out.push(Line::from(vec![k("État"), v(if is_on(d, &kind) { "allumé".into() } else { "éteint".into() })]));
+    out.push(Line::from(vec![k("État"), v(match (kind == Kind::Cover, is_on(d, &kind)) {
+        (true, true) => "ouvert".into(),
+        (true, false) => "fermé".into(),
+        (false, true) => "allumé".into(),
+        (false, false) => "éteint".into(),
+    })]));
     if let Some(s) = d.countdown_left.filter(|s| *s > 0) {
         out.push(Line::from(vec![k("Minuterie"), v(format!("bascule dans {}", kinds::fmt_secs(s)))]));
     }

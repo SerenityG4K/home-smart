@@ -58,7 +58,7 @@ fn badge(p: &PersonView) -> (Color32, String) {
 fn presence_bars(ui: &mut Ui, day: &[f32; 24], total: f32) {
     ui.horizontal(|ui| {
         let text = if total < 0.05 { "aucune".to_string() } else { homesmart::vision::presence::fmt_minutes(total) };
-        ui.label(RichText::new(format!("Présence aujourd'hui : {text}")).size(11.5).color(theme::muted()));
+        ui.label(RichText::new(format!("Présence aujourd'hui : {text}")).size(12.5).color(theme::muted()));
     });
     let width = ui.available_width().min(340.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 30.0), egui::Sense::hover());
@@ -76,7 +76,7 @@ fn presence_bars(ui: &mut Ui, day: &[f32; 24], total: f32) {
         }
     }
     for h in [0usize, 6, 12, 18] {
-        p.text(pos2(rect.left() + w * h as f32, rect.bottom()), egui::Align2::LEFT_BOTTOM, format!("{h} h"), egui::FontId::proportional(9.0), theme::faint());
+        p.text(pos2(rect.left() + w * h as f32, rect.bottom()), egui::Align2::LEFT_BOTTOM, format!("{h} h"), egui::FontId::proportional(10.5), theme::faint());
     }
     if let Some(pos) = resp.hover_pos() {
         let h = (((pos.x - rect.left()) / w).floor() as usize).min(23);
@@ -93,7 +93,7 @@ fn pick(ui: &mut Ui, icon: Icon, label: &str, hint: &str, on: &mut bool) {
     p.rect_filled(rect, CornerRadius::same(14), theme::mix(theme::raised(), theme::raised_hi(), 0.5 * h));
     icons::paint(p, Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(18.0, 18.0)), icon, theme::muted());
     p.text(pos2(rect.left() + 44.0, rect.center().y - 8.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.5), theme::text());
-    p.text(pos2(rect.left() + 44.0, rect.center().y + 9.0), egui::Align2::LEFT_CENTER, hint, egui::FontId::proportional(11.5), theme::faint());
+    p.text(pos2(rect.left() + 44.0, rect.center().y + 9.0), egui::Align2::LEFT_CENTER, hint, egui::FontId::proportional(12.5), theme::faint());
     let ck = pos2(rect.right() - 22.0, rect.center().y);
     if *on {
         p.circle_filled(ck, 11.0, theme::accent());
@@ -120,7 +120,7 @@ impl App {
         if let Some(b) = self.hub.camera_motion_region(&c.id) {
             let r = Rect::from_min_max(pos2(img.left() + b.x0 * img.width(), img.top() + b.y0 * img.height()), pos2(img.left() + b.x1 * img.width(), img.top() + b.y1 * img.height()));
             p.rect_stroke(r, CornerRadius::same(4), Stroke::new(2.0, theme::alpha(theme::warn(), 0.9)), StrokeKind::Outside);
-            let g = p.layout_no_wrap("Mouvement".to_string(), theme::bold(11.0), Color32::WHITE);
+            let g = p.layout_no_wrap("Mouvement".to_string(), theme::bold(12.0), Color32::WHITE);
             let pill = Rect::from_min_size(pos2(r.left(), (r.top() - g.size().y - 8.0).max(img.top().max(p.clip_rect().top()))), g.size() + vec2(12.0, 6.0));
             p.rect_filled(pill, CornerRadius::same(6), theme::alpha(theme::warn(), 0.85));
             p.galley(pill.min + vec2(6.0, 3.0), g, Color32::WHITE);
@@ -148,7 +148,7 @@ impl App {
                 let fr = Rect::from_min_max(at(f.bbox.x0, f.bbox.y0), at(f.bbox.x1, f.bbox.y1));
                 p.rect_stroke(fr, CornerRadius::same(3), Stroke::new(1.0, theme::alpha(Color32::WHITE, 0.8)), StrokeKind::Outside);
             }
-            let g = p.layout_no_wrap(label, theme::bold(11.5), Color32::WHITE);
+            let g = p.layout_no_wrap(label, theme::bold(12.5), Color32::WHITE);
             let pill = Rect::from_min_size(pos2(r.left(), (r.top() - g.size().y - 8.0).max(top)), g.size() + vec2(12.0, 6.0));
             p.rect_filled(pill, CornerRadius::same(6), theme::alpha(color, 0.85));
             p.galley(pill.min + vec2(6.0, 3.0), g, Color32::WHITE);
@@ -160,7 +160,7 @@ impl App {
             p.rect_stroke(r, CornerRadius::same(4), Stroke::new(2.0, color), StrokeKind::Outside);
             let mut label = o.kind.label().to_string();
             label[..1].make_ascii_uppercase();
-            let g = p.layout_no_wrap(label, theme::bold(11.0), Color32::WHITE);
+            let g = p.layout_no_wrap(label, theme::bold(12.0), Color32::WHITE);
             let pill = Rect::from_min_size(pos2(r.left(), (r.top() - g.size().y - 8.0).max(top)), g.size() + vec2(12.0, 6.0));
             p.rect_filled(pill, CornerRadius::same(6), theme::alpha(color, 0.85));
             p.galley(pill.min + vec2(6.0, 3.0), g, Color32::WHITE);
@@ -184,7 +184,7 @@ impl App {
         let name_of = |id: &str| targets.iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_else(|| id.to_string());
         ui.add_space(8.0);
         egui::CollapsingHeader::new(RichText::new(format!("Scénarios ({})", mine.len())).size(13.0)).id_salt(("scenarios", &c.id)).default_open(true).show(ui, |ui| {
-            ui.label(RichText::new("Ce que voit ou entend la caméra commande tes appareils (seulement pendant que l'analyse tourne).").size(11.5).color(theme::faint()));
+            ui.label(RichText::new("Ce que voit ou entend la caméra commande tes appareils (seulement pendant que l'analyse tourne).").size(12.5).color(theme::faint()));
             let (mut toggle, mut delete) = (None, None);
             for s in &mine {
                 ui.horizontal_wrapped(|ui| {
@@ -199,7 +199,7 @@ impl App {
                     }
                 });
                 if s.trigger.needs_listening() && !cv.sounds {
-                    ui.label(RichText::new("  ↳ active « Sons de la maison » pour ce déclencheur").size(11.0).color(theme::warn()));
+                    ui.label(RichText::new("  ↳ active « Sons de la maison » pour ce déclencheur").size(12.0).color(theme::warn()));
                 }
             }
             if let Some((id, on)) = toggle {
@@ -215,7 +215,7 @@ impl App {
             });
             if let Some(d) = risky {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("Suggestion : éteindre « {} » quand la pièce est vide depuis 30 min", d.name)).size(12.0).color(theme::accent()));
+                    ui.label(RichText::new(format!("Suggestion : éteindre « {} » quand la pièce est vide depuis 30 min", d.name)).size(12.5).color(theme::accent()));
                     if ui.small_button("Ajouter").clicked() {
                         let s = Scenario { id: 0, enabled: true, camera: c.id.clone(), trigger: Trigger::Absence { minutes: 30 }, device: d.id.clone(), action: Action::Off, during: None };
                         if let Err(e) = self.hub.add_scenario(s, Source::User) {
@@ -265,7 +265,7 @@ impl App {
                         ui.add_enabled(f.hours, egui::TextEdit::singleline(&mut f.end).desired_width(58.0));
                     });
                     if let Some(e) = &f.error {
-                        ui.label(RichText::new(e).size(12.0).color(theme::warn()));
+                        ui.label(RichText::new(e).size(12.5).color(theme::warn()));
                     }
                     let mut add = None;
                     ui.horizontal(|ui| {
@@ -310,10 +310,10 @@ impl App {
             ui.set_width(420.0);
             ui.label(RichText::new("Enregistrer un visage depuis une photo").size(18.0).strong());
             ui.add_space(4.0);
-            ui.label(RichText::new(path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()).size(12.0).color(theme::muted()));
+            ui.label(RichText::new(path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()).size(12.5).color(theme::muted()));
             ui.label(
                 RichText::new("Une photo nette, de face, d'une seule personne. Seule l'empreinte du visage est gardée (chiffrée), pas la photo.")
-                    .size(12.0)
+                    .size(12.5)
                     .color(theme::faint()),
             );
             ui.add_space(8.0);
@@ -326,7 +326,7 @@ impl App {
                 }
             });
             if let Some(e) = &error {
-                ui.label(RichText::new(e).size(12.0).color(theme::warn()));
+                ui.label(RichText::new(e).size(12.5).color(theme::warn()));
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -372,11 +372,11 @@ impl App {
         let mb = homesmart::hub::listen_missing_mb(cv);
         if mb > 0.0 {
             egui::Frame::new().fill(theme::surface()).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                ui.label(RichText::new(format!("Modèles de l'écoute à installer ({mb:.0} Mo, licences libres, sources officielles, empreintes vérifiées).")).size(12.0));
+                ui.label(RichText::new(format!("Modèles de l'écoute à installer ({mb:.0} Mo, licences libres, sources officielles, empreintes vérifiées).")).size(12.5));
                 if status.install.running {
                     ui.horizontal_wrapped(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new(&status.install.step).size(12.0).color(theme::muted()));
+                        ui.label(RichText::new(&status.install.step).size(12.5).color(theme::muted()));
                     });
                     ui.ctx().request_repaint_after(Duration::from_millis(300));
                 } else if ui.add(widgets::primary_button("Installer", theme::accent())).clicked() {
@@ -384,42 +384,42 @@ impl App {
                     self.cams.vision.status = None;
                 }
                 if let Some(e) = &status.install.error {
-                    ui.label(RichText::new(e).size(12.0).color(theme::warn()));
+                    ui.label(RichText::new(e).size(12.5).color(theme::warn()));
                 }
             });
         }
         if let Some(l) = self.hub.camera_listening(&c.id) {
             if let Some(e) = &l.error {
-                ui.label(RichText::new(format!("Écoute : {e}")).size(11.5).color(theme::warn()));
+                ui.label(RichText::new(format!("Écoute : {e}")).size(12.5).color(theme::warn()));
             } else if l.running {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Écoute active").size(11.5).color(theme::accent()));
+                    ui.label(RichText::new("Écoute active").size(12.5).color(theme::accent()));
                     if let Some(db) = l.level {
                         // Niveau du micro : −70 dB (silence) à −10 dB (fort).
                         let (r, _) = ui.allocate_exact_size(vec2(80.0, 6.0), egui::Sense::hover());
                         let k = ((db + 70.0) / 60.0).clamp(0.0, 1.0);
                         ui.painter().rect_filled(r, CornerRadius::same(3), theme::alpha(theme::muted(), 0.25));
                         ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * k, r.height())), CornerRadius::same(3), theme::accent());
-                        ui.label(RichText::new(format!("{db:.0} dB")).size(11.0).color(theme::faint()));
+                        ui.label(RichText::new(format!("{db:.0} dB")).size(12.0).color(theme::faint()));
                     }
                 });
                 ui.ctx().request_repaint_after(Duration::from_millis(300));
             } else {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Écoute : chargement…").size(11.5).color(theme::muted()));
+                    ui.label(RichText::new("Écoute : chargement…").size(12.5).color(theme::muted()));
                 });
                 ui.ctx().request_repaint_after(Duration::from_millis(300));
             }
             for (at, what) in l.heard.iter().filter(|(at, _)| at.elapsed() < Duration::from_secs(180)).take(3) {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("il y a {} s", at.elapsed().as_secs())).size(11.0).color(theme::faint()));
-                    ui.label(RichText::new(what).size(12.0));
+                    ui.label(RichText::new(format!("il y a {} s", at.elapsed().as_secs())).size(12.0).color(theme::faint()));
+                    ui.label(RichText::new(what).size(12.5));
                 });
             }
         }
         if cv.sounds || cv.speech {
-            ui.label(RichText::new("Le son n'est jamais enregistré : il est analysé en mémoire puis oublié. Seuls les sons reconnus (et le texte, si la transcription est activée) vont au journal.").size(11.0).color(theme::faint()));
+            ui.label(RichText::new("Le son n'est jamais enregistré : il est analysé en mémoire puis oublié. Seuls les sons reconnus (et le texte, si la transcription est activée) vont au journal.").size(12.0).color(theme::faint()));
         }
     }
 
@@ -489,7 +489,7 @@ impl App {
             if status.install.running {
                 ui.horizontal_wrapped(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new(&status.install.step).size(12.0).color(theme::muted()));
+                    ui.label(RichText::new(&status.install.step).size(12.5).color(theme::muted()));
                 });
                 ui.ctx().request_repaint_after(Duration::from_millis(300));
             } else if ui.add(widgets::primary_button("Installer les modèles", theme::accent())).clicked() {
@@ -497,7 +497,7 @@ impl App {
                 self.cams.vision.status = None;
             }
             if let Some(e) = &status.install.error {
-                ui.label(RichText::new(e).size(12.0).color(theme::warn()));
+                ui.label(RichText::new(e).size(12.5).color(theme::warn()));
             }
         }
         if cv.enabled {
@@ -521,7 +521,7 @@ impl App {
             page = Some(2);
         }
         ui.add_space(8.0);
-        ui.label(RichText::new("Tout est calculé sur ce PC : aucune image ne sort.").size(11.5).color(theme::faint()));
+        ui.label(RichText::new("Tout est calculé sur ce PC : aucune image ne sort.").size(12.5).color(theme::faint()));
         page
     }
 
@@ -548,7 +548,7 @@ impl App {
                 if status.install.running {
                     ui.horizontal_wrapped(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new(&status.install.step).size(12.0).color(theme::muted()));
+                        ui.label(RichText::new(&status.install.step).size(12.5).color(theme::muted()));
                     });
                     ui.ctx().request_repaint_after(Duration::from_millis(300));
                 } else if ui.add(widgets::primary_button("Installer les modèles", theme::accent())).clicked() {
@@ -556,7 +556,7 @@ impl App {
                     self.cams.vision.status = None;
                 }
                 if let Some(e) = &status.install.error {
-                    ui.label(RichText::new(e).size(12.0).color(theme::warn()));
+                    ui.label(RichText::new(e).size(12.5).color(theme::warn()));
                 }
             });
             ui.add_space(8.0);
@@ -584,7 +584,7 @@ impl App {
                     if a.starting {
                         ui.spinner();
                     }
-                    ui.label(RichText::new(text).size(11.5).color(color));
+                    ui.label(RichText::new(text).size(12.5).color(color));
                 });
                 if a.starting {
                     ui.ctx().request_repaint_after(Duration::from_millis(300));
@@ -596,11 +596,11 @@ impl App {
                     presence_bars(ui, &day, total);
                 }
                 if a.objects_missing {
-                    ui.label(RichText::new("Animaux et véhicules : leur modèle n'est pas encore installé (bouton ci-dessus).").size(11.5).color(theme::warn()));
+                    ui.label(RichText::new("Animaux et véhicules : leur modèle n'est pas encore installé (bouton ci-dessus).").size(12.5).color(theme::warn()));
                 }
             }
             None if !cv.enabled => {
-                ui.label(RichText::new("Désactivée : l'image n'est pas analysée. Tout se calcule sur ce PC, rien ne part sur Internet.").size(11.5).color(theme::faint()));
+                ui.label(RichText::new("Désactivée : l'image n'est pas analysée. Tout se calcule sur ce PC, rien ne part sur Internet.").size(12.5).color(theme::faint()));
             }
             None => {}
         }
@@ -608,7 +608,7 @@ impl App {
         // Personnes et animaux en vue, avec « Enregistrer ce visage ».
         if let Some(a) = analysis.filter(|a| a.running && (!a.persons.is_empty() || !a.objects.is_empty())) {
             ui.add_space(8.0);
-            ui.label(RichText::new("En vue maintenant").size(12.0).color(theme::faint()));
+            ui.label(RichText::new("En vue maintenant").size(12.5).color(theme::faint()));
             for o in &a.objects {
                 ui.horizontal_wrapped(|ui| {
                     widgets::dot(ui, if o.kind.is_animal() { theme::violet() } else { theme::muted() });
@@ -653,7 +653,7 @@ impl App {
                     save_enroll = Some((String::new(), 0, String::new()));
                 }
             });
-            ui.label(RichText::new("Enregistre plusieurs vues (face, profil, lunettes) : la reconnaissance n'en sera que meilleure.").size(11.0).color(theme::faint()));
+            ui.label(RichText::new("Enregistre plusieurs vues (face, profil, lunettes) : la reconnaissance n'en sera que meilleure.").size(12.0).color(theme::faint()));
         }
         if let Some((cam, track, name)) = save_enroll {
             if !cam.is_empty() {
@@ -677,8 +677,8 @@ impl App {
                         Level::Info => theme::text(),
                     };
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(at.format("%H:%M:%S").to_string()).size(11.5).color(theme::faint()));
-                        ui.label(RichText::new(msg).size(12.0).color(color));
+                        ui.label(RichText::new(at.format("%H:%M:%S").to_string()).size(12.5).color(theme::faint()));
+                        ui.label(RichText::new(msg).size(12.5).color(color));
                     });
                 }
             });
@@ -746,7 +746,7 @@ impl App {
                             }
                         }
                     });
-                    ui.label(RichText::new("alerte si une personne ne bouge plus du tout pendant ce temps").size(11.0).color(theme::faint()));
+                    ui.label(RichText::new("alerte si une personne ne bouge plus du tout pendant ce temps").size(12.0).color(theme::faint()));
                 });
             egui::CollapsingHeader::new(RichText::new("Réactions").size(13.0)).id_salt(("vision-react", &c.id)).default_open(true).show(ui, |ui| {
                 if c.ptz == Some(true) {
@@ -766,7 +766,7 @@ impl App {
                         cv.snapshots = !cv.snapshots;
                     }
                 });
-                ui.label(RichText::new("Chaque événement va au journal (onglet Alertes) ; les plus graves s'affichent aussi en notification.").size(11.0).color(theme::faint()));
+                ui.label(RichText::new("Chaque événement va au journal (onglet Alertes) ; les plus graves s'affichent aussi en notification.").size(12.0).color(theme::faint()));
             });
             let listening = [cv.sounds, cv.speech].iter().filter(|x| **x).count();
             let state = if listening == 0 { "coupée".to_string() } else { format!("{listening} sur 2") };
@@ -785,7 +785,7 @@ impl App {
                         cv.hd = i == 1;
                     }
                 });
-                ui.label(RichText::new("HD : visages reconnus de plus loin, mais plus de calcul (et FFmpeg pour le H.265).").size(11.0).color(theme::faint()));
+                ui.label(RichText::new("HD : visages reconnus de plus loin, mais plus de calcul (et FFmpeg pour le H.265).").size(12.0).color(theme::faint()));
                 ui.add_space(4.0);
                 ui.label(RichText::new("Analyses par seconde").size(12.5).color(theme::muted()));
                 ui.horizontal_wrapped(|ui| {
@@ -799,7 +799,7 @@ impl App {
                         }
                     }
                 });
-                ui.label(RichText::new("8 conseillé : davantage suit mieux les gestes, mais demande plus de calcul.").size(11.0).color(theme::faint()));
+                ui.label(RichText::new("8 conseillé : davantage suit mieux les gestes, mais demande plus de calcul.").size(12.0).color(theme::faint()));
                 ui.add_space(6.0);
             }
             ui.horizontal_wrapped(|ui| {
@@ -826,7 +826,7 @@ impl App {
             })
             .response
             .on_hover_text("Élevée : modèle plus gros (RTMO-m, 83 Mo à télécharger), plus juste surtout de nuit — mesuré : 29 % de fausses personnes en moins, chutes de nuit mieux vues. Deux fois plus de calcul sur le processeur (≈ 70 ms par image), presque rien sur la carte graphique.");
-            ui.label(RichText::new("Calcul et précision valent pour toutes les caméras. « Élevée » est plus juste de nuit (83 Mo à télécharger).").size(11.0).color(theme::faint()));
+            ui.label(RichText::new("Calcul et précision valent pour toutes les caméras. « Élevée » est plus juste de nuit (83 Mo à télécharger).").size(12.0).color(theme::faint()));
             if cv.enabled || !cv.zones.is_empty() {
                 ui.add_space(4.0);
                 ui.checkbox(&mut self.cams.vision.hide_overlay, "Masquer les cadres et les zones sur la vidéo");
@@ -853,9 +853,9 @@ impl App {
         ui.add_space(8.0);
         egui::CollapsingHeader::new(RichText::new(format!("Visages connus ({})", known.len())).size(13.0)).id_salt("vision-known").show(ui, |ui| {
             if known.is_empty() {
-                ui.label(RichText::new("Personne pour l'instant : active l'analyse, puis « Enregistrer ce visage » quand quelqu'un passe.").size(12.0).color(theme::muted()));
+                ui.label(RichText::new("Personne pour l'instant : active l'analyse, puis « Enregistrer ce visage » quand quelqu'un passe.").size(12.5).color(theme::muted()));
             }
-            ui.label(RichText::new("Ou glisse la photo d'un visage (JPEG, PNG) sur la fenêtre.").size(11.5).color(theme::faint()));
+            ui.label(RichText::new("Ou glisse la photo d'un visage (JPEG, PNG) sur la fenêtre.").size(12.5).color(theme::faint()));
             let (mut rename, mut delete) = (None, None);
             for k in &known {
                 ui.horizontal_wrapped(|ui| {
@@ -868,7 +868,7 @@ impl App {
                         }
                         None => {
                             ui.label(RichText::new(&k.name).size(13.0));
-                            ui.label(RichText::new(format!("{} vue{}", k.samples, if k.samples > 1 { "s" } else { "" })).size(11.5).color(theme::faint()));
+                            ui.label(RichText::new(format!("{} vue{}", k.samples, if k.samples > 1 { "s" } else { "" })).size(12.5).color(theme::faint()));
                             if ui.small_button("Renommer").clicked() {
                                 self.cams.vision.rename = Some((k.id.clone(), k.name.clone()));
                             }
@@ -899,7 +899,7 @@ impl App {
         ui.add_space(10.0);
         ui.label(
             RichText::new("Tout reste sur ce PC. Aucun visage n'est enregistré sans ton accord, et les inconnus ne sont pas mémorisés.")
-                .size(11.0)
+                .size(12.0)
                 .color(theme::faint()),
         );
     }

@@ -96,6 +96,7 @@ fn main() -> eframe::Result {
     let server = profile.server.clone();
     let remote = Remote::new(rt.handle().clone(), profile);
     if args.demo {
+        remote.never_start_server();
         // Le certificat du serveur de démonstration, lu dans son dossier : accepté sans question.
         remote.allow_local_certificate(demo_data_dir().join("tls").join("cert.pem"));
         let _ = remote.login(&server, "admin", "admin", false);

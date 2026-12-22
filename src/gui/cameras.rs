@@ -610,8 +610,8 @@ impl App {
         let x = rect.left() + 16.0;
         let y = rect.bottom() - 16.0;
         if live {
-            p.circle_filled(pos2(x + 4.0, y - 8.0), 7.0, theme::alpha(theme::accent(), 0.3));
-            p.circle_filled(pos2(x + 4.0, y - 8.0), 4.0, theme::accent());
+            p.circle_filled(pos2(x + 4.0, y - 8.0), 7.0, theme::alpha(theme::LIVE, 0.3));
+            p.circle_filled(pos2(x + 4.0, y - 8.0), 4.0, theme::LIVE);
         }
         let name_x = if live { x + 16.0 } else { x };
         let name_w = p.text(pos2(name_x, y - 8.0), Align2::LEFT_CENTER, &c.name, theme::bold(15.0), Color32::WHITE).width();
@@ -1190,7 +1190,7 @@ impl App {
                     }
                 }
             }
-            ui.label(RichText::new("Les flèches du clavier orientent aussi la caméra.").size(12.0).color(theme::faint()));
+            ui.label(RichText::new("Les flèches du clavier orientent aussi la caméra.").size(12.5).color(theme::faint()));
             ui.add_space(12.0);
         }
         widgets::section_title(ui, "Son", None);
@@ -1354,7 +1354,7 @@ impl App {
             .id_salt(("cam-image", &c.id))
             .default_open(self.cams.open_image)
             .show(ui, |ui| {
-                ui.label(RichText::new("Luminosité, contraste, vision de nuit, contre-jour.").size(12.0).color(theme::faint()));
+                ui.label(RichText::new("Luminosité, contraste, vision de nuit, contre-jour.").size(12.5).color(theme::faint()));
                 self.image_ui(ui, c);
             });
         ui.add_space(6.0);
@@ -1367,7 +1367,7 @@ impl App {
             .id_salt(("cam-quality", &c.id))
             .default_open(self.cams.open_quality)
             .show(ui, |ui| {
-                ui.label(RichText::new("Résolution, images par seconde et débit de chaque flux.").size(12.0).color(theme::faint()));
+                ui.label(RichText::new("Résolution, images par seconde et débit de chaque flux.").size(12.5).color(theme::faint()));
                 self.quality_ui(ui, c);
             });
         ui.add_space(6.0);
@@ -1454,7 +1454,7 @@ impl App {
                     .map(|(n, _)| *n)
                     .collect();
                 if !missing.is_empty() {
-                    ui.label(RichText::new(format!("Non réglable sur cette caméra : {}.", missing.join(", "))).size(11.5).color(theme::faint()));
+                    ui.label(RichText::new(format!("Non réglable sur cette caméra : {}.", missing.join(", "))).size(12.5).color(theme::faint()));
                 }
                 let changed = *edit != *current;
                 ui.horizontal(|ui| {
@@ -1538,7 +1538,7 @@ impl App {
                 let Some(ed) = edits.get_mut(i) else { continue };
                 ui.add_space(4.0);
                 ui.label(RichText::new(format!("Flux {}", q.label())).font(theme::bold(13.0)));
-                ui.label(RichText::new(format!("Actuel : {}×{} · {} i/s · {} kbit/s", cur.width, cur.height, cur.fps, cur.bitrate_kbps)).size(11.5).color(theme::muted()));
+                ui.label(RichText::new(format!("Actuel : {}×{} · {} i/s · {} kbit/s", cur.width, cur.height, cur.fps, cur.bitrate_kbps)).size(12.5).color(theme::muted()));
                 let mut res: Vec<(u32, u32)> = opts.resolutions.clone();
                 if !res.contains(&(cur.width, cur.height)) {
                     res.insert(0, (cur.width, cur.height));
@@ -1607,13 +1607,13 @@ impl App {
                 let max_res = opts.resolutions.iter().max_by_key(|(w, h)| w * h).copied().unwrap_or((cur.width, cur.height));
                 ui.label(
                     RichText::new(format!("Maximum de la caméra : {}×{} à {} i/s", max_res.0, max_res.1, if opts.fps.1 > 0 { opts.fps.1 } else { cur.fps }))
-                        .size(11.5)
+                        .size(12.5)
                         .color(theme::faint()),
                 );
                 if *q == Quality::Main && (c.main_unavailable || c.stats.as_ref().is_some_and(|s| s.codec == "H.265")) {
                     ui.label(
                         RichText::new("Ce flux est en H.265 : l'enregistrer par ONVIF le passe en H.264 (images plus faciles à décoder, mais fichiers plus gros sur la carte mémoire).")
-                            .size(11.5)
+                            .size(12.5)
                             .color(theme::warn()),
                     );
                 }
@@ -1713,7 +1713,7 @@ impl App {
         if let Some(path) = &st.path {
             let v = st.version.as_deref().map(|v| format!(" {v}")).unwrap_or_default();
             ui.label(RichText::new(format!("✔  FFmpeg{v} : les flux HD en H.265 s'affichent.")).size(12.5).color(theme::accent()));
-            ui.label(RichText::new(path.display().to_string()).size(11.0).color(theme::faint()));
+            ui.label(RichText::new(path.display().to_string()).size(12.0).color(theme::faint()));
             return;
         }
         if st.installing {
@@ -1721,17 +1721,17 @@ impl App {
                 ui.spinner();
                 ui.label(RichText::new(format!("Installation de FFmpeg : {}", st.step)).size(12.5));
             });
-            ui.label(RichText::new("Environ une minute. Tu peux continuer à utiliser HomeSmart.").size(11.5).color(theme::faint()));
+            ui.label(RichText::new("Environ une minute. Tu peux continuer à utiliser HomeSmart.").size(12.5).color(theme::faint()));
             ui.ctx().request_repaint_after(Duration::from_millis(300));
             return;
         }
         ui.label(
             RichText::new("FFmpeg décode le H.265. Gratuit (licence GPL), environ 100 Mo, installé une seule fois ; il ne tourne que pendant que tu regardes en HD.")
-                .size(12.0)
+                .size(12.5)
                 .color(theme::muted()),
         );
         if let Some(e) = &st.error {
-            ui.label(RichText::new(format!("L'installation a échoué : {e}")).size(12.0).color(theme::crit()));
+            ui.label(RichText::new(format!("L'installation a échoué : {e}")).size(12.5).color(theme::crit()));
         }
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -1741,8 +1741,8 @@ impl App {
                     self.hub.install_ffmpeg(Source::User);
                 }
             } else {
-                ui.label(RichText::new("Dans un terminal :").size(12.0));
-                ui.label(RichText::new(&st.manual).monospace().size(12.0));
+                ui.label(RichText::new("Dans un terminal :").size(12.5));
+                ui.label(RichText::new(&st.manual).monospace().size(12.5));
                 if ui.button("Copier").clicked() {
                     ui.ctx().copy_text(st.manual.clone());
                     self.toast("Commande copiée", false);
