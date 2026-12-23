@@ -11,6 +11,7 @@ pub mod demo;
 pub mod device;
 pub mod discovery;
 pub mod energy;
+pub mod freebox;
 pub mod house;
 pub mod instance;
 pub mod hub;

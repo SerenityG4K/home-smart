@@ -5,6 +5,7 @@ mod cameras;
 mod charts;
 mod cloud_import;
 mod energy_ui;
+mod freebox_ui;
 mod fx;
 mod house;
 mod icons;
@@ -56,6 +57,8 @@ pub(crate) enum View {
     Problems,
     /// Compte, sessions, journal des connexions, serveur.
     Security,
+    /// Freebox : connexion, Wi-Fi, appareils du réseau.
+    Freebox,
 }
 
 struct Toast {
@@ -208,6 +211,8 @@ pub struct App {
     sec: security_ui::SecUi,
     /// Aspirateurs robots : fenêtre d'ajout, réglages, commande en cours d'envoi.
     vac: vacuum_ui::VacUi,
+    /// Page Freebox : demande à confirmer, commande en cours d'envoi.
+    fbx: freebox_ui::FreeboxUi,
     /// Mises à jour du client (releases signées).
     upd: updates::ClientUpdates,
 }
@@ -423,6 +428,7 @@ impl App {
             journal_ready: false,
             sec: security_ui::SecUi::new(&hub_profile),
             vac: vacuum_ui::VacUi::default(),
+            fbx: freebox_ui::FreeboxUi::default(),
             upd: updates::ClientUpdates::new(),
         };
         let mut app = app;
@@ -661,7 +667,7 @@ impl App {
         });
         ui.add_space(18.0);
         ui.spacing_mut().item_spacing.y = 4.0;
-        let items = [
+        let mut items = vec![
             (View::Devices, Icon::House, "Maison"),
             (View::Cameras, Icon::Camera, "Caméras"),
             (View::Energy, Icon::Bolt, "Énergie"),
@@ -670,6 +676,10 @@ impl App {
             (View::Calendar, Icon::Clock, "Programmes"),
             (View::Security, Icon::Shield, "Sécurité"),
         ];
+        // Seulement pour qui a une Freebox (l'association part du bouton « + »).
+        if self.view == View::Freebox || self.hub.freebox_paired() {
+            items.insert(3, (View::Freebox, Icon::Wifi, "Freebox"));
+        }
         // Problèmes en cours (sans les simples informations), couleur du plus grave.
         let serious: Vec<&homesmart::hub::Problem> = self.problems_now.iter().filter(|p| p.level != homesmart::hub::Level::Info).collect();
         let worst = serious.iter().map(|p| problems_ui::rank(p.level)).max();
@@ -1516,6 +1526,8 @@ impl App {
         let mut submit = false;
         let mut open_cloud = false;
         let mut open_vacuum = false;
+        let mut open_freebox = false;
+        let has_freebox = self.hub.freebox_paired();
         let unknown: Vec<DiscoveredView> = self.hub.discovered().into_iter().filter(|d| !d.known).collect();
         let scanning = self.scan_until.is_some();
         let mut rescan = false;
@@ -1533,6 +1545,9 @@ impl App {
             ui.add_space(8.0);
             if ui.add(egui::Button::new("Aspirateur robot : Valetudo, Xiaomi, Roborock…").min_size(vec2(ui.available_width(), 36.0))).clicked() {
                 open_vacuum = true;
+            }
+            if !has_freebox && ui.add(egui::Button::new("Freebox : Internet, Wi-Fi, appareils du réseau").min_size(vec2(ui.available_width(), 36.0))).clicked() {
+                open_freebox = true;
             }
             ui.add_space(16.0);
             ui.horizontal(|ui| {
@@ -1629,6 +1644,11 @@ impl App {
         }
         if open_vacuum {
             self.vac.add = Some(vacuum_ui::VacAdd::new());
+            return;
+        }
+        if open_freebox {
+            self.view = View::Freebox;
+            self.selected = None;
             return;
         }
         if submit {
@@ -1802,6 +1822,24 @@ impl App {
                     "problems" => View::Problems,
                     "house" => View::House,
                     "security" => View::Security,
+                    // « @freebox+wifi » : la confirmation avant de couper le Wi-Fi.
+                    "freebox+wifi" => {
+                        self.fbx.shot_ask_wifi();
+                        View::Freebox
+                    }
+                    // « @freebox+bas » : la suite de la page (appareils du réseau, appels).
+                    "freebox" | "freebox+bas" => {
+                        self.fbx.shot_bottom = v.ends_with("bas");
+                        View::Freebox
+                    }
+                    // Association à faire, puis en cours (captures sur la Freebox simulée).
+                    "freebox+sans" | "freebox+association" if self.hub.is_demo() => {
+                        let _ = self.hub.freebox_remove();
+                        if v.ends_with("association") {
+                            let _ = self.hub.freebox_pair();
+                        }
+                        View::Freebox
+                    }
                     // « @house+ia » : la maison 3D, l'analyse IA activée sur toutes les caméras (présence).
                     "house+ia" => {
                         for c in self.hub.cameras() {
@@ -2035,6 +2073,7 @@ impl eframe::App for App {
                 View::Problems => self.problems_view(ui, &devices),
                 View::House => self.house_view(ui, &devices),
                 View::Security => self.security_view(ui),
+                View::Freebox => self.freebox_view(ui),
                 }
             });
 
@@ -2050,6 +2089,7 @@ impl eframe::App for App {
         self.cloud_dialog(&ctx);
         self.prefs_dialog(&ctx);
         self.confirm_dialog(&ctx);
+        self.freebox_dialog(&ctx);
         self.photo_face_dialog(&ctx);
         self.close_guard(&ctx, &devices);
         self.toasts_ui(&ctx);

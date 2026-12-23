@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../api/client.dart';
 import '../api/models.dart';
 import 'common.dart';
+import 'freebox_page.dart';
 import 'theme.dart';
 
 class DevicesPage extends StatefulWidget {
@@ -65,6 +66,7 @@ class _DevicesPageState extends State<DevicesPage> {
             ),
             for (final d in rooms[room]!) Padding(padding: const EdgeInsets.only(bottom: 10), child: _card(d)),
           ],
+          if (client.freeboxPaired) Padding(padding: const EdgeInsets.only(top: 14), child: FreeboxCard(client: client)),
         ],
       ),
     );

@@ -20,6 +20,8 @@ cloud, pas de service tiers.
 - **Aspirateurs robots**, en local : Tuya / Smart Life, Valetudo (sans compte), Xiaomi / Roborock /
   Dreame d'avant 2022 en miIO (jeton) — lancer, pause, base, signal sonore, puissance, eau, mode,
   état, batterie, erreurs, usure ; programmes et scénarios (« maison vide → nettoyer »).
+- **Freebox**, en local et sans compte Free : débit en direct, coupures d'Internet au journal, Wi-Fi
+  à couper ou rallumer, redémarrage, appareils du réseau (et ceux jamais vus), disques, appels manqués.
 - **Journal complet** : chaque action est enregistrée, quelle que soit son origine.
 - **Détection des problèmes** : extinctions et allumages non demandés (avec leur cause probable :
   bouton, autre application, minuterie de la prise, coupure de courant, protection), appareils hors
@@ -763,6 +765,31 @@ brosses et du filtre, les **automatismes** et les **programmes**.
 - Démo (`--demo`) : un robot Tuya et un robot Valetudo simulés ; Problèmes › « Simuler une panne »
   y provoque une brosse bloquée ou un robot coincé.
 
+### Freebox
+
+Le serveur parle directement à la box par son interface locale officielle (Freebox OS), en HTTPS
+vérifié avec les certificats racines de Free. Rien ne passe par un cloud ni par un compte Free.
+
+- **Association** : Maison › « + » › « Freebox », puis **Associer la Freebox**. La box pose la
+  question sur son écran : quelqu'un doit répondre oui **sur la box elle-même**.
+- **Permission** : tout se lit dès l'association. Pour **couper le Wi-Fi ou redémarrer** depuis
+  HomeSmart, coche « Modification des réglages de la Freebox » dans Freebox OS › Paramètres de la
+  Freebox › Gestion des accès › Applications › HomeSmart. La page s'en aperçoit toute seule.
+- **La page Freebox** (elle n'apparaît dans le menu que si une box est associée) : connexion et débit des
+  10 dernières minutes, Wi-Fi, températures, ventilateurs, version, disques, appareils du réseau
+  (connectés ou tous, « Nouveau » pendant 24 h), appels du téléphone fixe.
+- **Au journal** : chaque commande avec son auteur ; Internet coupé et rétabli, box injoignable ou
+  redémarrée, Wi-Fi changé ailleurs que dans HomeSmart, appareil jamais vu sur le réseau.
+- **Attention au Wi-Fi** : une fois coupé, les prises, lampes, caméras et téléphones sans fil ne
+  répondent plus. Il se rallume depuis un appareil branché à la box par câble. HomeSmart demande
+  confirmation avant.
+- **Téléphone** : une carte Freebox au bas de l'onglet Appareils donne l'essentiel et les mêmes
+  commandes. L'association se fait depuis le client de bureau.
+- **Retrait** : au bas de la page. L'autorisation reste dans Freebox OS tant que tu ne l'y effaces pas.
+- **Pas pris en charge** : Freebox Home (alarme, capteurs, volets), RAID, ports réseau, contrôle
+  parental, réveil d'un appareil à distance.
+- Démo (`--demo`) : une Freebox simulée, déjà associée.
+
 ### Qualité mesurée sur des données réelles
 
 `homesmart-cli vision eval …` et `homesmart-cli listen eval …` mesurent les modèles sur des jeux
@@ -919,7 +946,7 @@ Un simple fichier JSON, partagé par l'app et la CLI :
 
 `kind` (`light`, `plug`, `switch`, `cover`, `vacuum`, `generic`) force le type si la détection
 automatique se trompe ; `vacuums` liste les aspirateurs robots hors Tuya (Valetudo, miIO, avec
-leur adresse et, pour miIO, leur jeton) ; `schema` reprend le `mapping` de tinytuya pour afficher des libellés lisibles ;
+leur adresse et, pour miIO, leur jeton) ; `freebox` note la box associée ; `schema` reprend le `mapping` de tinytuya pour afficher des libellés lisibles ;
 `"powers_pc": true` marque la prise qui alimente le PC où tourne HomeSmart. À côté de la
 configuration, `session.json` (rafraîchi toutes les 5 s, avec la dernière minute de mesures des
 prises) permet de reconnaître au démarrage une session terminée net.
@@ -928,8 +955,8 @@ prises) permet de reconnaître au démarrage une session terminée net.
 
 `homesmart.json` ne garde **aucun secret** : on peut le montrer ou le joindre à une demande d'aide.
 Les clés locales Tuya, les mots de passe et codes de sécurité des caméras, les empreintes du mot de
-passe TP-Link (Tapo), le secret d'appairage des caméras HomeSmart, et les mots de passe ou jetons des
-aspirateurs vont dans **`homesmart.secrets.json`**, à côté de lui (`%APPDATA%\HomeSmart`,
+passe TP-Link (Tapo), le secret d'appairage des caméras HomeSmart, les mots de passe ou jetons des
+aspirateurs et le jeton de la Freebox vont dans **`homesmart.secrets.json`**, à côté de lui (`%APPDATA%\HomeSmart`,
 `~/.config/homesmart`) : jamais dans le dossier de l'application ni dans le dépôt du code.
 
 Ce fichier est chiffré comme la galerie des visages (`src/protect.rs`) : **DPAPI** sous Windows
@@ -991,6 +1018,8 @@ factices.
 | `src/hub/cameras.rs` | une tâche par caméra : flux ouvert à la demande, présence, journal |
 | `src/vacuum/` | aspirateurs robots : modèle commun (état, commandes, erreurs), Tuya « sd » (`tuya.rs`), Valetudo (`valetudo.rs`), miIO Roborock et MIoT (`miio.rs`), recherche (`scan.rs`), robots simulés (`sim.rs`) |
 | `src/hub/vacuums.rs` | un acteur par robot hors Tuya ; vue commune, commandes journalisées, fin de nettoyage, erreurs → problèmes |
+| `src/freebox/` | Freebox : client de l'API locale (association, session, lectures, commandes), certificats racines de Free (`racines.pem`), fausse Freebox pour la démo et les tests (`sim.rs`) |
+| `src/hub/freebox.rs` | association, relevés (plus fréquents quand la page est ouverte), commandes et événements au journal |
 | `src/gui/` | l'interface egui (`three.rs` : petit moteur 3D logiciel, `fx.rs` : effets et animations) |
 | `src/sim.rs` | appareils simulés (démo et tests) |
 | `src/bin/cli.rs` | la ligne de commande |

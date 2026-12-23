@@ -36,10 +36,12 @@ mod problems;
 mod scenarios;
 mod cameras;
 mod vacuums;
+mod freebox;
 pub use analysis::{Analysis, KnownFaceView, ModelInstall, VisionStatus};
 pub use brief::{BriefKind, DeviceBrief};
 pub use listening::{calls_for_help, missing_mb as listen_missing_mb, Listening, HELP_WORDS};
 pub use cameras::{CameraPatch, CameraView, FfmpegStatus, PlaybackView, TestReport};
+pub use freebox::{FreeboxView, Pairing as FreeboxPairing, RateSample, FREEBOX_ID};
 pub use vacuums::{read_link as read_vacuum_link, run_link as run_vacuum_link, test_link as test_vacuum_link, VacuumPatch, VacuumView};
 pub use crate::problems::{Problem, ProblemKind};
 pub use crate::camera::onvif::{EncoderConfig, EncoderOptions};
@@ -187,6 +189,8 @@ pub struct Hub {
     vacuums: RwLock<HashMap<String, Arc<vacuums::VacuumHandle>>>,
     /// Suivi de l'activité de tous les aspirateurs (Tuya ou non).
     vac_watch: Mutex<HashMap<String, vacuums::VacWatch>>,
+    /// Freebox associée : derniers relevés, association en cours.
+    freebox: Mutex<freebox::FreeboxState>,
 }
 
 fn non_empty(s: Option<String>) -> Option<String> {
@@ -218,6 +222,7 @@ impl Hub {
             fast_detection: AtomicBool::new(false),
             vacuums: RwLock::default(),
             vac_watch: Mutex::default(),
+            freebox: Mutex::default(),
         }))
     }
 
@@ -246,6 +251,7 @@ impl Hub {
         self.scenes.lock().unwrap().set_runtime();
         self.start_cameras();
         self.start_vacuums();
+        self.start_freebox();
         self.start_vision();
         if discovery {
             self.start_discovery();
@@ -358,7 +364,7 @@ impl Hub {
         if id.is_empty() {
             return String::new();
         }
-        self.handle(id).map(|h| h.name()).or_else(|| self.camera_name(id)).or_else(|| self.vacuum_name(id)).unwrap_or_default()
+        self.handle(id).map(|h| h.name()).or_else(|| self.camera_name(id)).or_else(|| self.vacuum_name(id)).or_else(|| (id == FREEBOX_ID).then(|| "Freebox".to_string())).unwrap_or_default()
     }
 
     fn record(&self, e: Entry) {

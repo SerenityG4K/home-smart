@@ -60,7 +60,7 @@ fn status(path: &Path) -> Result<()> {
         }
     );
     let cams: usize = s.cameras.values().map(|c| usize::from(!c.password.is_empty()) + usize::from(!c.agent.is_empty()) + usize::from(c.tapo.is_some())).sum();
-    println!("  {} clé(s) locale(s) d'appareils, {cams} secret(s) de caméras, {} secret(s) d'aspirateurs", s.devices.len(), s.vacuums.len());
+    println!("  {} clé(s) locale(s) d'appareils, {cams} secret(s) de caméras, {} secret(s) d'aspirateurs, {} jeton de Freebox", s.devices.len(), s.vacuums.len(), usize::from(!s.freebox.is_empty()));
     Ok(())
 }
 
@@ -117,6 +117,9 @@ fn needles(cfg: &Config) -> (Vec<Needle>, Vec<(String, String)>) {
             homesmart::vacuum::Link::Miio { token, .. } => token.clone(),
         };
         add(&secret, format!("mot de passe ou jeton de l'aspirateur « {} »", v.name));
+    }
+    if let Some(f) = &cfg.freebox {
+        add(&f.token, "jeton d'application de la Freebox".into());
     }
     (out, tapo)
 }

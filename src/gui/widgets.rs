@@ -204,23 +204,27 @@ pub fn power_switch(ui: &mut Ui, on: bool, enabled: bool) -> Option<bool> {
 
 /// Ligne « libellé à gauche, contrôle à droite ». Le contrôle est placé d'abord : le libellé
 /// et son explication passent à la ligne dans la place qui reste, sans jamais le recouvrir.
-/// Le contrôle est centré sur la hauteur du libellé (mesurée à l'image précédente).
+/// Le contrôle est centré sur la hauteur du libellé (mesurée à l'image précédente) ; un libellé
+/// plus bas que la ligne (sans explication) est centré lui aussi.
 pub fn row<R>(ui: &mut Ui, label: &str, hint: Option<&str>, add: impl FnOnce(&mut Ui) -> R) -> R {
     // Identifiant propre à cette ligne (deux lignes au même libellé ne se gênent pas).
     let id = ui.next_auto_id().with("row-height");
-    let height = ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(30.0).max(30.0);
+    let known = ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(30.0);
+    let height = known.max(30.0);
+    let pad = (height - known) / 2.0;
     ui.allocate_ui_with_layout(vec2(ui.available_width(), height), egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.set_min_height(height);
         let inner = add(ui);
         let text = ui.allocate_ui_with_layout(vec2(ui.available_width(), height), egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space(pad);
             ui.label(RichText::new(label).size(14.0));
             if let Some(h) = hint {
                 ui.label(RichText::new(h).size(12.5).color(theme::faint()));
             }
         });
-        let used = text.response.rect.height();
-        if (used - height).abs() > 0.5 {
+        let used = text.response.rect.height() - pad;
+        if (used - known).abs() > 0.5 {
             // Hauteur changée (premier affichage, texte passé à la ligne) : ce passage est refait
             // aussitôt, sans image décalée à l'écran.
             ui.ctx().data_mut(|d| d.insert_temp(id, used));

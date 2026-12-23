@@ -12,6 +12,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:homesmart_mobile/api/client.dart';
+import 'package:homesmart_mobile/api/models.dart';
 import 'package:homesmart_mobile/api/profile.dart';
 import 'package:homesmart_mobile/api/protocol.dart';
 
@@ -128,6 +129,24 @@ void main() {
     expect(bytes.length, greaterThan(1000));
     expect(bytes.sublist(0, 2), anyOf(equals([0xff, 0xd8]), equals([0x89, 0x50])), reason: 'image JPEG ou PNG');
     expect(bytes.length, await shot.length());
+
+    // Freebox (simulée par le serveur de démo) : associée, lue, Wi-Fi coupé puis rallumé, au journal.
+    await until('Freebox associée', () => client.freeboxPaired);
+    var box = const FreeboxInfo();
+    Future<void> read() async => box = FreeboxInfo.fromJson(await client.call('freebox'));
+    for (var i = 0; i < 40 && !(box.online && box.wifi != null && box.devicesActive > 0); i++) {
+      await read();
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+    expect((box.online, box.up, box.canChange, box.wifi), (true, true, true, true));
+    expect(LanDevice.list(await client.call('freebox_devices')).where((d) => d.active), hasLength(box.devicesActive));
+    await client.call('freebox_wifi', [false]);
+    await read();
+    expect(box.wifi, isFalse);
+    await client.call('freebox_wifi', [true]);
+    await until('Wi-Fi coupé au journal, avec son auteur',
+        () => client.journal.any((e) => e.deviceName == 'Freebox' && e.message.contains('Wi-Fi coupé') && e.by.contains('HomeSmart Mobile (essai)')),
+        timeout: const Duration(seconds: 10));
 
     // Une mauvaise méthode est refusée proprement.
     expect(client.call('nexiste_pas'), throwsA(isA<CallError>()));

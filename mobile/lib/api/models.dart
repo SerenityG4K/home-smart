@@ -336,3 +336,80 @@ class JournalDelta {
         entries: [for (final e in _list(j['entries'])) ?JournalEntry.fromPair(e)],
       );
 }
+
+/// Freebox associée au serveur (lecture `freebox`).
+class FreeboxInfo {
+  const FreeboxInfo({
+    this.online = false,
+    this.revoked = false,
+    this.rebooting = false,
+    this.model = '',
+    this.up = false,
+    this.rateDown = 0,
+    this.rateUp = 0,
+    this.wifi,
+    this.wifiPlannedOff = false,
+    this.canChange = false,
+    this.devicesActive = 0,
+    this.devicesError,
+    this.missedCalls = 0,
+  });
+  final bool online;
+
+  /// Accès retiré dans Freebox OS.
+  final bool revoked;
+  final bool rebooting;
+  final String model;
+
+  /// La box a Internet.
+  final bool up;
+
+  /// Débit en cours, en octets par seconde.
+  final int rateDown;
+  final int rateUp;
+
+  /// Wi-Fi allumé ; `null` tant qu'il n'est pas lu.
+  final bool? wifi;
+  final bool wifiPlannedOff;
+
+  /// La permission de modifier les réglages est donnée dans Freebox OS.
+  final bool canChange;
+  final int devicesActive;
+  final String? devicesError;
+  final int missedCalls;
+
+  factory FreeboxInfo.fromJson(Object? value) {
+    final j = _map(value);
+    final c = _map(j['connection']);
+    final w = _map(j['wifi']);
+    return FreeboxInfo(
+      online: _bool(j['online']) ?? false,
+      revoked: _bool(j['revoked']) ?? false,
+      rebooting: _bool(j['rebooting']) ?? false,
+      model: _str(j['model']) ?? '',
+      up: _bool(c['up']) ?? false,
+      rateDown: _int(c['rate_down']) ?? 0,
+      rateUp: _int(c['rate_up']) ?? 0,
+      wifi: _bool(w['enabled']),
+      wifiPlannedOff: _bool(w['planned_off']) ?? false,
+      canChange: _bool(_map(j['rights'])['settings']) ?? false,
+      devicesActive: _int(j['devices_active']) ?? 0,
+      devicesError: _str(j['devices_error']),
+      missedCalls: _int(j['missed_calls']) ?? 0,
+    );
+  }
+}
+
+/// Appareil vu par la Freebox (lecture `freebox_devices`).
+class LanDevice {
+  const LanDevice({required this.name, required this.vendor, required this.ip, required this.active});
+  final String name;
+  final String vendor;
+  final String ip;
+  final bool active;
+
+  static List<LanDevice> list(Object? value) => [
+        for (final d in _list(value).map(_map))
+          LanDevice(name: _str(d['name']) ?? '', vendor: _str(d['vendor']) ?? '', ip: _str(d['ip']) ?? '', active: _bool(d['active']) ?? false),
+      ];
+}

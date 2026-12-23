@@ -57,6 +57,9 @@ pub struct Config {
     /// Aspirateurs robots hors Tuya (Valetudo, miIO) ; les robots Tuya sont dans `devices`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vacuums: Vec<crate::vacuum::VacuumConfig>,
+    /// Freebox associée (connexion, Wi-Fi, appareils du réseau).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freebox: Option<crate::freebox::FreeboxConfig>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -162,6 +165,9 @@ pub struct Secrets {
     /// Mot de passe (Valetudo) ou jeton (miIO) de chaque aspirateur hors Tuya.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vacuums: BTreeMap<String, String>,
+    /// Jeton d'application de la Freebox.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub freebox: String,
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
@@ -186,7 +192,7 @@ impl Secrets {
     /// Nombre de secrets (une caméra peut en avoir plusieurs).
     pub fn count(&self) -> usize {
         let cams: usize = self.cameras.values().map(|c| usize::from(!c.password.is_empty()) + usize::from(!c.agent.is_empty()) + usize::from(c.tapo.is_some())).sum();
-        self.devices.len() + cams + self.vacuums.len()
+        self.devices.len() + cams + self.vacuums.len() + usize::from(!self.freebox.is_empty())
     }
 }
 
@@ -298,6 +304,7 @@ impl Config {
                 s.vacuums.insert(v.id.clone(), secret);
             }
         }
+        s.freebox = self.freebox.as_mut().map(|f| std::mem::take(&mut f.token)).unwrap_or_default();
         s
     }
 
@@ -328,6 +335,9 @@ impl Config {
                 Link::Miio { token, .. } if token.is_empty() => *token = secret,
                 _ => {}
             }
+        }
+        if let Some(f) = self.freebox.as_mut().filter(|f| f.token.is_empty()) {
+            f.token = s.freebox;
         }
     }
 
@@ -457,6 +467,7 @@ mod tests {
     const AGENT_SECRET: &str = "a9e7c0ffee00112233445566778899aabbccddeeff00112233445566778899aa";
     const VALETUDO_PASSWORD: &str = "v4letudo-t3st";
     const MIIO_TOKEN: &str = "0f0e0d0c0b0a09080706050403020100";
+    const FREEBOX_TOKEN: &str = "fr33box-jeton-t3st";
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("homesmart-secrets-{name}-{}", std::process::id()));
@@ -478,18 +489,19 @@ mod tests {
         cfg.vacuums.push(VacuumConfig { id: "vac-a".into(), name: "Robot".into(), room: None, link: valetudo, model: None });
         let miio = Link::Miio { host: "10.0.0.3".into(), token: MIIO_TOKEN.into(), port: None };
         cfg.vacuums.push(VacuumConfig { id: "vac-b".into(), name: "Robot 2".into(), room: None, link: miio, model: None });
+        cfg.freebox = Some(crate::freebox::FreeboxConfig { model: Some("Freebox".into()), sim_port: None, token: FREEBOX_TOKEN.into() });
         cfg
     }
 
     fn secret_values() -> Vec<String> {
         let tapo = TapoSecret::from_password("Sim-pass1!");
-        [DEVICE_KEY, CAM_PASSWORD, AGENT_SECRET, VALETUDO_PASSWORD, MIIO_TOKEN, &tapo.md5, &tapo.sha256].map(String::from).to_vec()
+        [DEVICE_KEY, CAM_PASSWORD, AGENT_SECRET, VALETUDO_PASSWORD, MIIO_TOKEN, FREEBOX_TOKEN, &tapo.md5, &tapo.sha256].map(String::from).to_vec()
     }
 
     fn assert_all_secrets(cfg: &Config) {
         let mut copy = cfg.clone();
         let s = copy.take_secrets();
-        assert_eq!(s.count(), 6, "{s:?}");
+        assert_eq!(s.count(), 7, "{s:?}");
         assert_eq!(s, sample().take_secrets());
     }
 
@@ -531,7 +543,7 @@ mod tests {
         }
         assert!(secrets_path(&path).exists());
         let log = std::fs::read_to_string(path.with_file_name("journal.jsonl")).unwrap();
-        assert!(log.contains("6 clé(s) et mot(s) de passe sortis de homesmart.json"), "{log}");
+        assert!(log.contains("7 clé(s) et mot(s) de passe sortis de homesmart.json"), "{log}");
         assert!(log.contains("\"System\""), "source Système attendue : {log}");
         // Relu : plus rien à déplacer, le journal n'en dit pas plus.
         assert_all_secrets(&Config::load(&path).unwrap());

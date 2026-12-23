@@ -59,6 +59,8 @@ pub async fn prepare_in(dir: PathBuf) -> anyhow::Result<PathBuf> {
     let vac = crate::vacuum::VacuumConfig { id: VALETUDO_ID.into(), name: "Aspirateur étage".into(), room: Some("Chambre".into()), link, model: None };
     crate::vacuum::sim::register(VALETUDO_ID, robot);
     cfg.vacuums.push(vac);
+    // Une Freebox simulée, déjà associée (l'association lancée depuis la démo lui parle à elle).
+    cfg.freebox = Some(crate::freebox::sim::start_demo().await?);
     std::env::set_var("HOMESMART_CAPTURES", dir.join("captures"));
     cfg.save(&path)?;
 

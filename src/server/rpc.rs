@@ -34,6 +34,7 @@ const READS: &[&str] = &[
     "camera_playback", "camera_tamper", "camera_vision", "cameras", "config_of", "discovered", "ffmpeg_status", "house", "is_vacuum", "journal_len",
     "journal_path", "journal_sync", "known_faces", "list", "prefs", "presence_day", "problems", "recent_problems", "scenarios", "schedules", "vacuum",
     "vacuum_config", "vacuums", "view", "vision_armed", "vision_events", "vision_settings", "vision_status", "energy_store", "session", "cloud_state",
+    "freebox", "freebox_paired", "freebox_devices", "freebox_calls",
 ];
 
 /// Droit exigé par une méthode (`None` : méthode inconnue).
@@ -45,7 +46,7 @@ fn perm_of(method: &str) -> Option<Perm> {
         // Lectures lentes (caméra interrogée) : appels, mais « Voir ».
         "camera_agent" | "camera_alarm" | "camera_auto_track" | "camera_encoders" | "camera_imaging" | "camera_recording_days" | "camera_tapo_sd" | "camera_thumbnail"
         | "camera_scan_day" | "download" | "change_credentials" | "sessions" | "revoke_session" | "logout_others" => Perm::View,
-        "power" | "set_dps" | "set_countdown" | "refresh" | "vacuum_command" | "dismiss_problem" | "log" => Perm::Control,
+        "power" | "set_dps" | "set_countdown" | "refresh" | "vacuum_command" | "dismiss_problem" | "log" | "freebox_calls_read" => Perm::Control,
         "camera_want" | "camera_move" | "camera_home" | "camera_goto_preset" | "camera_save_preset" | "camera_remove_preset" | "camera_snapshot" | "camera_stop" | "camera_retry"
         | "camera_play_recording" | "camera_pause_playback" | "camera_stop_playback" | "camera_export_recording" | "camera_cancel_export" | "camera_clear_export"
         | "camera_trigger_alarm" | "camera_set_auto_track" | "listen" | "set_vision_armed" | "enroll_face" | "enroll_face_photo" | "rename_face" | "remove_face" => Perm::Cameras,
@@ -53,7 +54,8 @@ fn perm_of(method: &str) -> Option<Perm> {
         | "set_scenario_enabled" | "add_camera" | "update_camera" | "remove_camera" | "test_camera" | "scan_cameras" | "pair_camera" | "set_camera_vision"
         | "set_camera_motion" | "set_camera_tamper" | "set_camera_tapo_password" | "set_camera_agent_settings" | "camera_set_alarm" | "camera_set_encoder"
         | "camera_set_imaging" | "install_ffmpeg" | "refresh_ffmpeg" | "install_vision_models" | "install_listen_models" | "set_vision_accel" | "set_vision_person_model"
-        | "add_vacuum" | "update_vacuum" | "remove_vacuum" | "test_vacuum_link" | "vacuum_scan" | "cloud_start" | "cloud_cancel" | "cloud_import" | "demo_action" => Perm::Settings,
+        | "add_vacuum" | "update_vacuum" | "remove_vacuum" | "test_vacuum_link" | "vacuum_scan" | "cloud_start" | "cloud_cancel" | "cloud_import" | "demo_action"
+        | "freebox_pair" | "freebox_pair_cancel" | "freebox_remove" | "freebox_wifi" | "freebox_reboot" => Perm::Settings,
         "security_info" | "connections" | "restart_server" => Perm::Security,
         _ => return None,
     })
@@ -753,6 +755,24 @@ async fn dispatch(server: &Arc<Server>, conn: &Arc<Conn>, call_id: u64, method: 
             let (secs,): (u64,) = args(a)?;
             ok(crate::vacuum::scan::scan(std::time::Duration::from_secs(secs.clamp(1, 15))).await)
         }
+
+        // ----- Freebox (jeton gardé sur le serveur, jamais envoyé) -----
+        "freebox" => ok(hub.freebox()),
+        "freebox_paired" => ok(hub.freebox_paired()),
+        "freebox_devices" => ok(hub.freebox_devices()),
+        "freebox_calls" => ok(hub.freebox_calls()),
+        "freebox_pair" => ok(hub.freebox_pair(U)?),
+        "freebox_pair_cancel" => {
+            hub.freebox_pair_cancel(U);
+            Ok(Value::Null)
+        }
+        "freebox_remove" => ok(hub.freebox_remove(U)?),
+        "freebox_wifi" => {
+            let (on,): (bool,) = args(a)?;
+            ok(hub.freebox_wifi(on, U).await?)
+        }
+        "freebox_reboot" => ok(hub.freebox_reboot(U).await?),
+        "freebox_calls_read" => ok(hub.freebox_calls_read(U).await?),
 
         // ----- Import Smart Life (clés gardées sur le serveur) -----
         "cloud_start" => {

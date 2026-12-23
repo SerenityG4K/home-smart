@@ -19,6 +19,8 @@ session.json
 *.key
 *.crt
 *.pem
+# Certificats publics de Free, compilés dans l'application
+!/src/freebox/racines.pem
 
 # Modèles d'IA, enregistrements et captures : téléchargés ou produits sur place
 *.onnx

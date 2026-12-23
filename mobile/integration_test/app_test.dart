@@ -89,6 +89,19 @@ void main() {
     expect(find.byKey(const Key('default-credentials')), findsOneWidget, reason: 'bandeau admin/admin');
     await shot('3-appareils');
 
+    // Freebox (simulée) : au bas de la liste, sur sa page à elle.
+    final box = find.byKey(const Key('freebox-card'));
+    await tester.scrollUntilVisible(box, 400, scrollable: find.descendant(of: find.byKey(const Key('devices-list')), matching: find.byType(Scrollable)).first);
+    await tester.ensureVisible(box);
+    await wait(const Duration(milliseconds: 400));
+    await shot('3-appareils-bas');
+    await tester.tap(box);
+    await waitFor(find.byKey(const Key('freebox-wifi')));
+    await wait(const Duration(seconds: 3));
+    await shot('8-freebox');
+    await tester.pageBack();
+    await wait(const Duration(seconds: 1));
+
     await tester.tap(find.byKey(const Key('tab-cameras')));
     await waitFor(find.byKey(const Key('cameras-grid')));
     await wait(const Duration(seconds: 5));

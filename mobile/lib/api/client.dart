@@ -152,6 +152,9 @@ class HomeSmartClient extends ChangeNotifier {
 
   bool can(String perm) => welcome?.can(perm) ?? false;
 
+  /// Une Freebox est associée au serveur (la page se lit à part, seulement quand elle est ouverte).
+  bool freeboxPaired = false;
+
   int get unreadAlerts => journal.where((e) => e.important && e.id > alertsSeen).length;
 
   // ---- Session -----------------------------------------------------------------------------
@@ -257,6 +260,7 @@ class HomeSmartClient extends ChangeNotifier {
     cameras = const [];
     devicesLoaded = false;
     camerasLoaded = false;
+    freeboxPaired = false;
     journal.clear();
     journalLoaded = false;
     journalLastId = 0;
@@ -564,7 +568,7 @@ class HomeSmartClient extends ChangeNotifier {
     _polling = true;
     try {
       final keys = [
-        for (final m in const ['devices_brief', 'cameras', 'session']) GetKey(m, const [], _hashes[m] ?? 0),
+        for (final m in const ['devices_brief', 'cameras', 'session', 'freebox_paired']) GetKey(m, const [], _hashes[m] ?? 0),
       ];
       final id = _nextId++;
       final values = await _request(id, ClientMsg.get(id, keys), const Duration(seconds: 20));
@@ -606,6 +610,9 @@ class HomeSmartClient extends ChangeNotifier {
       case 'cameras':
         cameras = [for (final c in value is List ? value : const []) if (c is Map) CameraInfo.fromJson(c.cast<String, Object?>())];
         camerasLoaded = true;
+        return true;
+      case 'freebox_paired':
+        freeboxPaired = value == true;
         return true;
       case 'session':
         final w = welcome;

@@ -21,6 +21,9 @@ third-party service.
 - **Robot vacuums**, locally: Tuya / Smart Life, Valetudo (no account), pre-2022 Xiaomi / Roborock /
   Dreame over miIO (token) — start, pause, dock, beep, suction power, water, mode,
   status, battery, errors, wear; schedules and scenarios ("empty house → clean").
+- **Freebox** (the router of the French ISP Free), locally and without a Free account: live throughput,
+  Internet outages in the log, Wi-Fi on or off, restart, devices on the network (and never-seen
+  ones), disks, missed calls.
 - **Complete log**: every action is recorded, whatever its source.
 - **Problem detection**: unrequested switch-offs and switch-ons (with their likely cause:
   button, another app, the plug's timer, power cut, protection), devices offline
@@ -772,6 +775,31 @@ flow), ways of cleaning), the **usure** (wear) of the brushes and filter, the **
   (« nettoyage de 10:00 à 11:30 » (cleaning from 10:00 to 11:30), returning to the dock at the end).
 - Demo (`--demo`): a simulated Tuya robot and a simulated Valetudo robot; Problèmes › « Simuler une
   panne » (Simulate a fault) triggers a stuck brush or a stuck robot on them.
+
+### Freebox
+
+The server talks directly to the box through its official local interface (Freebox OS), over HTTPS
+checked against Free's root certificates. Nothing goes through a cloud or a Free account.
+
+- **Pairing**: Maison › « + » › « Freebox », then **Associer la Freebox** (Pair the Freebox). The box
+  asks the question on its screen: someone has to answer yes **on the box itself**.
+- **Permission**: everything can be read as soon as it is paired. To **turn Wi-Fi off or restart**
+  from HomeSmart, tick « Modification des réglages de la Freebox » in Freebox OS › Paramètres de la
+  Freebox › Gestion des accès › Applications › HomeSmart. The page notices by itself.
+- **The Freebox page** (in the menu only when a box is paired): connection and throughput over the last
+  10 minutes, Wi-Fi, temperatures, fans, version, disks, devices on the network (connected or all,
+  « Nouveau » (New) for 24 h), landline calls.
+- **In the log**: every command with its author; Internet lost and restored, box unreachable or
+  restarted, Wi-Fi changed outside HomeSmart, a device never seen before on the network.
+- **Beware of Wi-Fi**: once off, wireless plugs, lamps, cameras and phones stop responding. It is
+  turned back on from a device wired to the box. HomeSmart asks for confirmation first.
+- **Phone**: a Freebox card at the bottom of the Appareils (Devices) tab gives the essentials and the
+  same commands. Pairing is done from the desktop client.
+- **Removal**: at the bottom of the page. The authorization stays in Freebox OS until you delete it there.
+- **Not supported**: Freebox Home (alarm, sensors, shutters), RAID, network ports, parental control,
+  Wake-on-LAN.
+- Demo (`--demo`): a simulated Freebox, already paired.
+
 ### Quality measured on real data
 
 `homesmart-cli vision eval …` and `homesmart-cli listen eval …` measure the models on public annotated
@@ -928,7 +956,7 @@ A plain JSON file, shared by the app and the CLI:
 
 `kind` (`light`, `plug`, `switch`, `cover`, `vacuum`, `generic`) forces the type if automatic
 detection gets it wrong; `vacuums` lists non-Tuya robot vacuums (Valetudo, miIO, with their address
-and, for miIO, their token); `schema` takes tinytuya's `mapping` to show readable labels;
+and, for miIO, their token); `freebox` records the paired box; `schema` takes tinytuya's `mapping` to show readable labels;
 `"powers_pc": true` marks the plug that powers the PC HomeSmart runs on. Next to the
 configuration, `session.json` (refreshed every 5 s, with the last minute of plug measurements)
 makes it possible to recognize at startup a session that ended abruptly.
@@ -937,7 +965,7 @@ makes it possible to recognize at startup a session that ended abruptly.
 
 `homesmart.json` holds **no secrets**: you can show it or attach it to a request for help.
 Tuya local keys, camera passwords and security codes, TP-Link (Tapo) password hashes, the pairing
-secret of HomeSmart cameras, and vacuum passwords or tokens go into **`homesmart.secrets.json`**,
+secret of HomeSmart cameras, vacuum passwords or tokens and the Freebox token go into **`homesmart.secrets.json`**,
 next to it (`%APPDATA%\HomeSmart`, `~/.config/homesmart`): never in the application folder or in
 the code repository.
 
@@ -1000,6 +1028,8 @@ values.
 | `src/hub/cameras.rs` | one task per camera: stream opened on demand, presence, log |
 | `src/vacuum/` | robot vacuums: common model (state, commands, errors), Tuya "sd" (`tuya.rs`), Valetudo (`valetudo.rs`), miIO Roborock and MIoT (`miio.rs`), discovery (`scan.rs`), simulated robots (`sim.rs`) |
 | `src/hub/vacuums.rs` | one actor per non-Tuya robot; common view, logged commands, end of cleaning, errors → problems |
+| `src/freebox/` | Freebox: local API client (pairing, session, reads, commands), Free's root certificates (`racines.pem`), fake Freebox for the demo and tests (`sim.rs`) |
+| `src/hub/freebox.rs` | pairing, readings (more frequent while the page is open), commands and events in the log |
 | `src/gui/` | the egui interface (`three.rs`: small software 3D engine, `fx.rs`: effects and animations) |
 | `src/sim.rs` | simulated devices (demo and tests) |
 | `src/bin/cli.rs` | the command line |

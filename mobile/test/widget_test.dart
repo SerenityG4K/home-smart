@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:homesmart_mobile/api/connection.dart';
 import 'package:homesmart_mobile/api/models.dart';
 import 'package:homesmart_mobile/api/protocol.dart';
+import 'package:homesmart_mobile/ui/freebox_page.dart';
 
 Uint8List _camMsg(int kind, String cam, List<int> rest) => Uint8List.fromList([kind, utf8.encode(cam).length, ...utf8.encode(cam), ...rest]);
 
@@ -86,6 +87,17 @@ void main() {
       "summary":"125,3 W","on":true,"outputs":[{"dp":"1","label":"Marche","on":true}],"power_w":125.3,"current_a":0.545,"voltage_v":230.1,"today_wh":812.0,
       "brightness":null,"cover":null,"countdown_left":null,"on_for_s":60,"faults":[],"powers_pc":false,"confirm_on":true}''') as Map).cast<String, Object?>());
     expect((d.name, d.kind, d.outputs.single.dp, d.powerW, d.todayWh, d.confirmOn), ('Chauffage', 'plug', '1', 125.3, 812.0, true));
+  });
+
+  test('Freebox : lecture du serveur, débits et phrase d\'état', () {
+    final f = FreeboxInfo.fromJson(jsonDecode('''{"paired":true,"online":true,"model":"Freebox v9 (r1)","connection":{"up":true,"state":"up","media":"ftth",
+      "rate_down":10525000,"rate_up":9000,"bandwidth_down":8000000000,"bandwidth_up":8000000000,"bytes_down":1,"bytes_up":1},
+      "wifi":{"enabled":true,"planned_off":false},"rights":{"settings":false,"calls":true},"devices_active":9,"devices_known":14,"missed_calls":2}'''));
+    expect((f.online, f.up, f.wifi, f.canChange, f.devicesActive, f.missedCalls), (true, true, true, false, 9, 2));
+    expect((bitrate(f.rateDown), bitrate(f.rateUp)), ('84,2 Mbit/s', '72 kbit/s'));
+    expect(freeboxSentence(f), 'Connectée à Internet');
+    expect(freeboxSentence(FreeboxInfo.fromJson(null)), 'Ne répond pas');
+    expect(LanDevice.list(jsonDecode('[{"id":"a","name":"PC","kind":"workstation","vendor":"","mac":"02:00:00:00:00:01","active":true}]')).single.ip, '');
   });
 
   test('journal (journal_sync)', () {

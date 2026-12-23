@@ -1484,6 +1484,39 @@ impl Remote {
         self.call("vacuum_scan", json!([timeout.as_secs().max(1)])).await.unwrap_or_default()
     }
 
+    // ----- Freebox -----
+    /// Une Freebox est-elle associée ? (Lecture rare et légère, pour le menu.)
+    pub fn freebox_paired(&self) -> bool {
+        self.read_every("freebox_paired", json!([]), Duration::from_secs(5)).unwrap_or(false)
+    }
+    pub fn freebox(&self) -> Option<crate::hub::FreeboxView> {
+        self.read_every("freebox", json!([]), Duration::from_millis(1000))
+    }
+    pub fn freebox_devices(&self) -> Vec<crate::freebox::LanDevice> {
+        self.read_every("freebox_devices", json!([]), Duration::from_secs(5)).unwrap_or_default()
+    }
+    pub fn freebox_calls(&self) -> Vec<crate::freebox::PhoneCall> {
+        self.read_every("freebox_calls", json!([]), Duration::from_secs(5)).unwrap_or_default()
+    }
+    pub fn freebox_pair(&self) -> Result<()> {
+        self.call_sync("freebox_pair", json!([]))
+    }
+    pub fn freebox_pair_cancel(&self) {
+        self.fire("freebox_pair_cancel", json!([]));
+    }
+    pub fn freebox_remove(&self) -> Result<()> {
+        self.call_sync("freebox_remove", json!([]))
+    }
+    pub async fn freebox_wifi(&self, on: bool) -> Result<()> {
+        self.call("freebox_wifi", json!([on])).await
+    }
+    pub async fn freebox_reboot(&self) -> Result<()> {
+        self.call("freebox_reboot", json!([])).await
+    }
+    pub async fn freebox_calls_read(&self) -> Result<()> {
+        self.call("freebox_calls_read", json!([])).await
+    }
+
     // ----- Import Smart Life (mené par le serveur : les clés n'arrivent jamais ici) -----
     pub fn cloud_start(&self, user_code: &str) -> Result<()> {
         self.call_sync("cloud_start", json!([user_code]))

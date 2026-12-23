@@ -9,6 +9,8 @@ keeps no device, key or password: it signs in to your server and only displays a
   arrow), saved positions, sound, snapshot to share.
 - **Log and alerts**: every entry with who did it (« admin · 192.168.1.20 · HomeSmart Mobile
   (Galaxy …) »), « alerts only » filter, badge for new alerts, live updates.
+- **Freebox** (card under the devices, when one is paired with the server): Internet and throughput,
+  Wi-Fi switch, restart, connected devices, missed calls. Pairing is done from the desktop client.
 - **Account**: server, pinned certificate fingerprint, change identifier and password, sign out.
 - Red banner while **admin / admin** is still in use, as in the desktop client.
 
@@ -31,7 +33,7 @@ server side, planned), recordings playback, settings.
 - Every action is checked by the server against the account's rights and written to the log with
   the account, address and phone name.
 - Safeguards: confirmation before switching on a device whose safety settings ask for it, and before
-  switching off the plug that powers the server's PC.
+  switching off the plug that powers the server's PC, turning the Freebox's Wi-Fi off or restarting it.
 
 ## Using it
 
@@ -110,7 +112,7 @@ module needs Visual Studio's ATL), so the session is not kept between launches t
   ```
 
   sign-in and fingerprint, devices, a plug switched with its author in the log, a camera image,
-  a snapshot downloaded, resuming by token, sign-out.
+  a snapshot downloaded, the simulated Freebox read and its Wi-Fi switched, resuming by token, sign-out.
 - Screens, with a screenshot of each (`HOMESMART_SHOTS`, default `build/screenshots`):
 
   ```bash

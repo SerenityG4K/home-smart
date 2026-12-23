@@ -84,6 +84,17 @@ async fn thin_client_drives_the_server() {
     let entry = until("action au journal", 10, || remote.alerts(50).into_iter().find(|e| e.device == plug.id && e.by.contains("admin · 127.0.0.1"))).await;
     assert!(entry.by.contains("HomeSmart"), "{}", entry.by);
 
+    // Freebox simulée : lue par le cache, Wi-Fi coupé puis rallumé, inscrit au nom de l'auteur.
+    until("Freebox associée", 10, || remote.freebox_paired().then_some(())).await;
+    let fb = until("Freebox lue", 15, || remote.freebox().filter(|v| v.online && v.connection.is_some() && v.wifi.is_some() && v.devices_active > 0)).await;
+    assert!(fb.rights.settings && fb.connection.unwrap().up);
+    assert_eq!(until("appareils du réseau", 10, || Some(remote.freebox_devices()).filter(|l| !l.is_empty())).await.len(), fb.devices_known);
+    assert!(!until("appels", 10, || Some(remote.freebox_calls()).filter(|l| !l.is_empty())).await.is_empty());
+    remote.freebox_wifi(false).await.unwrap();
+    until("Wi-Fi coupé", 10, || remote.freebox().filter(|v| v.wifi.as_ref().is_some_and(|w| !w.enabled))).await;
+    remote.freebox_wifi(true).await.unwrap();
+    until("Wi-Fi au journal", 10, || remote.alerts(50).into_iter().find(|e| e.device_name == "Freebox" && e.message == "Wi-Fi coupé" && e.by.contains("admin · 127.0.0.1"))).await;
+
     // Images de la caméra simulée (JPEG décodé ici).
     let cam = until("caméras", 10, || remote.cameras().into_iter().find(|c| c.name == "Salon")).await;
     let frame = until("image", 30, || {

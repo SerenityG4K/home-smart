@@ -44,6 +44,9 @@ pub enum Icon {
     Alert,
     Vacuum,
     Stop,
+    Wifi,
+    Phone,
+    Screen,
 }
 
 impl From<&Kind> for Icon {
@@ -263,6 +266,20 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.circle(12.0, 12.0, 8.5);
             pen.circle(12.0, 9.0, 2.4);
             pen.arc(12.0, 12.0, 5.8, 25.0, 155.0);
+        }
+        Icon::Wifi => {
+            for r in [4.2, 8.4, 12.6] {
+                pen.arc(12.0, 18.0, r, 225.0, 315.0);
+            }
+            pen.dot(12.0, 18.0, 1.6);
+        }
+        Icon::Phone => {
+            pen.rounded(6.5, 2.5, 17.5, 21.5, 2.5);
+            pen.line(&[(10.5, 18.6), (13.5, 18.6)]);
+        }
+        Icon::Screen => {
+            pen.rounded(2.5, 4.5, 21.5, 16.5, 2.0);
+            pen.line(&[(8.5, 20.0), (15.5, 20.0)]);
         }
         Icon::Stop => pen.fill(&[(7.0, 7.0), (17.0, 7.0), (17.0, 17.0), (7.0, 17.0)]),
         Icon::Alert => {
