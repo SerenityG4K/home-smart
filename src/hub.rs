@@ -37,10 +37,14 @@ mod scenarios;
 mod cameras;
 mod vacuums;
 mod freebox;
+mod ha;
+mod native;
+mod things;
 pub use analysis::{Analysis, KnownFaceView, ModelInstall, VisionStatus};
 pub use brief::{BriefKind, DeviceBrief};
 pub use listening::{calls_for_help, missing_mb as listen_missing_mb, Listening, HELP_WORDS};
 pub use cameras::{CameraPatch, CameraView, FfmpegStatus, PlaybackView, TestReport};
+pub use ha::{HaRun, HA_ID};
 pub use freebox::{FreeboxView, Pairing as FreeboxPairing, RateSample, FREEBOX_ID};
 pub use vacuums::{read_link as read_vacuum_link, run_link as run_vacuum_link, test_link as test_vacuum_link, VacuumPatch, VacuumView};
 pub use crate::problems::{Problem, ProblemKind};
@@ -191,6 +195,10 @@ pub struct Hub {
     vac_watch: Mutex<HashMap<String, vacuums::VacWatch>>,
     /// Freebox associée : derniers relevés, association en cours.
     freebox: Mutex<freebox::FreeboxState>,
+    /// Intégrations Home Assistant : module, appareils, formulaires ouverts.
+    ha: Mutex<ha::HaHub>,
+    native: Mutex<native::NativeHub>,
+    things: Mutex<things::Things>,
 }
 
 fn non_empty(s: Option<String>) -> Option<String> {
@@ -223,6 +231,9 @@ impl Hub {
             vacuums: RwLock::default(),
             vac_watch: Mutex::default(),
             freebox: Mutex::default(),
+            ha: Mutex::default(),
+            native: Mutex::default(),
+            things: Mutex::default(),
         }))
     }
 
@@ -252,6 +263,8 @@ impl Hub {
         self.start_cameras();
         self.start_vacuums();
         self.start_freebox();
+        self.start_ha();
+        self.start_native();
         self.start_vision();
         if discovery {
             self.start_discovery();
@@ -289,6 +302,13 @@ impl Hub {
         self.end_session_watch();
         self.save_energy();
         self.save_presence();
+    }
+
+    /// Arrêt complet : attend aussi que les intégrations et les réseaux radio aient rendu leurs dernières
+    /// données.
+    pub async fn shutdown_all(&self) {
+        tokio::join!(self.stop_ha(), self.stop_native());
+        self.shutdown();
     }
 
     fn save_energy(&self) {
@@ -364,7 +384,7 @@ impl Hub {
         if id.is_empty() {
             return String::new();
         }
-        self.handle(id).map(|h| h.name()).or_else(|| self.camera_name(id)).or_else(|| self.vacuum_name(id)).or_else(|| (id == FREEBOX_ID).then(|| "Freebox".to_string())).unwrap_or_default()
+        self.handle(id).map(|h| h.name()).or_else(|| self.camera_name(id)).or_else(|| self.vacuum_name(id)).or_else(|| self.ha_name(id)).or_else(|| (id == FREEBOX_ID).then(|| "Freebox".to_string())).unwrap_or_default()
     }
 
     fn record(&self, e: Entry) {
@@ -593,6 +613,10 @@ impl Hub {
     /// Allume/éteint via le DP principal (toutes les sorties d'une multiprise),
     /// ou `dp` s'il est précisé.
     pub async fn power(&self, id: &str, on: bool, dp: Option<String>, source: Source) -> Result<String> {
+        if crate::ha::is_id(id) {
+            self.ha_power_or_refuse(id, on, source).await?;
+            return Ok(String::new());
+        }
         // Aspirateur robot : « allumer » le lance, « éteindre » le renvoie à sa base.
         if dp.is_none() && self.is_vacuum(id) {
             let cmd = if on { crate::vacuum::Command::Start } else { crate::vacuum::Command::Dock };
@@ -626,7 +650,13 @@ impl Hub {
         self.set_dps(id, m, source).await
     }
 
-    pub fn refresh(&self, id: &str) -> Result<()> {
+    pub fn refresh(self: &Arc<Self>, id: &str) -> Result<()> {
+        if crate::ha::is_id(id) {
+            self.ha_device(id).ok_or_else(|| anyhow!("appareil inconnu"))?;
+            let (hub, id) = (self.clone(), id.to_string());
+            tokio::spawn(async move { hub.ha_refresh(&id).await });
+            return Ok(());
+        }
         let h = self.handle(id).ok_or_else(|| anyhow!("appareil inconnu"))?;
         let _ = h.tx.try_send(Command::Refresh);
         Ok(())
@@ -768,7 +798,7 @@ impl Hub {
     /// Crée (id 0) ou remplace un programme. Renvoie son identifiant.
     pub fn save_schedule(&self, mut s: Schedule) -> Result<u64> {
         s.validate().map_err(|e| anyhow!(e))?;
-        if self.handle(&s.device).is_none() && !self.is_vacuum(&s.device) {
+        if self.handle(&s.device).is_none() && !self.is_vacuum(&s.device) && !self.ha_can_power(&s.device) {
             bail!("appareil inconnu");
         }
         if s.action.for_vacuum() && !self.is_vacuum(&s.device) {

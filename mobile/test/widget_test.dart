@@ -3,9 +3,13 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:homesmart_mobile/api/connection.dart';
+import 'package:homesmart_mobile/api/ha.dart';
 import 'package:homesmart_mobile/api/models.dart';
+import 'package:homesmart_mobile/api/native.dart';
 import 'package:homesmart_mobile/api/protocol.dart';
 import 'package:homesmart_mobile/ui/freebox_page.dart';
+import 'package:homesmart_mobile/ui/ha_form.dart';
+import 'package:material_ui/material_ui.dart';
 
 Uint8List _camMsg(int kind, String cam, List<int> rest) => Uint8List.fromList([kind, utf8.encode(cam).length, ...utf8.encode(cam), ...rest]);
 
@@ -98,6 +102,68 @@ void main() {
     expect(freeboxSentence(f), 'Connectée à Internet');
     expect(freeboxSentence(FreeboxInfo.fromJson(null)), 'Ne répond pas');
     expect(LanDevice.list(jsonDecode('[{"id":"a","name":"PC","kind":"workstation","vendor":"","mac":"02:00:00:00:00:01","active":true}]')).single.ip, '');
+  });
+
+  group('intégrations Home Assistant', () {
+    test('appareil lu, commandes rangées par usage', () {
+      final d = HaDevice.fromJson((jsonDecode('''{"id":"ha-1","entry":"e","domain":"wled","integration":"WLED","name":"Ruban","online":true,"main":"light.r","kind":"light",
+        "summary":"60 %","on":true,"room":"Salon","confirm_on":false,"confirm_off":false,"hidden":false,"entities":[
+        {"id":"light.r","kind":"light","name":"Lumière","ok":true,"state":"on","controls":[{"key":"on","type":"switch","label":"Allumé","value":true},{"key":"brightness","type":"range","label":"Luminosité","value":60,"min":1,"max":100,"unit":"%"}]},
+        {"id":"number.v","kind":"number","name":"Vitesse","cat":"config","ok":true,"controls":[{"key":"value","type":"range","label":"Valeur","value":128,"min":0,"max":255}]},
+        {"id":"sensor.c","kind":"sensor","name":"Courant","cat":"diagnostic","ok":true,"text":"0,4 A"},
+        {"id":"sensor.w","kind":"sensor","name":"Wi-Fi","cat":"diagnostic","disabled":true}]}''') as Map).cast<String, Object?>());
+      expect((d.lit, d.canSwitch, d.others.length, d.settings.single.name, d.measures.single.text), (true, true, 0, 'Vitesse', '0,4 A'));
+      expect(d.mainEntity!.control('brightness')!.unit, '%');
+    });
+
+    test('recherche sans accents, la plus proche d\'abord', () {
+      const all = [HaIntegration(domain: 'met', name: 'Météo'), HaIntegration(domain: 'hue_ble', name: 'Philips Hue BLE', brand: 'Philips'), HaIntegration(domain: 'hue', name: 'Hue', brand: 'Philips')];
+      expect(search(all, 'hue').map((i) => i.domain), ['hue', 'hue_ble']);
+      expect(search(all, 'METEO').map((i) => i.domain), ['met']);
+      expect(const HaIntegration(domain: 'x', name: 'X', browser: true).note, contains('pas possible'));
+    });
+
+    test('champs obligatoires, sections comprises', () {
+      final fields = HaField.list(jsonDecode('[{"key":"host","label":"Adresse","kind":"text","required":true},{"key":"ssl","label":"SSL","kind":"bool","value":true},{"key":"plus","label":"Plus","kind":"section","fields":[{"key":"port","label":"Port","kind":"number","value":80}]}]'));
+      final draft = HaField.initial(fields);
+      expect(draft, {'ssl': true, 'plus': {'port': 80}});
+      expect(HaField.missing(fields, draft)!.key, 'host');
+      draft['host'] = '192.168.1.9';
+      expect(HaField.missing(fields, draft), isNull);
+      expect((parseNumber('12,5'), parseNumber(' 1 200 '), parseNumber('abc')), (12.5, 1200.0, null));
+    });
+
+    testWidgets('un mot de passe déjà enregistré ne change que s\'il est remplacé', (tester) async {
+      final fields = HaField.list([
+        {'key': 'host', 'label': 'Adresse', 'kind': 'text', 'required': true, 'value': '192.168.1.9'},
+        {'key': 'password', 'label': 'Mot de passe', 'kind': 'text', 'secret': true, 'required': true, 'value': mask},
+      ]);
+      final draft = HaField.initial(fields);
+      await tester.pumpWidget(MaterialApp(home: Scaffold(body: HaFields(fields: fields, draft: draft))));
+      final password = find.byKey(const Key('field-password'));
+      await tester.tap(password);
+      await tester.pump();
+      expect(draft.containsKey('password'), isFalse, reason: 'vidé dès qu\'on y entre');
+      await tester.tap(find.byKey(const Key('field-host')));
+      await tester.pump();
+      expect(draft['password'], mask, reason: 'laissé vide : inchangé');
+      await tester.enterText(find.descendant(of: password, matching: find.byType(EditableText)), 'nouveau');
+      await tester.pump();
+      expect(draft['password'], 'nouveau');
+    });
+  });
+
+  test('réseaux natifs : état, ajout en cours, protocole inconnu ignoré', () {
+    final nets = NetView.list(jsonDecode('''[
+      {"protocol":"zigbee","state":"ready","port":"COM3","info":[{"label":"Canal","text":"15"}],"devices":2,
+       "pairing":{"left":42,"found":[{"device":"zb-1","name":"Prise","step":"Prêt : Tuya TS011F","done":true}],"ask":{"text":"Code ?","kind":"text","hint":"5 chiffres"}}},
+      {"protocol":"plus_tard","state":"absent"}]'''));
+    expect(nets, hasLength(1));
+    final z = nets.single;
+    expect((z.protocol, z.state, z.devices, z.info.single), (Protocol.zigbee, 'ready', 2, ('Canal', '15')));
+    expect((z.pairing.left, z.pairing.found.single.done, z.pairing.question), (42, true, 'Code ?'));
+    expect((Protocol.of('zb-1'), Protocol.of('ha-1')), (Protocol.zigbee, null));
+    expect((Protocol.bridgeOf('mt-51a70003-4'), Protocol.bridgeOf('mt-51a70003'), Protocol.bridgeOf('mq-a-b')), ('mt-51a70003', null, null));
   });
 
   test('journal (journal_sync)', () {

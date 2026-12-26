@@ -308,8 +308,8 @@ impl App {
             self.select(&v.id);
         }
         let tip = match v.status.activity {
-            Activity::Cleaning => "Clic : pause · clic droit ou « ⋯ » : détails",
-            _ if v.online => "Clic : nettoyer · clic droit ou « ⋯ » : détails",
+            Activity::Cleaning => "Clic : pause · clic droit ou trois points : détails",
+            _ if v.online => "Clic : nettoyer · clic droit ou trois points : détails",
             _ => "Clic : détails",
         };
         resp.on_hover_text(tip);

@@ -7,6 +7,9 @@ mod cloud_import;
 mod energy_ui;
 mod freebox_ui;
 mod fx;
+mod ha_add;
+mod ha_ui;
+mod native_ui;
 mod house;
 mod icons;
 mod panel;
@@ -213,6 +216,8 @@ pub struct App {
     vac: vacuum_ui::VacUi,
     /// Page Freebox : demande à confirmer, commande en cours d'envoi.
     fbx: freebox_ui::FreeboxUi,
+    /// Intégrations Home Assistant : appareils, panneau, fenêtre d'ajout, formulaires.
+    ha: ha_ui::HaUi,
     /// Mises à jour du client (releases signées).
     upd: updates::ClientUpdates,
 }
@@ -221,6 +226,7 @@ pub struct App {
 enum Tile<'a> {
     Dev(&'a DeviceView),
     Vac(&'a homesmart::hub::VacuumView),
+    Ha(&'a homesmart::ha::HaDevice),
     Cam(&'a homesmart::hub::CameraView),
 }
 
@@ -429,6 +435,7 @@ impl App {
             sec: security_ui::SecUi::new(&hub_profile),
             vac: vacuum_ui::VacUi::default(),
             fbx: freebox_ui::FreeboxUi::default(),
+            ha: ha_ui::HaUi::default(),
             upd: updates::ClientUpdates::new(),
         };
         let mut app = app;
@@ -452,6 +459,7 @@ impl App {
             self.safety_form = None;
             self.sched_form = None;
             self.tab = panel::PanelTab::Control;
+            self.ha.reset();
         }
     }
 
@@ -734,6 +742,7 @@ impl App {
     fn dashboard(&mut self, ui: &mut Ui, devices: &[DeviceView]) {
         let cams = self.hub.cameras();
         let vacs = self.hub.vacuums();
+        let extra: Vec<homesmart::ha::HaDevice> = self.ha.devices.iter().filter(|d| !d.hidden).cloned().collect();
         widgets::page_header(ui, "Maison", |ui| {
             if widgets::round_button(ui, Icon::Plus, true).on_hover_text("Ajouter un appareil").clicked() {
                 self.open_add();
@@ -743,7 +752,7 @@ impl App {
                 self.view = View::House;
             }
         });
-        if !devices.is_empty() || !vacs.is_empty() {
+        if !devices.is_empty() || !vacs.is_empty() || !extra.is_empty() {
             let (mut on, mut open) = (0, 0);
             for d in devices.iter().filter(|d| d.online) {
                 let kind = Self::kind_of_view(d);
@@ -753,7 +762,15 @@ impl App {
                     false => {}
                 }
             }
-            let offline = devices.iter().filter(|d| !d.online).count() + vacs.iter().filter(|v| !v.online && v.family != homesmart::vacuum::Family::Tuya).count();
+            for d in extra.iter().filter(|d| d.online && d.lit()) {
+                match d.kind.as_str() {
+                    "cover" | "valve" => open += 1,
+                    // Une serrure ouverte ou un capteur actif n'est pas un appareil allumé.
+                    "lock" | "sensor" | "binary_sensor" | "device_tracker" | "alarm_control_panel" => {}
+                    _ => on += 1,
+                }
+            }
+            let offline = extra.iter().filter(|d| !d.online).count() + devices.iter().filter(|d| !d.online).count() + vacs.iter().filter(|v| !v.online && v.family != homesmart::vacuum::Family::Tuya).count();
             let power: f64 = devices.iter().filter(|d| d.online).filter_map(|d| kinds::power_w(&d.dps, &d.schema)).sum();
             let metering = devices.iter().any(|d| kinds::power_w(&d.dps, &d.schema).is_some());
             let (strong, mut rest) = state_sentence(on, open);
@@ -772,9 +789,10 @@ impl App {
             widgets::lede(ui, &strong, &rest);
         }
         self.problems_banner(ui);
+        self.ha_banner(ui);
         ui.add_space(18.0);
         ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-            if devices.is_empty() && cams.is_empty() && vacs.is_empty() {
+            if devices.is_empty() && cams.is_empty() && vacs.is_empty() && extra.is_empty() {
                 self.empty_state(ui);
                 return;
             }
@@ -793,6 +811,9 @@ impl App {
             }
             for v in &vacs {
                 put(&v.room, Tile::Vac(v));
+            }
+            for d in &extra {
+                put(&d.room, Tile::Ha(d));
             }
             for c in &cams {
                 put(&c.room, Tile::Cam(c));
@@ -827,6 +848,7 @@ impl App {
                             match it {
                                 Tile::Dev(d) => self.tile(ui, d, w),
                                 Tile::Vac(v) => self.vacuum_tile(ui, v, w),
+                                Tile::Ha(d) => self.ha_tile(ui, d, w),
                                 Tile::Cam(c) => self.camera_card(ui, c, vec2(w * span as f32 + gap * (span as f32 - 1.0), TILE_H)),
                             }
                         }
@@ -985,7 +1007,7 @@ impl App {
         } else if resp.clicked() && !(d.online && self.toggle_device(d, &kind)) {
             self.select(&d.id);
         }
-        resp.on_hover_text(if d.online { "Clic : allumer ou éteindre · clic droit ou « ⋯ » : détails" } else { "Clic : détails" });
+        resp.on_hover_text(if d.online { "Clic : allumer ou éteindre · clic droit ou trois points : détails" } else { "Clic : détails" });
     }
 
     // ---- Panneau d'un appareil -----------------------------------------------------------
@@ -1527,6 +1549,8 @@ impl App {
         let mut open_cloud = false;
         let mut open_vacuum = false;
         let mut open_freebox = false;
+        let mut open_ha = false;
+        let mut open_net = None;
         let has_freebox = self.hub.freebox_paired();
         let unknown: Vec<DiscoveredView> = self.hub.discovered().into_iter().filter(|d| !d.known).collect();
         let scanning = self.scan_until.is_some();
@@ -1548,6 +1572,20 @@ impl App {
             }
             if !has_freebox && ui.add(egui::Button::new("Freebox : Internet, Wi-Fi, appareils du réseau").min_size(vec2(ui.available_width(), 36.0))).clicked() {
                 open_freebox = true;
+            }
+            // Un protocole de la maison : HomeSmart le parle lui-même.
+            let nets = homesmart::native::Protocol::ALL;
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 8.0 * (nets.len() as f32 - 1.0)) / nets.len() as f32;
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for p in nets {
+                    if ui.add(egui::Button::new(p.name()).min_size(vec2(w, 36.0))).on_hover_text(native_ui::about(p)).clicked() {
+                        open_net = Some(p);
+                    }
+                }
+            });
+            if ui.add(egui::Button::new("Autres marques : intégrations Home Assistant").min_size(vec2(ui.available_width(), 36.0))).clicked() {
+                open_ha = true;
             }
             ui.add_space(16.0);
             ui.horizontal(|ui| {
@@ -1649,6 +1687,14 @@ impl App {
         if open_freebox {
             self.view = View::Freebox;
             self.selected = None;
+            return;
+        }
+        if let Some(p) = open_net {
+            self.open_network(p);
+            return;
+        }
+        if open_ha {
+            self.ha.add = Some(ha_add::HaAdd::default());
             return;
         }
         if submit {
@@ -1973,7 +2019,7 @@ impl App {
                     "options" => panel::PanelTab::Options,
                     _ => panel::PanelTab::Control,
                 };
-            } else {
+            } else if !self.ha_shot(&sel) {
                 a.select = Some(sel);
             }
         }
@@ -2021,8 +2067,9 @@ impl eframe::App for App {
         self.import_dropped(&ctx);
         let devices = self.hub.list();
         self.problems_now = self.hub.problems();
+        self.ha_tick();
         self.housekeeping(&devices);
-        if self.selected.as_ref().is_some_and(|id| !devices.iter().any(|d| &d.id == id) && !self.hub.is_vacuum(id)) {
+        if self.selected.as_ref().is_some_and(|id| !devices.iter().any(|d| &d.id == id) && !self.hub.is_vacuum(id) && self.ha.device(id).is_none()) {
             self.selected = None;
             self.settings = None;
         }
@@ -2083,8 +2130,13 @@ impl eframe::App for App {
         self.recordings_housekeeping();
         self.device_sheet(&ctx, &devices);
         self.vacuum_sheet(&ctx);
+        self.ha_sheet(&ctx);
         self.add_dialog(&ctx);
         self.vacuum_add_dialog(&ctx);
+        self.ha_add_dialog(&ctx);
+        self.network_dialog(&ctx);
+        self.ha_form_dialog(&ctx);
+        self.ha_ask_dialog(&ctx);
         self.add_camera_dialog(&ctx);
         self.cloud_dialog(&ctx);
         self.prefs_dialog(&ctx);

@@ -448,7 +448,7 @@ impl Server {
         let me = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-            me.hub.shutdown();
+            me.hub.shutdown_all().await;
             if std::env::var_os("INVOCATION_ID").is_some() {
                 std::process::exit(RESTART_EXIT);
             }

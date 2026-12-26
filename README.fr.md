@@ -22,6 +22,10 @@ cloud, pas de service tiers.
   état, batterie, erreurs, usure ; programmes et scénarios (« maison vide → nettoyer »).
 - **Freebox**, en local et sans compte Free : débit en direct, coupures d'Internet au journal, Wi-Fi
   à couper ou rallumer, redémarrage, appareils du réseau (et ceux jamais vus), disques, appels manqués.
+- **Zigbee, Z-Wave, Matter et MQTT** parlés directement par le serveur, sans passerelle ni autre
+  logiciel : une clé USB pour les deux premiers, rien à acheter pour les deux autres.
+- **Intégrations Home Assistant** (module facultatif) : la plupart des marques de son catalogue
+  (environ 1 100 intégrations), sans installer Home Assistant. Chaque appareil a sa tuile sur l'accueil et sa page de contrôle.
 - **Journal complet** : chaque action est enregistrée, quelle que soit son origine.
 - **Détection des problèmes** : extinctions et allumages non demandés (avec leur cause probable :
   bouton, autre application, minuterie de la prise, coupure de courant, protection), appareils hors
@@ -141,6 +145,8 @@ KeePassXC avec son intégration Secret Service).
 - **Windows** : au premier lancement, autorise HomeSmart sur le réseau **privé** (sinon la découverte ne voit rien).
 - **Linux** : ouvre en entrée les ports UDP **6666, 6667 et 7000** (annonces des appareils).
 - Le pilotage passe par le port TCP **6668** des appareils (sortant, rien à ouvrir).
+- **Matter** : ouvre en entrée le port UDP **5353** (annonces mDNS) et garde l'IPv6 actif sur le réseau.
+- **MQTT**, avec le serveur de HomeSmart : ouvre en entrée le port TCP **1883**.
 
 ## La clé locale : le point important
 
@@ -790,6 +796,73 @@ vérifié avec les certificats racines de Free. Rien ne passe par un cloud ni pa
   parental, réveil d'un appareil à distance.
 - Démo (`--demo`) : une Freebox simulée, déjà associée.
 
+### Zigbee, Z-Wave, Matter et MQTT
+
+HomeSmart parle lui-même ces quatre protocoles : ni passerelle de marque, ni Home Assistant, ni
+Zigbee2MQTT à installer. Leurs appareils ont la même tuile, la même page de contrôle, les mêmes
+protections et les mêmes programmes que les autres. Tout commence par Maison › « + ».
+
+| Protocole | Ce qu'il faut | Ajouter un appareil |
+|---|---|---|
+| **Zigbee** | une clé USB branchée au serveur (Silicon Labs : SkyConnect, Sonoff ZBDongle-E… ; Texas Instruments : Sonoff ZBDongle-P…), ou un pont réseau (`tcp://adresse:port`, par exemple un SLZB-06) | « Ajouter un appareil », puis son mode ajout (souvent un appui long) |
+| **Z-Wave** | une clé USB Z-Wave (Aeotec, Zooz, ZWA-2…), ou un pont réseau | « Ajouter un appareil », puis son bouton ; le code écrit dessus est demandé s'il est chiffré |
+| **Matter** | rien : tout passe par le réseau de la maison | son **code de partage**, donné par l'application où il marche déjà |
+| **MQTT** | rien : HomeSmart a son propre serveur MQTT ; ou celui de la maison (Mosquitto…) | il apparaît tout seul dès qu'il s'annonce (Tasmota, ESPHome, Zigbee2MQTT…) |
+
+- **Un réseau déjà présent sur une clé est repris**, jamais effacé : « Repartir d'un réseau neuf »
+  existe, avec confirmation. Une clé ne sert qu'à un logiciel à la fois. En Z-Wave, les appareils
+  chiffrés par un autre logiciel (serrures, détecteurs récents) sont à retirer puis à ajouter.
+- **Z-Wave** : chaque partie du monde a ses fréquences. Si une clé neuve ne trouve aucun appareil,
+  règle sa « Région radio » sur ton pays, dans la page du réseau (clés récentes, série 700 et plus).
+- **Zigbee** : ampoules, prises, volets, capteurs, boutons, thermostats, serrures ; les appareils
+  Tuya « à points de données » courants sont reconnus, les autres affichent leurs numéros.
+- **Matter** : HomeSmart est une application de plus pour l'appareil, à côté d'Apple Maison, Google
+  Home ou Alexa. Un appareil jamais installé s'ajoute **d'abord** avec l'une d'elles, qui le met sur le
+  Wi-Fi (HomeSmart n'utilise pas le Bluetooth), puis se partage. Un appareil Thread garde besoin de
+  son routeur (HomePod, Nest Hub…). Le registre public des fabricants Matter, téléchargé à la première
+  activation, sert à refuser les copies. Les appareils d'un pont (Hue, IKEA…) arrivent avec lui.
+- **MQTT** : le serveur de HomeSmart n'accepte que le réseau local, avec un mot de passe créé pour toi
+  et montré à la demande. Il écoute sur le port TCP 1883, à ouvrir dans le pare-feu du serveur.
+- **Au journal** : chaque commande avec son auteur, chaque ajout et retrait, les appuis sur les boutons.
+- **Clés de chiffrement** : rangées chiffrées, un fichier par protocole (`homesmart.zwave.json`,
+  `homesmart.matter.json`…). Garde un export du serveur : sans ces clés, les appareils Z-Wave chiffrés
+  et Matter sont à ajouter de nouveau.
+- **Téléphone** : les mêmes réseaux au bas de l'onglet Appareils, ajout compris.
+- **Ce qui est vérifié** : les pilotes passent par leurs vrais octets contre des clés et des appareils
+  simulés ; Matter, contre un appareil virtuel écrit avec une autre bibliothèque. **Aucune vraie clé
+  ni aucun appareil du commerce n'a encore été essayé** : tes retours sont bienvenus.
+- Démo (`--demo`) : une petite maison simulée par protocole.
+
+### Intégrations Home Assistant
+
+Le serveur peut faire tourner les intégrations de Home Assistant (Philips Hue, WLED, Sonos, Shelly,
+Google Cast…) sans que Home Assistant soit installé : il n'en garde que le cœur, sans interface
+ni port ouvert, et présente leurs appareils comme les siens.
+
+- **Installation** : Maison › « + » › « Autres marques : intégrations Home Assistant ». Le module se
+  télécharge à ce moment-là, une seule fois (environ 700 Mo de disque, 200 Mo de mémoire quand il
+  tourne). Sans lui, rien n'est téléchargé ni lancé.
+- **Ajout** : les appareils trouvés sur le réseau sont proposés en premier ; sinon, cherche la marque
+  puis remplis le formulaire de l'intégration (adresse, compte, code d'appairage…).
+- **Accueil** : une tuile par appareil, dans sa pièce, avec son état et son interrupteur.
+- **Page de contrôle** : toutes les commandes de l'appareil, ses réglages, ses mesures et son
+  diagnostic, les actions propres à l'intégration, les éléments que celle-ci masque d'origine, le nom,
+  la pièce, les protections et les programmes.
+- **Protections** : le serveur demande confirmation avant d'allumer un chauffage ou un chauffe-eau, et
+  dans les deux sens pour les prises Tuya. Ça se règle appareil par appareil.
+- **Journal** : chaque commande avec son auteur, comme pour les autres appareils.
+- **Accès enregistrés** : mots de passe et jetons sont chiffrés dans `homesmart.integrations.json`.
+  Quelques intégrations écrivent en plus leur propre fichier (clé ou certificat d'appairage :
+  Android TV, Harmony, HomeKit, KNX…) dans le dossier `integrations`, lisible par le seul compte du serveur.
+- **Téléphone** : les mêmes cartes, la même page et l'ajout ; les programmes restent sur le bureau.
+- **Limites** : les intégrations qui renvoient vers un site pour s'autoriser (connexion OAuth) ne
+  passent pas ; quelques-unes demandent un compilateur C pour s'installer (ESPHome, Xiaomi miIO sous
+  Windows) ; les flux des caméras ne sont pas affichés ; sur un serveur Linux installé en service, le
+  Bluetooth est fermé par la protection du service. Pas de module sous Windows ARM. Zigbee, Z-Wave,
+  Matter et MQTT n'en ont pas besoin : HomeSmart les parle lui-même (voir plus haut).
+- Beaucoup d'intégrations passent par le cloud du fabricant : leur fiche le dit avant l'ajout.
+- Démo (`--demo`) : un ruban LED, une enceinte et un radiateur simulés, avec un petit catalogue.
+
 ### Qualité mesurée sur des données réelles
 
 `homesmart-cli vision eval …` et `homesmart-cli listen eval …` mesurent les modèles sur des jeux
@@ -1020,6 +1093,11 @@ factices.
 | `src/hub/vacuums.rs` | un acteur par robot hors Tuya ; vue commune, commandes journalisées, fin de nettoyage, erreurs → problèmes |
 | `src/freebox/` | Freebox : client de l'API locale (association, session, lectures, commandes), certificats racines de Free (`racines.pem`), fausse Freebox pour la démo et les tests (`sim.rs`) |
 | `src/hub/freebox.rs` | association, relevés (plus fréquents quand la page est ouverte), commandes et événements au journal |
+| `src/native/` | protocoles parlés directement : Zigbee (`zigbee/` : clés Silicon Labs et Texas Instruments, langage ZCL), Z-Wave (`zwave/`), Matter (`matter/`), MQTT (`mqtt/` : serveur intégré, annonces) ; maisons simulées dans chaque `sim.rs` |
+| `src/hub/native.rs` | leurs réseaux : démarrage, ajout, retrait, journal ; clés chiffrées, un fichier par protocole |
+| `src/hub/things.rs` | tuiles, commandes et protections communes à ces protocoles et aux intégrations |
+| `src/ha/` | intégrations Home Assistant : installation du module (`install.rs`), processus et messages (`link.rs`), hôte Python (`host.py`), intégrations simulées (`sim.rs`) |
+| `src/hub/ha.rs` | leurs appareils, commandes, protections et formulaires, inscrits au journal ; accès enregistrés chiffrés |
 | `src/gui/` | l'interface egui (`three.rs` : petit moteur 3D logiciel, `fx.rs` : effets et animations) |
 | `src/sim.rs` | appareils simulés (démo et tests) |
 | `src/bin/cli.rs` | la ligne de commande |

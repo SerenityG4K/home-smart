@@ -89,9 +89,114 @@ void main() {
     expect(find.byKey(const Key('default-credentials')), findsOneWidget, reason: 'bandeau admin/admin');
     await shot('3-appareils');
 
+    // Appareil d'une intégration (simulée) : sa carte, puis sa page avec toutes ses commandes.
+    final list = find.descendant(of: find.byKey(const Key('devices-list')), matching: find.byType(Scrollable)).first;
+    final lamp = find.text('Ruban LED');
+    await tester.scrollUntilVisible(lamp, 300, scrollable: list);
+    await tester.ensureVisible(lamp);
+    await wait(const Duration(milliseconds: 400));
+    await shot('9-integration-carte');
+    await tester.tap(lamp);
+    await waitFor(find.byKey(const Key('ha-device')));
+    await wait(const Duration(seconds: 1));
+    await shot('9-integration-appareil');
+    await tester.scrollUntilVisible(find.text('Réglages de l\'appareil'), 300, scrollable: find.descendant(of: find.byKey(const Key('ha-device')), matching: find.byType(Scrollable)).first);
+    await tester.ensureVisible(find.text('Réglages de l\'appareil'));
+    await wait(const Duration(milliseconds: 400));
+    await tester.tap(find.text('Réglages de l\'appareil'));
+    await wait(const Duration(seconds: 1));
+    await shot('9-integration-reglages');
+    await tester.pageBack();
+    await wait(const Duration(seconds: 1));
+    await tester.pageBack();
+    await wait(const Duration(seconds: 1));
+
+    // Un chauffage : le serveur demande, on refuse, rien ne s'allume.
+    final heater = client.haDevices.firstWhere((d) => d.name == 'Radiateur de la chambre');
+    final heat = find.byKey(Key('ha-switch-${heater.id}'));
+    // Sa pièce est plus haut dans la liste que celle du ruban.
+    await tester.scrollUntilVisible(heat, -300, scrollable: list);
+    await tester.ensureVisible(heat);
+    await wait(const Duration(milliseconds: 400));
+    await tester.tap(heat);
+    await waitFor(find.text('Annuler'));
+    await shot('9-integration-question');
+    await tester.tap(find.text('Annuler'));
+    await wait(const Duration(seconds: 1));
+    expect(client.haDevices.firstWhere((d) => d.id == heater.id).on, isFalse);
+
+    // Réseau Zigbee (clé simulée) : ses appareils, puis un ajout.
+    final zigbee = find.byKey(const Key('net-zigbee'));
+    await tester.scrollUntilVisible(zigbee, 300, scrollable: list);
+    await tester.ensureVisible(zigbee);
+    await wait(const Duration(milliseconds: 400));
+    await tester.tap(zigbee);
+    await waitFor(find.byKey(const Key('net-pair')));
+    await wait(const Duration(seconds: 1));
+    await shot('9-reseau');
+    await tester.tap(find.byKey(const Key('net-pair')));
+    await waitFor(find.textContaining('Prêt : Tuya'));
+    await shot('9-reseau-ajout');
+    await tester.tap(find.byKey(const Key('net-stop')));
+    await waitFor(find.byKey(const Key('net-pair')));
+    await tester.pageBack();
+    await wait(const Duration(seconds: 1));
+
+    // Les autres protocoles ; Matter ajoute avec un code.
+    for (final name in ['zwave', 'mqtt', 'matter']) {
+      final card = find.byKey(Key('net-$name'));
+      await tester.scrollUntilVisible(card, 300, scrollable: list);
+      await tester.ensureVisible(card);
+      await wait(const Duration(milliseconds: 400));
+      await tester.tap(card);
+      await waitFor(find.byKey(const Key('net-pair')));
+      await wait(const Duration(seconds: 1));
+      await shot('9-reseau-$name');
+      if (name == 'zwave') {
+        final region = find.byKey(const Key('net-region'));
+        await tester.ensureVisible(region);
+        await wait(const Duration(milliseconds: 400));
+        await tester.tap(region);
+        await waitFor(find.text('Europe, longue portée'));
+        await wait(const Duration(milliseconds: 600));
+        await shot('9-reseau-zwave-region');
+        await tester.tapAt(const Offset(40, 90));
+        await wait(const Duration(milliseconds: 600));
+      }
+      if (name == 'matter') {
+        await tester.enterText(find.byKey(const Key('net-code')), '3497-011-2332');
+        await wait(const Duration(milliseconds: 300));
+        await tester.tap(find.byKey(const Key('net-pair')));
+        await waitFor(find.text('Ajouté'));
+        await shot('9-reseau-matter-ajout');
+      }
+      await tester.pageBack();
+      await wait(const Duration(seconds: 1));
+    }
+
+    // Ajout : recherche dans le catalogue, puis le formulaire de l'intégration.
+    final integrations = find.byKey(const Key('ha-card'));
+    await tester.scrollUntilVisible(integrations, 300, scrollable: list);
+    await tester.ensureVisible(integrations);
+    await wait(const Duration(milliseconds: 400));
+    await tester.tap(integrations);
+    await waitFor(find.byKey(const Key('ha-list')));
+    await wait(const Duration(seconds: 1));
+    await shot('9-integration-ajout');
+    await tester.enterText(find.byKey(const Key('ha-search')), 'hue');
+    await waitFor(find.byKey(const Key('ha-pick-hue')));
+    await tapVisible(find.byKey(const Key('ha-pick-hue')));
+    await waitFor(find.byKey(const Key('ha-next')));
+    await wait(const Duration(milliseconds: 600));
+    await shot('9-integration-formulaire');
+    await tester.pageBack();
+    await wait(const Duration(seconds: 1));
+    await tester.pageBack();
+    await wait(const Duration(seconds: 1));
+
     // Freebox (simulée) : au bas de la liste, sur sa page à elle.
     final box = find.byKey(const Key('freebox-card'));
-    await tester.scrollUntilVisible(box, 400, scrollable: find.descendant(of: find.byKey(const Key('devices-list')), matching: find.byType(Scrollable)).first);
+    await tester.scrollUntilVisible(box, 400, scrollable: list);
     await tester.ensureVisible(box);
     await wait(const Duration(milliseconds: 400));
     await shot('3-appareils-bas');

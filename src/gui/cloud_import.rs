@@ -28,12 +28,12 @@ impl CloudImport {
 }
 
 /// Modules du QR code (largeur, cases noires).
-fn qr_matrix(content: &str) -> Option<(usize, Vec<bool>)> {
+pub(super) fn qr_matrix(content: &str) -> Option<(usize, Vec<bool>)> {
     let code = qrcode::QrCode::new(content).ok()?;
     Some((code.width(), code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect()))
 }
 
-fn paint_qr(ui: &mut egui::Ui, dark: &[bool], width: usize, size: f32) {
+pub(super) fn paint_qr(ui: &mut egui::Ui, dark: &[bool], width: usize, size: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(12), Color32::WHITE);

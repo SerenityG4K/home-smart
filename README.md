@@ -24,6 +24,10 @@ third-party service.
 - **Freebox** (the router of the French ISP Free), locally and without a Free account: live throughput,
   Internet outages in the log, Wi-Fi on or off, restart, devices on the network (and never-seen
   ones), disks, missed calls.
+- **Zigbee, Z-Wave, Matter and MQTT** spoken directly by the server, with no gateway and no other
+  program: a USB stick for the first two, nothing to buy for the other two.
+- **Home Assistant integrations** (optional module): most brands of its catalogue (about 1,100
+  integrations), without installing Home Assistant. Each device gets its tile on the home screen and its own control page.
 - **Complete log**: every action is recorded, whatever its source.
 - **Problem detection**: unrequested switch-offs and switch-ons (with their likely cause:
   button, another app, the plug's timer, power cut, protection), devices offline
@@ -142,6 +146,8 @@ KeePassXC with its Secret Service integration).
 - **Windows**: on first launch, allow HomeSmart on **private** networks (otherwise discovery sees nothing).
 - **Linux**: open inbound UDP ports **6666, 6667 and 7000** (device broadcasts).
 - Control goes through the devices' TCP port **6668** (outbound, nothing to open).
+- **Matter**: open inbound UDP port **5353** (mDNS announcements) and keep IPv6 enabled on the network.
+- **MQTT**, with HomeSmart's own server: open inbound TCP port **1883**.
 
 ## The local key: the important part
 
@@ -800,6 +806,72 @@ checked against Free's root certificates. Nothing goes through a cloud or a Free
   Wake-on-LAN.
 - Demo (`--demo`): a simulated Freebox, already paired.
 
+### Zigbee, Z-Wave, Matter and MQTT
+
+HomeSmart speaks these four protocols itself: no brand gateway, no Home Assistant, no Zigbee2MQTT to
+install. Their devices get the same tile, the same control page, the same safeguards and the same
+schedules as the others. It all starts at Maison › « + ».
+
+| Protocol | What it takes | Adding a device |
+|---|---|---|
+| **Zigbee** | a USB stick plugged into the server (Silicon Labs: SkyConnect, Sonoff ZBDongle-E…; Texas Instruments: Sonoff ZBDongle-P…), or a network bridge (`tcp://address:port`, an SLZB-06 for instance) | « Ajouter un appareil » (Add a device), then the device's pairing mode (often a long press) |
+| **Z-Wave** | a Z-Wave USB stick (Aeotec, Zooz, ZWA-2…), or a network bridge | « Ajouter un appareil », then its button; the code printed on it is asked for when it is encrypted |
+| **Matter** | nothing: it all goes through the home network | its **sharing code**, given by the app where it already works |
+| **MQTT** | nothing: HomeSmart has its own MQTT server; or the one you already run (Mosquitto…) | it shows up on its own as soon as it announces itself (Tasmota, ESPHome, Zigbee2MQTT…) |
+
+- **A network already on a stick is taken over**, never erased: « Repartir d'un réseau neuf » (start a
+  new network) exists, with a confirmation. A stick serves one program at a time. With Z-Wave, devices
+  encrypted by another program (locks, recent detectors) have to be removed, then added.
+- **Z-Wave**: each part of the world has its own frequencies. If a new stick finds no device, set its
+  « Région radio » (radio region) to your country, in the network's page (recent sticks, 700 series on).
+- **Zigbee**: bulbs, plugs, shutters, sensors, buttons, thermostats, locks; common Tuya "data point"
+  devices are recognised, the others show their numbers.
+- **Matter**: HomeSmart is one more app for the device, next to Apple Home, Google Home or Alexa. A
+  device that was never set up is added with one of them **first**, which puts it on the Wi-Fi
+  (HomeSmart does not use Bluetooth), then shared. A Thread device still needs its border router
+  (HomePod, Nest Hub…). The public registry of Matter manufacturers, downloaded when you first turn
+  Matter on, is what lets HomeSmart refuse counterfeits. The devices of a bridge (Hue, IKEA…) come with it.
+- **MQTT**: HomeSmart's server only accepts the local network, with a password made for you and shown
+  on request. It listens on TCP port 1883, to be opened in the server's firewall.
+- **Log**: every command with its author, every device added or removed, button presses.
+- **Encryption keys**: stored encrypted, one file per protocol (`homesmart.zwave.json`,
+  `homesmart.matter.json`…). Keep an export of the server: without these keys, encrypted Z-Wave
+  devices and Matter devices have to be added again.
+- **Phone**: the same networks at the bottom of the devices tab, adding included.
+- **What is verified**: the drivers go through their real bytes against simulated sticks and devices;
+  Matter, against a virtual device written with another library. **No real stick and no commercial
+  device has been tried yet**: feedback is welcome.
+- Demo (`--demo`): a small simulated house per protocol.
+
+### Home Assistant integrations
+
+The server can run Home Assistant's integrations (Philips Hue, WLED, Sonos, Shelly, Google
+Cast…) without Home Assistant being installed: it only keeps its core, with no interface and no open
+port, and shows their devices like its own.
+
+- **Installing**: Maison › « + » › « Autres marques : intégrations Home Assistant » (Other brands). The
+  module is downloaded at that point, once (about 700 MB of disk, 200 MB of memory while it runs).
+  Without it, nothing is downloaded or started.
+- **Adding**: devices found on the network are offered first; otherwise search for the brand, then
+  fill in the integration's form (address, account, pairing code…).
+- **Home screen**: one tile per device, in its room, with its state and its switch.
+- **Control page**: every command of the device, its settings, readings and diagnostics, the
+  integration's own actions, the items it hides by default, the name, the room, the safeguards and
+  the schedules.
+- **Safeguards**: the server asks before switching on a heater or a water heater, and both ways for
+  Tuya plugs. Set device by device.
+- **Log**: every command with its author, as for the other devices.
+- **Saved credentials**: passwords and tokens are encrypted in `homesmart.integrations.json`. A few
+  integrations also write a file of their own (pairing key or certificate: Android TV, Harmony,
+  HomeKit, KNX…) in the `integrations` folder, readable by the server's account only.
+- **Phone**: the same cards, the same page, and adding; schedules stay on the desktop.
+- **Limits**: integrations that send you to a website to authorize them (OAuth) do not work; a few
+  need a C compiler to install (ESPHome, Xiaomi miIO on Windows); camera streams are not shown; on a
+  Linux server installed as a service, Bluetooth is closed by the service's hardening. No module on
+  Windows ARM. Zigbee, Z-Wave, Matter and MQTT do not need it: HomeSmart speaks them itself (see above).
+- Many integrations go through the manufacturer's cloud: their page says so before you add them.
+- Demo (`--demo`): a simulated LED strip, speaker and heater, with a small catalogue.
+
 ### Quality measured on real data
 
 `homesmart-cli vision eval …` and `homesmart-cli listen eval …` measure the models on public annotated
@@ -1030,6 +1102,11 @@ values.
 | `src/hub/vacuums.rs` | one actor per non-Tuya robot; common view, logged commands, end of cleaning, errors → problems |
 | `src/freebox/` | Freebox: local API client (pairing, session, reads, commands), Free's root certificates (`racines.pem`), fake Freebox for the demo and tests (`sim.rs`) |
 | `src/hub/freebox.rs` | pairing, readings (more frequent while the page is open), commands and events in the log |
+| `src/native/` | protocols spoken directly: Zigbee (`zigbee/`: Silicon Labs and Texas Instruments sticks, the ZCL language), Z-Wave (`zwave/`), Matter (`matter/`), MQTT (`mqtt/`: built-in server, announcements); a simulated house in each `sim.rs` |
+| `src/hub/native.rs` | their networks: starting, adding, removing, log; encrypted keys, one file per protocol |
+| `src/hub/things.rs` | tiles, commands and safeguards shared by these protocols and the integrations |
+| `src/ha/` | Home Assistant integrations: installing the module (`install.rs`), process and messages (`link.rs`), Python host (`host.py`), simulated integrations (`sim.rs`) |
+| `src/hub/ha.rs` | their devices, commands, safeguards and forms, written to the log; saved credentials encrypted |
 | `src/gui/` | the egui interface (`three.rs`: small software 3D engine, `fx.rs`: effects and animations) |
 | `src/sim.rs` | simulated devices (demo and tests) |
 | `src/bin/cli.rs` | the command line |

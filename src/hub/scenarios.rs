@@ -66,7 +66,7 @@ impl Hub {
         } else if !s.camera.is_empty() && self.camera_name(&s.camera).is_none() {
             bail!("caméra inconnue");
         }
-        if self.handle(&s.device).is_none() && !self.is_vacuum(&s.device) {
+        if self.handle(&s.device).is_none() && !self.is_vacuum(&s.device) && !self.ha_can_power(&s.device) {
             bail!("appareil inconnu");
         }
         if s.action.for_vacuum() && !self.is_vacuum(&s.device) {

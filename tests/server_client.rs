@@ -95,6 +95,26 @@ async fn thin_client_drives_the_server() {
     remote.freebox_wifi(true).await.unwrap();
     until("Wi-Fi au journal", 10, || remote.alerts(50).into_iter().find(|e| e.device_name == "Freebox" && e.message == "Wi-Fi coupé" && e.by.contains("admin · 127.0.0.1"))).await;
 
+    // Intégrations Home Assistant simulées : lues par le cache, commandées, formulaire compris.
+    let ruban = until("appareils des intégrations", 15, || remote.ha_devices().into_iter().find(|d| d.name == "Ruban LED")).await;
+    assert_eq!(remote.ha_set(&ruban.id, "light.ruban_led", "brightness", &serde_json::json!(35), false).await.unwrap(), None);
+    until("luminosité", 10, || remote.ha_devices().into_iter().find(|d| d.id == ruban.id && d.summary == "35 %")).await;
+    until("commande au journal", 10, || remote.alerts(50).into_iter().find(|e| e.device == ruban.id && e.message == "Luminosité : 35 %" && e.by.contains("admin · 127.0.0.1"))).await;
+    // Un chauffage : le serveur pose la question au lieu d'agir, et la commande générale est refusée.
+    let radiateur = remote.ha_devices().into_iter().find(|d| d.name == "Radiateur de la chambre").unwrap();
+    assert!(remote.ha_power(&radiateur.id, true, false).await.unwrap().is_some());
+    assert!(remote.power(&radiateur.id, true, None, homesmart::hub::Source::User).await.is_err());
+    assert_eq!(remote.ha_devices().into_iter().find(|d| d.id == radiateur.id).unwrap().on, Some(false));
+    let form = remote.ha_open(&homesmart::ha::HaOpen::Add { domain: "hue".into() }).await.unwrap();
+    assert_eq!((form.kind.as_str(), form.fields[0].key.as_str()), ("form", "host"));
+    let form = remote.ha_next(&form.flow, Some(&serde_json::json!({ "host": "192.168.1.23" }))).await.unwrap();
+    let form = if form.kind == "progress" { remote.ha_next(&form.flow, None).await.unwrap() } else { form };
+    assert_eq!(form.kind, "done", "{}", form.text);
+    let entry = form.entry.unwrap();
+    until("pont ajouté", 10, || remote.ha_devices().into_iter().find(|d| d.entry == entry)).await;
+    remote.ha_remove_entry(&entry).await.unwrap();
+    until("pont retiré", 10, || remote.ha_devices().iter().all(|d| d.entry != entry).then_some(())).await;
+
     // Images de la caméra simulée (JPEG décodé ici).
     let cam = until("caméras", 10, || remote.cameras().into_iter().find(|c| c.name == "Salon")).await;
     let frame = until("image", 30, || {

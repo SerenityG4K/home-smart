@@ -61,6 +61,10 @@ pub async fn prepare_in(dir: PathBuf) -> anyhow::Result<PathBuf> {
     cfg.vacuums.push(vac);
     // Une Freebox simulée, déjà associée (l'association lancée depuis la démo lui parle à elle).
     cfg.freebox = Some(crate::freebox::sim::start_demo().await?);
+    // Des intégrations Home Assistant simulées (lampe, enceinte, radiateur).
+    cfg.ha = Some(crate::ha::HaConfig { sim: true, ..Default::default() });
+    // Un réseau Zigbee sur une fausse clé, avec ses appareils déjà nommés.
+    cfg.native = crate::native::demo_config();
     std::env::set_var("HOMESMART_CAPTURES", dir.join("captures"));
     cfg.save(&path)?;
 

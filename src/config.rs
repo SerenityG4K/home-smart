@@ -60,6 +60,14 @@ pub struct Config {
     /// Freebox associée (connexion, Wi-Fi, appareils du réseau).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freebox: Option<crate::freebox::FreeboxConfig>,
+    /// Module des intégrations Home Assistant, s'il est activé (leurs mots de passe sont à part,
+    /// chiffrés : `ha::store_path`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha: Option<crate::ha::HaConfig>,
+    /// Protocoles parlés directement (Zigbee…) ; leurs données sont à part, chiffrées
+    /// (`native::store_path`).
+    #[serde(default, skip_serializing_if = "crate::native::NativeConfig::is_empty")]
+    pub native: crate::native::NativeConfig,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

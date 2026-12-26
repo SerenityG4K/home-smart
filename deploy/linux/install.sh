@@ -299,6 +299,9 @@ if ! id homesmart >/dev/null 2>&1; then
     say "$(t "system user homesmart" "utilisateur système homesmart")"
     useradd --system --home-dir /var/lib/homesmart --no-create-home --shell "$NOLOGIN" --user-group homesmart
 fi
+# USB radio sticks (Zigbee, Z-Wave) belong to the group of the serial ports: uucp on Arch, else dialout.
+[ -f /etc/arch-release ] && serial_group=uucp || serial_group=dialout
+if getent group "$serial_group" >/dev/null; then usermod -aG "$serial_group" homesmart; fi
 install -d -m 0750 -o root -g homesmart /etc/homesmart
 install -d -m 0700 -o homesmart -g homesmart /var/lib/homesmart
 install -d -m 0750 -o homesmart -g homesmart /var/log/homesmart

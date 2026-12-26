@@ -183,6 +183,7 @@ impl App {
                 out.push(Target { id: v.id, name: v.name, vacuum: true });
             }
         }
+        out.extend(self.ha_programs());
         out
     }
 

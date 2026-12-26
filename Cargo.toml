@@ -91,7 +91,7 @@ server = ["dep:axum", "dep:hyper", "dep:hyper-util", "dep:tokio-rustls", "dep:rc
 # Polices d'icônes (emoji monochromes) embarquées : rendu identique sous Windows et Linux.
 egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"], optional = true }
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"], optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process", "io-util", "signal", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 clap = { version = "4", features = ["derive", "env"] }
@@ -107,11 +107,28 @@ md-5 = "0.10"
 crc32fast = "1"
 base64 = "0.22"
 rand = "0.8"
+# Port série des clés radio (Zigbee, Z-Wave), sans bibliothèque C. BSD-2 ou Apache-2.0.
+serial2-tokio = "0.1.28"
+# Z-Wave : clé radio, chiffrement S0/S2, lecture des appareils, et clé simulée de la démo (MIT).
+zwave-host = "0.2.2"
+zwave-serial = "0.2.2"
+zwave-cc = "0.2.2"
+zwave-sim = "0.2.2"
+tokio-util = { version = "0.7", features = ["codec"] }
+# Matter : réseau de la maison, ajout par code, échanges chiffrés (Apache-2.0). Sans Bluetooth.
+matter-controller = { version = "0.19.0", default-features = false }
+matter-commissioning = "0.11"
+matter-codec = "0.3.2"
+# Modèles (Jinja) des appareils MQTT ; « fuel » borne leur calcul.
+minijinja = { version = "3.1", features = ["fuel", "serde"] }
+minijinja-contrib = { version = "3.1", features = ["pycompat"] }
 ureq = { version = "3", features = ["json"] }
 # Mises à jour : signature Ed25519 des releases (ring est déjà là pour TLS), versions comparées.
 ring = "0.17"
 semver = "1"
 qrcode = { version = "0.14.1", default-features = false }
+# Fuseau horaire du système, donné aux intégrations Home Assistant (déjà tiré par chrono).
+iana-time-zone = "0.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std", "serde"] }
 # Caméras : client RTSP pur Rust, décodeur H.264 (OpenH264 compilé depuis les sources), WS-Security ONVIF.
 retina = "0.4.21"

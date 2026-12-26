@@ -30,7 +30,21 @@ AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-PrivateDevices=yes
+# No hardware, except USB radio sticks (Zigbee, Z-Wave): the service sees /dev, but the kernel lets it
+# open nothing but these serial ports (188: ttyUSB, 166: ttyACM), by group name when the driver is
+# already loaded, by number for a stick plugged in later.
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=char-ttyUSB rw
+DeviceAllow=char-ttyACM rw
+DeviceAllow=/dev/char/188:0 rw
+DeviceAllow=/dev/char/188:1 rw
+DeviceAllow=/dev/char/188:2 rw
+DeviceAllow=/dev/char/188:3 rw
+DeviceAllow=/dev/char/166:0 rw
+DeviceAllow=/dev/char/166:1 rw
+DeviceAllow=/dev/char/166:2 rw
+DeviceAllow=/dev/char/166:3 rw
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

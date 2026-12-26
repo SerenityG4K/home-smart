@@ -6,9 +6,13 @@ library;
 import 'package:material_ui/material_ui.dart';
 
 import '../api/client.dart';
+import '../api/ha.dart';
 import '../api/models.dart';
 import 'common.dart';
 import 'freebox_page.dart';
+import 'ha_add.dart';
+import 'ha_page.dart';
+import 'net_page.dart';
 import 'theme.dart';
 
 class DevicesPage extends StatefulWidget {
@@ -31,20 +35,29 @@ class _DevicesPageState extends State<DevicesPage> {
     if (!client.devicesLoaded) {
       return const Waiting('Lecture des appareils…');
     }
-    if (devices.isEmpty) {
+    // Appareils des intégrations Home Assistant, à leur place dans les pièces.
+    final extra = [for (final d in client.haDevices) if (!d.hidden) d];
+    if (devices.isEmpty && extra.isEmpty) {
       return RefreshIndicator(
         onRefresh: client.refresh,
-        child: ListView(children: const [
-          SizedBox(height: 120),
-          Icon(Icons.devices_other_rounded, size: 48, color: Palette.faint),
-          SizedBox(height: 12),
-          Text('Aucun appareil sur ce serveur.\nAjoute-les depuis le client de bureau.', textAlign: TextAlign.center, style: TextStyle(color: Palette.muted)),
+        child: ListView(padding: const EdgeInsets.symmetric(horizontal: 14), children: [
+          const SizedBox(height: 120),
+          const Icon(Icons.devices_other_rounded, size: 48, color: Palette.faint),
+          const SizedBox(height: 12),
+          const Text('Aucun appareil sur ce serveur.\nAjoute-les depuis le client de bureau.', textAlign: TextAlign.center, style: TextStyle(color: Palette.muted)),
+          if (_networks) Padding(padding: const EdgeInsets.only(top: 14), child: NetCard(client: client)),
+          if (_integrations) Padding(padding: const EdgeInsets.only(top: 28), child: HaAddCard(client: client)),
         ]),
       );
     }
     final rooms = <String, List<DeviceBrief>>{};
     for (final d in devices) {
       rooms.putIfAbsent(d.room ?? '', () => []).add(d);
+    }
+    final more = <String, List<HaDevice>>{};
+    for (final d in extra) {
+      rooms.putIfAbsent(d.room ?? '', () => []);
+      more.putIfAbsent(d.room ?? '', () => []).add(d);
     }
     final names = rooms.keys.toList()
       ..sort((a, b) {
@@ -65,12 +78,21 @@ class _DevicesPageState extends State<DevicesPage> {
               child: Text(room.isEmpty ? 'Sans pièce' : room, style: const TextStyle(color: Palette.muted, fontWeight: FontWeight.w600, letterSpacing: 0.3)),
             ),
             for (final d in rooms[room]!) Padding(padding: const EdgeInsets.only(bottom: 10), child: _card(d)),
+            for (final d in more[room] ?? const <HaDevice>[]) Padding(padding: const EdgeInsets.only(bottom: 10), child: HaDeviceCard(client: client, device: d)),
           ],
           if (client.freeboxPaired) Padding(padding: const EdgeInsets.only(top: 14), child: FreeboxCard(client: client)),
+          if (_networks) Padding(padding: const EdgeInsets.only(top: 14), child: NetCard(client: client)),
+          if (_integrations) Padding(padding: const EdgeInsets.only(top: 14), child: HaAddCard(client: client)),
         ],
       ),
     );
   }
+
+  /// Le module sert déjà, ou ce compte peut l'installer.
+  bool get _integrations => client.haSupported && (client.ha.state != 'absent' || client.can(Perm.settings));
+
+  /// Un réseau sert déjà, ou ce compte peut en ajouter un.
+  bool get _networks => client.nets.any((n) => n.state != 'absent' || client.can(Perm.settings));
 
   bool _isOn(DeviceBrief d, Output o) => _pending[(d.id, o.dp)] ?? o.on;
 

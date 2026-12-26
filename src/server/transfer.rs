@@ -35,6 +35,12 @@ struct Inner {
     /// Galerie des visages (JSON en clair, base64), si elle existe.
     #[serde(default)]
     faces: Option<String>,
+    /// Données des intégrations Home Assistant, mots de passe compris (JSON en clair, base64).
+    #[serde(default)]
+    integrations: Option<String>,
+    /// Données des protocoles natifs (appareils connus, clés), par protocole, de la même façon.
+    #[serde(default)]
+    native: BTreeMap<String, String>,
 }
 
 fn key(passphrase: &str, salt: &[u8], m_kib: u32, t: u32) -> Result<[u8; 32]> {
@@ -60,7 +66,14 @@ pub fn export(config_path: &Path, out: &Path, passphrase: &str) -> Result<usize>
         }
     }
     let faces = crate::protect::read_file(&config_path.with_file_name(FACES), "faces")?.map(|(plain, _)| B64.encode(plain));
-    let inner = serde_json::to_vec(&Inner { config: serde_json::to_value(&cfg)?, files, faces })?;
+    let integrations = crate::protect::read_file(&crate::ha::store_path(config_path), crate::ha::STORE_AS)?.map(|(plain, _)| B64.encode(plain));
+    let mut native = BTreeMap::new();
+    for p in crate::native::Protocol::ALL {
+        if let Some((plain, _)) = crate::protect::read_file(&crate::native::store_path(config_path, p), p.id())? {
+            native.insert(p.id().to_string(), B64.encode(plain));
+        }
+    }
+    let inner = serde_json::to_vec(&Inner { config: serde_json::to_value(&cfg)?, files, faces, integrations, native })?;
     let mut salt = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut salt);
     let (m_kib, t) = (64 * 1024, 3);
@@ -108,6 +121,14 @@ pub fn import(file: &Path, config_path: &Path, passphrase: &str, force: bool) ->
     if let Some(faces) = inner.faces {
         crate::protect::write_file(&config_path.with_file_name(FACES), "faces", &B64.decode(faces)?)?;
     }
+    if let Some(data) = inner.integrations {
+        crate::protect::write_file(&crate::ha::store_path(config_path), crate::ha::STORE_AS, &B64.decode(data)?)?;
+    }
+    for p in crate::native::Protocol::ALL {
+        if let Some(data) = inner.native.get(p.id()) {
+            crate::protect::write_file(&crate::native::store_path(config_path, p), p.id(), &B64.decode(data)?)?;
+        }
+    }
     Ok(secrets)
 }
 
@@ -124,11 +145,12 @@ mod tests {
         cfg.devices.push(crate::config::DeviceConfig { id: "dev1".into(), key: "0123456789abcdef".into(), name: "Prise".into(), ..Default::default() });
         cfg.save(&src).unwrap();
         std::fs::write(src.with_file_name("energy.json"), "{\"devices\":{}}").unwrap();
+        crate::protect::write_file(&crate::ha::store_path(&src), crate::ha::STORE_AS, b"{\"core.config_entries\":\"jeton-hue\"}").unwrap();
         let bundle = dir.join("maison.hstransfer");
         assert!(export(&src, &bundle, "court").is_err());
         assert_eq!(export(&src, &bundle, "une phrase assez longue").unwrap(), 1);
         let raw = std::fs::read_to_string(&bundle).unwrap();
-        assert!(!raw.contains("0123456789abcdef"), "secret en clair dans le transfert");
+        assert!(!raw.contains("0123456789abcdef") && !raw.contains("jeton-hue"), "secret en clair dans le transfert");
         let dst = dir.join("srv").join("homesmart.json");
         assert!(import(&bundle, &dst, "mauvaise phrase secrète", false).is_err());
         assert_eq!(import(&bundle, &dst, "une phrase assez longue", false).unwrap(), 1);
@@ -137,6 +159,8 @@ mod tests {
         assert_eq!(back.devices[0].key, "0123456789abcdef");
         assert!(!std::fs::read_to_string(&dst).unwrap().contains("0123456789abcdef"), "secret rangé à part");
         assert!(dst.with_file_name("energy.json").exists());
+        let (kept, _) = crate::protect::read_file(&crate::ha::store_path(&dst), crate::ha::STORE_AS).unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&kept).contains("jeton-hue"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

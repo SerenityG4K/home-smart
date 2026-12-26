@@ -61,6 +61,18 @@ fn status(path: &Path) -> Result<()> {
     );
     let cams: usize = s.cameras.values().map(|c| usize::from(!c.password.is_empty()) + usize::from(!c.agent.is_empty()) + usize::from(c.tapo.is_some())).sum();
     println!("  {} clé(s) locale(s) d'appareils, {cams} secret(s) de caméras, {} secret(s) d'aspirateurs, {} jeton de Freebox", s.devices.len(), s.vacuums.len(), usize::from(!s.freebox.is_empty()));
+    let store = homesmart::ha::store_path(path);
+    if let Some((_, stored)) = protect::read_file(&store, homesmart::ha::STORE_AS)? {
+        println!("Intégrations Home Assistant : {}", store.display());
+        println!("  {}, {} mot(s) de passe ou jeton(s)", if matches!(stored, Stored::Sealed(_)) { "chiffrées" } else { "en clair" }, homesmart::ha::stored_secrets(path)?.len());
+    }
+    for p in homesmart::native::Protocol::ALL {
+        let store = homesmart::native::store_path(path, p);
+        if let Some((_, stored)) = protect::read_file(&store, p.id())? {
+            println!("Réseau {} : {}", p.name(), store.display());
+            println!("  {}", if matches!(stored, Stored::Sealed(_)) { "données chiffrées" } else { "données en clair" });
+        }
+    }
     Ok(())
 }
 
@@ -218,7 +230,17 @@ fn audit(path: &Path, paths: &[PathBuf], staged: bool) -> Result<()> {
         (false, false) => files_under(paths)?,
         (false, true) => bail!("indique des fichiers ou des dossiers, ou --staged pour ce qui va être commité"),
     };
-    let (needles, tapo) = needles(&Config::load(path)?);
+    let (mut needles, tapo) = needles(&Config::load(path)?);
+    for (value, name) in homesmart::ha::stored_secrets(path)? {
+        if value.len() >= MIN_LEN {
+            needles.push(Needle { bytes: value.into_bytes(), what: format!("mot de passe ou jeton de l'intégration « {name} »") });
+        }
+    }
+    for (value, name) in homesmart::native::stored_secrets(path)? {
+        if value.len() >= MIN_LEN {
+            needles.push(Needle { bytes: value.into_bytes(), what: format!("clé ou mot de passe du réseau {name}") });
+        }
+    }
     let mut found = 0;
     for (name, content) in &files {
         for (line, what) in scan(content, &needles, &tapo) {

@@ -322,7 +322,7 @@ impl Hub {
         }
     }
 
-    pub fn vacuum_refresh(&self, id: &str) {
+    pub fn vacuum_refresh(self: &Arc<Self>, id: &str) {
         if let Some(h) = self.vacuum_handle(id) {
             let _ = h.tx.try_send(VacCmd::Refresh);
         } else {

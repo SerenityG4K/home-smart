@@ -101,6 +101,7 @@ fn use_data_dir(dir: &std::path::Path) {
     };
     set("HOMESMART_CONFIG", dir.join("homesmart.json"));
     set("HOMESMART_MODELS", dir.join("models"));
+    set("HOMESMART_INTEGRATIONS", dir.join("homeassistant"));
     set("HOMESMART_CAPTURES", dir.join("captures"));
     set("HOMESMART_RECORDINGS", dir.join("recordings"));
 }
@@ -244,11 +245,11 @@ fn run(paths: ServerPaths, config_path: PathBuf, demo: bool, listen: Vec<String>
         let serve = server.clone();
         tokio::select! {
             r = serve.serve() => {
-                hub.shutdown();
+                hub.shutdown_all().await;
                 r
             }
             _ = shutdown_signal() => {
-                hub.shutdown();
+                hub.shutdown_all().await;
                 Ok(())
             }
         }

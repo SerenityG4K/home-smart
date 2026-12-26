@@ -9,7 +9,9 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import 'connection.dart';
+import 'ha.dart';
 import 'models.dart';
+import 'native.dart';
 import 'profile.dart';
 import 'protocol.dart';
 
@@ -155,6 +157,17 @@ class HomeSmartClient extends ChangeNotifier {
   /// Une Freebox est associée au serveur (la page se lit à part, seulement quand elle est ouverte).
   bool freeboxPaired = false;
 
+  /// Intégrations Home Assistant : le module et les appareils qui en viennent (vides sur un serveur
+  /// plus ancien).
+  HaView ha = const HaView();
+  List<HaDevice> haDevices = const [];
+
+  /// Le serveur connaît ce module.
+  bool haSupported = false;
+
+  /// Réseaux parlés par le serveur lui-même ; vide s'il est trop ancien.
+  List<NetView> nets = const [];
+
   int get unreadAlerts => journal.where((e) => e.important && e.id > alertsSeen).length;
 
   // ---- Session -----------------------------------------------------------------------------
@@ -261,6 +274,10 @@ class HomeSmartClient extends ChangeNotifier {
     devicesLoaded = false;
     camerasLoaded = false;
     freeboxPaired = false;
+    ha = const HaView();
+    haDevices = const [];
+    haSupported = false;
+    nets = const [];
     journal.clear();
     journalLoaded = false;
     journalLastId = 0;
@@ -568,7 +585,7 @@ class HomeSmartClient extends ChangeNotifier {
     _polling = true;
     try {
       final keys = [
-        for (final m in const ['devices_brief', 'cameras', 'session', 'freebox_paired']) GetKey(m, const [], _hashes[m] ?? 0),
+        for (final m in const ['devices_brief', 'cameras', 'session', 'freebox_paired', 'ha', 'ha_devices', 'native']) GetKey(m, const [], _hashes[m] ?? 0),
       ];
       final id = _nextId++;
       final values = await _request(id, ClientMsg.get(id, keys), const Duration(seconds: 20));
@@ -613,6 +630,16 @@ class HomeSmartClient extends ChangeNotifier {
         return true;
       case 'freebox_paired':
         freeboxPaired = value == true;
+        return true;
+      case 'ha':
+        ha = HaView.fromJson(value);
+        haSupported = true;
+        return true;
+      case 'native':
+        nets = NetView.list(value);
+        return true;
+      case 'ha_devices':
+        haDevices = [for (final d in value is List ? value : const []) if (d is Map) HaDevice.fromJson(d.cast<String, Object?>())];
         return true;
       case 'session':
         final w = welcome;
@@ -696,6 +723,31 @@ class HomeSmartClient extends ChangeNotifier {
   Future<void> setDps(String id, Map<String, Object?> dps) async {
     await call('set_dps', [id, dps]);
     _refreshSoon();
+  }
+
+  // ---- Intégrations Home Assistant ---------------------------------------------------------
+
+  /// Envoie une commande. Une question en retour : le serveur n'a rien fait, il faut la poser puis
+  /// rappeler avec `confirmed`.
+  Future<String?> haSet(String id, String entity, String key, Object? value, {bool confirmed = false}) async {
+    final r = await call('ha_set', [id, entity, key, value, confirmed]);
+    _refreshSoon();
+    return r is String ? r : null;
+  }
+
+  Future<String?> haPower(String id, bool on, {bool confirmed = false}) async {
+    final r = await call('ha_power', [id, on, confirmed]);
+    _refreshSoon();
+    return r is String ? r : null;
+  }
+
+  /// Une étape de formulaire peut attendre l'appareil (bouton à presser) ou télécharger ce qu'il
+  /// faut à l'intégration : délai large.
+  Future<HaForm> haOpen(Map<String, Object?> what) async => HaForm.fromJson(await call('ha_open', [what], const Duration(minutes: 5)));
+  Future<HaForm> haNext(String flow, Object? input) async {
+    final form = HaForm.fromJson(await call('ha_next', [flow, input], const Duration(minutes: 5)));
+    _refreshSoon();
+    return form;
   }
 
   void _refreshSoon() {

@@ -17,6 +17,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use crate::native::Protocol;
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,7 +35,7 @@ const READS: &[&str] = &[
     "camera_playback", "camera_tamper", "camera_vision", "cameras", "config_of", "discovered", "ffmpeg_status", "house", "is_vacuum", "journal_len",
     "journal_path", "journal_sync", "known_faces", "list", "prefs", "presence_day", "problems", "recent_problems", "scenarios", "schedules", "vacuum",
     "vacuum_config", "vacuums", "view", "vision_armed", "vision_events", "vision_settings", "vision_status", "energy_store", "session", "cloud_state",
-    "freebox", "freebox_paired", "freebox_devices", "freebox_calls",
+    "freebox", "freebox_paired", "freebox_devices", "freebox_calls", "ha", "ha_devices", "native",
 ];
 
 /// Droit exigé par une méthode (`None` : méthode inconnue).
@@ -45,8 +46,9 @@ fn perm_of(method: &str) -> Option<Perm> {
     Some(match method {
         // Lectures lentes (caméra interrogée) : appels, mais « Voir ».
         "camera_agent" | "camera_alarm" | "camera_auto_track" | "camera_encoders" | "camera_imaging" | "camera_recording_days" | "camera_tapo_sd" | "camera_thumbnail"
-        | "camera_scan_day" | "download" | "change_credentials" | "sessions" | "revoke_session" | "logout_others" => Perm::View,
-        "power" | "set_dps" | "set_countdown" | "refresh" | "vacuum_command" | "dismiss_problem" | "log" | "freebox_calls_read" => Perm::Control,
+        | "camera_scan_day" | "download" | "change_credentials" | "sessions" | "revoke_session" | "logout_others" | "ha_catalog" | "ha_actions" => Perm::View,
+        "power" | "set_dps" | "set_countdown" | "refresh" | "vacuum_command" | "dismiss_problem" | "log" | "freebox_calls_read" | "ha_set" | "ha_power" | "ha_refresh"
+        | "ha_run" => Perm::Control,
         "camera_want" | "camera_move" | "camera_home" | "camera_goto_preset" | "camera_save_preset" | "camera_remove_preset" | "camera_snapshot" | "camera_stop" | "camera_retry"
         | "camera_play_recording" | "camera_pause_playback" | "camera_stop_playback" | "camera_export_recording" | "camera_cancel_export" | "camera_clear_export"
         | "camera_trigger_alarm" | "camera_set_auto_track" | "listen" | "set_vision_armed" | "enroll_face" | "enroll_face_photo" | "rename_face" | "remove_face" => Perm::Cameras,
@@ -55,7 +57,10 @@ fn perm_of(method: &str) -> Option<Perm> {
         | "set_camera_motion" | "set_camera_tamper" | "set_camera_tapo_password" | "set_camera_agent_settings" | "camera_set_alarm" | "camera_set_encoder"
         | "camera_set_imaging" | "install_ffmpeg" | "refresh_ffmpeg" | "install_vision_models" | "install_listen_models" | "set_vision_accel" | "set_vision_person_model"
         | "add_vacuum" | "update_vacuum" | "remove_vacuum" | "test_vacuum_link" | "vacuum_scan" | "cloud_start" | "cloud_cancel" | "cloud_import" | "demo_action"
-        | "freebox_pair" | "freebox_pair_cancel" | "freebox_remove" | "freebox_wifi" | "freebox_reboot" => Perm::Settings,
+        | "freebox_pair" | "freebox_pair_cancel" | "freebox_remove" | "freebox_wifi" | "freebox_reboot" | "ha_install" | "ha_restart" | "ha_remove_module"
+        | "ha_open" | "ha_next" | "ha_abort" | "ha_show" | "ha_prefs" | "ha_remove_entry" | "ha_reload_entry" | "native_ports"
+        | "native_start" | "native_remove" | "native_pair" | "native_free" | "native_answer" | "native_forget" | "native_reset" | "native_region"
+        | "native_access" => Perm::Settings,
         "security_info" | "connections" | "restart_server" => Perm::Security,
         _ => return None,
     })
@@ -773,6 +778,100 @@ async fn dispatch(server: &Arc<Server>, conn: &Arc<Conn>, call_id: u64, method: 
         }
         "freebox_reboot" => ok(hub.freebox_reboot(U).await?),
         "freebox_calls_read" => ok(hub.freebox_calls_read(U).await?),
+
+        // ----- Intégrations Home Assistant (leurs mots de passe restent sur le serveur) -----
+        "ha" => ok(hub.ha()),
+        "ha_devices" => ok(hub.ha_devices()),
+        "native" => ok(hub.native()),
+        "native_ports" => ok(hub.native_ports().await?),
+        "native_start" => {
+            let (p, setup): (Protocol, crate::native::Setup) = args(a)?;
+            ok(hub.native_start(p, setup, U).await?)
+        }
+        "native_remove" => {
+            let (p,): (Protocol,) = args(a)?;
+            ok(hub.native_remove(p, U).await?)
+        }
+        "native_access" => {
+            let (p,): (Protocol,) = args(a)?;
+            ok(hub.native_access(p, U).await?)
+        }
+        "native_pair" => {
+            let (p, secs, code): (Protocol, u32, String) = args(a)?;
+            ok(hub.native_pair(p, secs, code, U).await?)
+        }
+        "native_free" => {
+            let (p, secs): (Protocol, u32) = args(a)?;
+            ok(hub.native_free(p, secs, U).await?)
+        }
+        "native_answer" => {
+            let (p, text): (Protocol, String) = args(a)?;
+            ok(hub.native_answer(p, text, U).await?)
+        }
+        "native_forget" => {
+            let (id, force): (String, bool) = args(a)?;
+            ok(hub.native_forget(&id, force, U).await?)
+        }
+        "native_region" => {
+            let (p, region): (Protocol, String) = args(a)?;
+            ok(hub.native_region(p, region, U).await?)
+        }
+        "native_reset" => {
+            let (p,): (Protocol,) = args(a)?;
+            ok(hub.native_reset(p, U).await?)
+        }
+        "ha_catalog" => ok(hub.ha_catalog().await?),
+        "ha_install" => ok(hub.ha_install(U)?),
+        "ha_restart" => ok(hub.ha_restart(U).await?),
+        "ha_remove_module" => ok(hub.ha_remove_module(U).await?),
+        "ha_set" => {
+            let (id, entity, key, value, confirmed): (String, String, String, Value, bool) = args(a)?;
+            ok(hub.ha_set(&id, &entity, &key, value, confirmed, U).await?)
+        }
+        "ha_power" => {
+            let (id, on, confirmed): (String, bool, bool) = args(a)?;
+            ok(hub.ha_power(&id, on, confirmed, U).await?)
+        }
+        "ha_refresh" => {
+            let (id,): (String,) = args(a)?;
+            ok(hub.ha_refresh(&id).await?)
+        }
+        "ha_show" => {
+            let (id, entity, on): (String, String, bool) = args(a)?;
+            ok(hub.ha_show(&id, &entity, on, U).await?)
+        }
+        "ha_prefs" => {
+            let (id, p): (String, crate::ha::HaPrefs) = args(a)?;
+            ok(hub.ha_prefs(&id, p, U)?)
+        }
+        "ha_actions" => {
+            let (id,): (String,) = args(a)?;
+            ok(hub.ha_actions(&id).await?)
+        }
+        "ha_run" => {
+            let (id, service, data, confirmed): (String, String, Map<String, Value>, bool) = args(a)?;
+            ok(hub.ha_run(&id, &service, data, confirmed, U).await?)
+        }
+        "ha_open" => {
+            let (what,): (crate::ha::HaOpen,) = args(a)?;
+            ok(hub.ha_open(what, U).await?)
+        }
+        "ha_next" => {
+            let (flow, input): (String, Option<Value>) = args(a)?;
+            ok(hub.ha_next(&flow, input, U).await?)
+        }
+        "ha_abort" => {
+            let (flow,): (String,) = args(a)?;
+            ok(hub.ha_abort(&flow).await?)
+        }
+        "ha_remove_entry" => {
+            let (entry,): (String,) = args(a)?;
+            ok(hub.ha_remove_entry(&entry, U).await?)
+        }
+        "ha_reload_entry" => {
+            let (entry,): (String,) = args(a)?;
+            ok(hub.ha_reload_entry(&entry, U).await?)
+        }
 
         // ----- Import Smart Life (clés gardées sur le serveur) -----
         "cloud_start" => {

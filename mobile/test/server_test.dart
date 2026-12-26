@@ -12,7 +12,9 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:homesmart_mobile/api/client.dart';
+import 'package:homesmart_mobile/api/ha.dart';
 import 'package:homesmart_mobile/api/models.dart';
+import 'package:homesmart_mobile/api/native.dart';
 import 'package:homesmart_mobile/api/profile.dart';
 import 'package:homesmart_mobile/api/protocol.dart';
 
@@ -147,6 +149,66 @@ void main() {
     await until('Wi-Fi coupé au journal, avec son auteur',
         () => client.journal.any((e) => e.deviceName == 'Freebox' && e.message.contains('Wi-Fi coupé') && e.by.contains('HomeSmart Mobile (essai)')),
         timeout: const Duration(seconds: 10));
+
+    // Intégrations Home Assistant (simulées) : commande, protection du chauffage, ajout par formulaire.
+    await until('appareils des intégrations', () => client.ha.state == 'ready' && client.haDevices.length >= 3);
+    HaDevice named(String name) => client.haDevices.firstWhere((d) => d.name == name);
+    final lamp = named('Ruban LED');
+    final level = lamp.mainEntity!.control('brightness')!;
+    final other = level.value == 45 ? 55 : 45;
+    expect(await client.haSet(lamp.id, lamp.main!, 'brightness', other), isNull);
+    await until('luminosité', () => named('Ruban LED').summary == '$other %');
+    await until('commande au journal', () => client.journal.any((e) => e.message == 'Luminosité : $other %' && e.by.contains('HomeSmart Mobile (essai)')), timeout: const Duration(seconds: 10));
+    final heater = named('Radiateur de la chambre');
+    expect(await client.haPower(heater.id, true), contains('Allumer'), reason: 'le serveur pose la question au lieu d\'agir');
+    expect(named('Radiateur de la chambre').on, isFalse);
+    var form = await client.haOpen({'kind': 'add', 'domain': 'hue'});
+    expect((form.kind, form.fields.first.key), ('form', 'host'));
+    form = await client.haNext(form.flow, {'host': '192.168.1.23'});
+    if (form.kind == 'progress') {
+      form = await client.haNext(form.flow, null);
+    }
+    expect(form.kind, 'done');
+    await until('ajoutée', () => client.haDevices.any((d) => d.entry == form.entry));
+    await client.call('ha_remove_entry', [form.entry]);
+    await until('retirée', () => client.haDevices.every((d) => d.entry != form.entry));
+
+    // Réseau Zigbee (clé simulée) : commande, puis une prise ajoutée et retirée.
+    NetView zigbee() => client.nets.firstWhere((n) => n.protocol == Protocol.zigbee);
+    await until('réseau Zigbee', () => client.nets.isNotEmpty && zigbee().state == 'ready' && zigbee().devices >= 6);
+    final reading = named('Lampe de lecture');
+    expect(Protocol.of(reading.id), Protocol.zigbee);
+    expect(await client.haSet(reading.id, reading.main!, 'brightness', 35), isNull);
+    await until('luminosité relue', () => shown(named('Lampe de lecture').mainEntity!.control('brightness')!.value) == '35');
+    await client.call('native_pair', ['zigbee', 60, '']);
+    await until('prise ajoutée', () => zigbee().pairing.found.any((f) => f.done && f.name == 'Prise'));
+    final added = zigbee().pairing.found.firstWhere((f) => f.name == 'Prise').device;
+    await client.call('native_pair', ['zigbee', 0, '']);
+    await client.call('native_forget', [added, false]);
+    await until('prise retirée', () => client.haDevices.every((d) => d.id != added));
+
+    // Matter (maison simulée) : un code illisible est refusé, le bon ajoute l'appareil ; un pont part avec les siens.
+    // La région radio de la clé Z-Wave : elle redémarre, ses appareils restent.
+    NetView zwave() => client.nets.firstWhere((n) => n.protocol == Protocol.zwave);
+    await until('réseau Z-Wave', () => zwave().state == 'ready' && zwave().devices == 4);
+    expect((zwave().region, zwave().regions.length), ('Europe', 12));
+    await client.call('native_region', ['zwave', 'Europe, longue portée']);
+    await until('région changée', () => zwave().region == 'Europe, longue portée');
+    expect(zwave().devices, 4);
+
+    NetView matter() => client.nets.firstWhere((n) => n.protocol == Protocol.matter);
+    await until('réseau Matter', () => matter().state == 'ready' && matter().devices >= 6);
+    expect(client.call('native_pair', ['matter', 60, '123']), throwsA(isA<CallError>()));
+    await client.call('native_pair', ['matter', 60, '3497-011-2332']);
+    await until('détecteur ajouté', () => matter().pairing.found.any((f) => f.done && f.device.isNotEmpty));
+    final detector = matter().pairing.found.single.device;
+    expect(client.haDevices.firstWhere((d) => d.id == detector).online, isTrue);
+    await client.call('native_forget', [detector, false]);
+    await until('détecteur retiré', () => client.haDevices.every((d) => d.id != detector));
+    final bridge = named('Pont du salon').id;
+    expect(client.haDevices.where((d) => Protocol.bridgeOf(d.id) == bridge), hasLength(3));
+    await client.call('native_forget', [bridge, false]);
+    await until('pont retiré', () => client.haDevices.every((d) => d.id != bridge && Protocol.bridgeOf(d.id) != bridge));
 
     // Une mauvaise méthode est refusée proprement.
     expect(client.call('nexiste_pas'), throwsA(isA<CallError>()));

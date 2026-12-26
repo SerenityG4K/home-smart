@@ -11,6 +11,11 @@ keeps no device, key or password: it signs in to your server and only displays a
   (Galaxy …) »), « alerts only » filter, badge for new alerts, live updates.
 - **Freebox** (card under the devices, when one is paired with the server): Internet and throughput,
   Wi-Fi switch, restart, connected devices, missed calls. Pairing is done from the desktop client.
+- **Zigbee, Z-Wave, Matter and MQTT** (cards under the devices): turning a network on, adding a device
+  with its progress or its code, the network's settings; each device has the same card and page as below.
+- **Home Assistant integrations** (when the server has the module, or to install it): each device has
+  its card in its room and its page (every command, settings, readings, the integration's own actions,
+  safeguards); adding one by search or among the devices found on the network.
 - **Account**: server, pinned certificate fingerprint, change identifier and password, sign out.
 - Red banner while **admin / admin** is still in use, as in the desktop client.
 
@@ -112,7 +117,10 @@ module needs Visual Studio's ATL), so the session is not kept between launches t
   ```
 
   sign-in and fingerprint, devices, a plug switched with its author in the log, a camera image,
-  a snapshot downloaded, the simulated Freebox read and its Wi-Fi switched, resuming by token, sign-out.
+  a snapshot downloaded, the simulated Freebox read and its Wi-Fi switched, a simulated Home Assistant
+  device driven, a heater refused without confirmation, an integration added then removed, simulated
+  Zigbee and Matter devices added then removed, the Z-Wave stick's radio region changed, resuming by
+  token, sign-out.
 - Screens, with a screenshot of each (`HOMESMART_SHOTS`, default `build/screenshots`):
 
   ```bash

@@ -11,6 +11,7 @@
 
 use super::conn::{self, Credentials, Failure, Ws};
 use super::profile::{self, Profile};
+use crate::native::Protocol;
 use crate::api::{self, binary, ClientMsg, GetKey, ServerMsg, WatchCam, Welcome};
 use crate::camera::stream::AudioSink;
 use crate::camera::{Frame, Quality};
@@ -1515,6 +1516,102 @@ impl Remote {
     }
     pub async fn freebox_calls_read(&self) -> Result<()> {
         self.call("freebox_calls_read", json!([])).await
+    }
+
+    // ----- Protocoles natifs (Zigbee…) ; leurs appareils arrivent avec `ha_devices` -----
+    pub fn native(&self) -> Vec<crate::native::NativeView> {
+        self.read_every("native", json!([]), Duration::from_millis(1000)).unwrap_or_default()
+    }
+    pub async fn native_ports(&self) -> Result<Vec<crate::native::port::PortInfo>> {
+        self.call("native_ports", json!([])).await
+    }
+    pub async fn native_start(&self, p: Protocol, setup: &crate::native::Setup) -> Result<()> {
+        self.call("native_start", json!([p, setup])).await
+    }
+    /// De quoi connecter un appareil au serveur MQTT de HomeSmart.
+    pub async fn native_access(&self, p: Protocol) -> Result<crate::native::Access> {
+        self.call("native_access", json!([p])).await
+    }
+    pub async fn native_remove(&self, p: Protocol) -> Result<()> {
+        self.call("native_remove", json!([p])).await
+    }
+    /// Ouvre le réseau aux nouveaux appareils ; 0 seconde : le referme.
+    pub async fn native_pair(&self, p: Protocol, secs: u32, code: &str) -> Result<()> {
+        self.call("native_pair", json!([p, secs, code])).await
+    }
+    /// Libère un appareil lié à un autre réseau, quand on appuie sur son bouton.
+    pub async fn native_free(&self, p: Protocol, secs: u32) -> Result<()> {
+        self.call("native_free", json!([p, secs])).await
+    }
+    pub async fn native_answer(&self, p: Protocol, text: &str) -> Result<()> {
+        self.call("native_answer", json!([p, text])).await
+    }
+    pub async fn native_forget(&self, id: &str, force: bool) -> Result<()> {
+        self.call("native_forget", json!([id, force])).await
+    }
+    /// Change la région radio de la clé, parmi celles que le réseau annonce.
+    pub async fn native_region(&self, p: Protocol, region: &str) -> Result<()> {
+        self.call("native_region", json!([p, region])).await
+    }
+    pub async fn native_reset(&self, p: Protocol) -> Result<()> {
+        self.call("native_reset", json!([p])).await
+    }
+
+    // ----- Intégrations Home Assistant -----
+    pub fn ha(&self) -> Option<crate::ha::HaView> {
+        self.read_every("ha", json!([]), Duration::from_millis(2000))
+    }
+    pub fn ha_devices(&self) -> Vec<crate::ha::HaDevice> {
+        self.read_every("ha_devices", json!([]), Duration::from_millis(1500)).unwrap_or_default()
+    }
+    pub async fn ha_catalog(&self) -> Result<Vec<crate::ha::HaIntegration>> {
+        self.call("ha_catalog", json!([])).await
+    }
+    pub async fn ha_install(&self) -> Result<()> {
+        self.call("ha_install", json!([])).await
+    }
+    pub async fn ha_restart(&self) -> Result<()> {
+        self.call("ha_restart", json!([])).await
+    }
+    pub async fn ha_remove_module(&self) -> Result<()> {
+        self.call("ha_remove_module", json!([])).await
+    }
+    /// `Some(question)` : rien n'est parti ; la poser, puis rappeler avec `confirmed`.
+    pub async fn ha_set(&self, id: &str, entity: &str, key: &str, value: &Value, confirmed: bool) -> Result<Option<String>> {
+        self.call("ha_set", json!([id, entity, key, value, confirmed])).await
+    }
+    pub async fn ha_power(&self, id: &str, on: bool, confirmed: bool) -> Result<Option<String>> {
+        self.call("ha_power", json!([id, on, confirmed])).await
+    }
+    pub async fn ha_refresh(&self, id: &str) -> Result<()> {
+        self.call("ha_refresh", json!([id])).await
+    }
+    pub async fn ha_show(&self, id: &str, entity: &str, on: bool) -> Result<()> {
+        self.call("ha_show", json!([id, entity, on])).await
+    }
+    pub async fn ha_prefs(&self, id: &str, p: &crate::ha::HaPrefs) -> Result<crate::ha::HaDevice> {
+        self.call("ha_prefs", json!([id, p])).await
+    }
+    pub async fn ha_actions(&self, id: &str) -> Result<Vec<crate::ha::HaAction>> {
+        self.call("ha_actions", json!([id])).await
+    }
+    pub async fn ha_run(&self, id: &str, service: &str, data: &serde_json::Map<String, Value>, confirmed: bool) -> Result<crate::hub::HaRun> {
+        self.call("ha_run", json!([id, service, data, confirmed])).await
+    }
+    pub async fn ha_open(&self, what: &crate::ha::HaOpen) -> Result<crate::ha::HaForm> {
+        self.call("ha_open", json!([what])).await
+    }
+    pub async fn ha_next(&self, flow: &str, input: Option<&Value>) -> Result<crate::ha::HaForm> {
+        self.call("ha_next", json!([flow, input])).await
+    }
+    pub fn ha_abort(&self, flow: &str) {
+        self.fire("ha_abort", json!([flow]));
+    }
+    pub async fn ha_remove_entry(&self, entry: &str) -> Result<()> {
+        self.call("ha_remove_entry", json!([entry])).await
+    }
+    pub async fn ha_reload_entry(&self, entry: &str) -> Result<()> {
+        self.call("ha_reload_entry", json!([entry])).await
     }
 
     // ----- Import Smart Life (mené par le serveur : les clés n'arrivent jamais ici) -----

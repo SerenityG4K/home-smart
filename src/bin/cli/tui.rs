@@ -66,7 +66,7 @@ pub async fn run(path: &Path, demo: bool) -> Result<()> {
     let mut terminal = ratatui::init();
     let result = event_loop(&mut terminal, &mut app, &mut keys).await;
     ratatui::restore();
-    hub.shutdown();
+    hub.shutdown_all().await;
     drop(instance);
     result
 }

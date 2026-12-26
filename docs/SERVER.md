@@ -31,6 +31,12 @@ account is refused from the Internet), and the Internet access.
 `install.sh` installs what your answers need: `ca-certificates` always; `ffmpeg`, `fail2ban`, and
 nginx or Apache with `certbot` and `openssl` when you choose them.
 
+**Home Assistant integrations** (optional, installed from a client: Maison › « + »): nothing to
+install by hand. The server downloads its own Python and Home Assistant's core from github.com and
+pypi.org into `/var/lib/homesmart/homeassistant` (about 700 MB; 200 MB of memory while it runs), then
+each integration's library when you add it. It runs as a child of the service, with the same
+hardening: no open port, no Bluetooth, no USB stick (`PrivateDevices`, `RestrictAddressFamilies`).
+
 ## Installation procedure, in short
 
 1. **Run the one-line installer** on the server, as root:
@@ -126,6 +132,11 @@ It creates:
 - the hardened unit `homesmart.service` (no privileges, read-only system, nothing but its folders);
 - `homesmart-admin` (see below);
 - the fail2ban filter and jail, if fail2ban is installed.
+
+A Zigbee or Z-Wave USB stick needs nothing more: plug it in, then Maison › « + » › Zigbee or Z-Wave in
+a client. Two protocols need a port of their own, which the script does not open: TCP **1883** if your
+devices use HomeSmart's MQTT server, UDP **5353** (mDNS) for Matter (`ufw allow 1883/tcp`,
+`ufw allow 5353/udp`, or `firewall-cmd --permanent --add-port=1883/tcp --add-service=mdns`).
 
 It starts the service and prints the address of the **web administration page** and the
 **certificate fingerprint**. It opens the firewall only when you say so; otherwise it prints the
@@ -483,6 +494,17 @@ keeps its own (admin / admin until changed).
 - **Secrets never leave the server**: Tuya local keys, camera and vacuum passwords, pairing secrets
   and the TP-Link password hashes are masked in everything sent to a client, and the client sends the
   mask back to mean "unchanged". The Smart Life import runs on the server.
+- **Radio and network protocols** (Zigbee, Z-Wave, Matter, MQTT): the network keys are encrypted like
+  the other secrets, one file per protocol (`homesmart.zwave.json`, `homesmart.matter.json`…), and
+  never sent to a client; pairing codes are never logged. HomeSmart's own MQTT server (TCP 1883, off
+  until you turn it on) only answers private addresses, with a generated password that only the
+  settings right can display, which is logged. MQTT itself is not encrypted: keep it on the home
+  network. Matter devices are checked against the public registry of the standard.
+- **Home Assistant integrations**: third-party Python code, run in a separate process with the
+  service's rights, only if you install the module. It talks to the server through a pipe, never a
+  port. What it would save in clear (passwords, tokens) goes to the server and is encrypted with the
+  other secrets (`homesmart.integrations.json`); a few integrations also write a key or a certificate
+  of their own in `/var/lib/homesmart/integrations` (0700). Add only the integrations you use.
 - **At rest**: secrets, accounts, TLS private key and face gallery are encrypted (AES-256-GCM with the
   service key from `systemd-creds`; DPAPI when the server runs on Windows).
 - **Permissions**: every call requires one of five rights (view, control devices, cameras, settings,
@@ -497,7 +519,8 @@ keeps its own (admin / admin until changed).
   asked by a client are bounded (camera thumbnails up to 1920 × 1080, a month of recordings at most).
 - **Service**: dedicated user, no capability, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`,
   `NoNewPrivileges`, system calls of an ordinary service only (`SystemCallFilter=@system-service`),
-  writes limited to its two folders. With the service key, an `accounts.json` in clear is refused at
+  writes limited to its two folders. The only hardware it can open is USB serial ports (`ttyUSB`,
+  `ttyACM`: Zigbee and Z-Wave sticks), through the `dialout` group (`uucp` on Arch). With the service key, an `accounts.json` in clear is refused at
   start-up (the server never writes it so: someone else put it there).
 - **Camera passwords and FFmpeg**: for recordings, FFmpeg receives the camera password in its
   command line, which other accounts of the machine can read in `/proc`. On a server shared with
@@ -549,6 +572,13 @@ On 2026-12-16, same machine, with a local copy of a release signed by a test key
 7 s); a 0.1.3 signed by another key (refused, nothing touched). On Windows, the desktop client
 0.1.0 → 0.1.1 with the server it starts next to it (files swapped, server restarted by itself on the
 new program, client relaunched and signed in again with the same certificate).
+
+The Home Assistant module has been installed and run on Windows only (2026-12-26, with a simulated
+lamp); `.github/workflows/integrations.yml` does the same on Linux, x86-64 and ARM, at the first push.
+
+Zigbee, Z-Wave, Matter and MQTT have been tested on Windows only (2026-12-26): simulated sticks and
+devices, and for Matter a virtual device added, driven, found again after a restart and removed over
+the real protocol. The unit's access to USB serial ports has not been tried on a Linux machine.
 
 Not tested yet: the release workflow on GitHub with the real key, RHEL / Rocky / Fedora and Arch (`dnf` / `pacman` paths, nginx / Apache layouts
 there, `.rpm`, `PKGBUILD`), a TPM2 chip, Let's Encrypt itself (needs a public domain), a real
