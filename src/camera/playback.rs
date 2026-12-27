@@ -695,7 +695,8 @@ impl Input {
         let mut length = 0.0;
         for (i, s) in list.iter().enumerate() {
             let path = s.path.to_string_lossy().replace('\'', "'\\''");
-            text.push_str(&format!("file '{path}'\n"));
+            // `file:` : la liste arrive par `pipe:0`, et FFmpeg lirait sinon « pipe:/var/… » sous Linux.
+            text.push_str(&format!("file 'file:{path}'\n"));
             // Une durée pour chacun, le dernier compris : sans elle, FFmpeg ne sait pas se déplacer dans
             // la liste et la relit depuis le début.
             let span = list.get(i + 1).filter(|_| gaps).map_or(s.ms as f64 / 1000.0, |next| secs(next.start - s.start));
@@ -705,9 +706,9 @@ impl Input {
         Some(Input::Files { list: text, at: secs(from - first.start).max(0.0), secs: if gaps { secs(end - from) } else { length } })
     }
 
-    fn apply(&self, cmd: &mut Command) {
+    fn apply(&self, cmd: &mut Command, dialect: ffmpeg::Dialect) {
         match self {
-            Input::Rtsp(url) => cmd.args(["-rtsp_transport", "tcp", "-timeout", RTSP_IDLE_US, "-i"]).arg(url),
+            Input::Rtsp(url) => cmd.args(["-rtsp_transport", "tcp", dialect.rtsp_idle, RTSP_IDLE_US, "-i"]).arg(url),
             Input::Files { at, secs, .. } => {
                 cmd.args(["-nostdin", "-f", "concat", "-safe", "0", "-protocol_whitelist", "file,pipe,fd"]).args(["-ss", &format!("{at:.3}"), "-t", &format!("{:.3}", secs.max(0.05)), "-i", "pipe:0"])
             }
@@ -855,18 +856,19 @@ impl Decode<'_> {
         }
         // Le son sort par un port local (une seule sortie standard, déjà prise par l'image).
         let listener = if with_audio { Some(std::net::TcpListener::bind("127.0.0.1:0").context("port local pour le son")?) } else { None };
+        let dialect = ffmpeg::dialect(self.ffmpeg);
         let mut cmd = ffmpeg_command(self.ffmpeg);
         cmd.args(["-hide_banner", "-nostats", "-loglevel", if timed { "info" } else { "error" }]);
         if self.base.is_some() {
             // L'horodatage de la liste, tel quel : FFmpeg « corrige » sinon les trous de plus de 10 s.
             cmd.arg("-copyts");
         }
-        self.input.apply(&mut cmd);
+        self.input.apply(&mut cmd, dialect);
         cmd.args(["-map", "0:v:0", "-vf"])
             .arg(&vf)
             // Cadence d'origine, sans images dupliquées : aux trous, l'horodatage saute ; forcer une
             // cadence fixe ferait recopier des milliers d'images pour combler chaque trou.
-            .args(["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+            .args([dialect.fps_mode, "passthrough", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
         if let Some(l) = &listener {
             let port = l.local_addr()?.port();
             // Mono 16 bits, horodaté bloc par bloc (`ashowinfo`), envoyé sans attendre (`flush_packets`).
@@ -875,7 +877,7 @@ impl Decode<'_> {
                 .args(["-c:a", "pcm_s16le", "-f", "s16le", "-flush_packets", "1"])
                 .arg(format!("tcp://127.0.0.1:{port}?tcp_nodelay=1"));
         }
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if timed { Stdio::piped() } else { Stdio::null() });
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().context("lancement de FFmpeg")?;
         let mut stdout = child.stdout.take().ok_or_else(|| anyhow!("FFmpeg : sortie indisponible"))?;
 
@@ -1007,7 +1009,7 @@ impl Decode<'_> {
         }
         done.store(true, Ordering::Relaxed);
         let _ = watcher.join();
-        let _ = child.lock().unwrap().wait();
+        let failed = child.lock().unwrap().wait().is_ok_and(|s| !s.success());
         if let Some(r) = reader {
             let _ = r.join();
         }
@@ -1015,7 +1017,13 @@ impl Decode<'_> {
             let _ = p.join();
         }
         // Sans piste son, FFmpeg refuse la sortie son avant la première image.
-        let no_audio = with_audio && !got && tail.lock().unwrap().iter().any(|l| l.contains("does not contain any stream"));
+        let tail = tail.lock().unwrap();
+        let no_audio = with_audio && !got && tail.iter().any(|l| l.contains("does not contain any stream"));
+        // Aucune image de toute la relecture : le dire, au lieu d'une lecture « terminée » sur du noir.
+        if failed && !no_audio && self.seq.load(Ordering::Relaxed) == 0 && !self.cancel.load(Ordering::Relaxed) {
+            let detail = tail.iter().rev().find(|l| !l.trim().is_empty()).map_or("FFmpeg a échoué".into(), |l| ffmpeg::without_credentials(l.trim()));
+            bail!("rien n'a pu être relu ({detail})");
+        }
         Ok(if no_audio { Attempt::NoAudio } else { Attempt::Done })
     }
 }
@@ -1165,7 +1173,7 @@ fn export_once(ffmpeg: &Path, input: &Input, max_secs: i64, out: &Path, cancel: 
     let codecs: &[&str] = if aac { &["-c:v", "copy", "-c:a", "aac", "-b:a", "64k"] } else { &["-c", "copy"] };
     let mut cmd = ffmpeg_command(ffmpeg);
     cmd.args(["-hide_banner", "-nostats", "-loglevel", "error"]);
-    input.apply(&mut cmd);
+    input.apply(&mut cmd, ffmpeg::dialect(ffmpeg));
     // Le fichier commence à la première image : sa durée ne peut pas dépasser la période (`-t`).
     cmd.args(["-t", &max_secs.to_string()])
         .args(codecs)
@@ -1243,7 +1251,8 @@ fn export_once(ffmpeg: &Path, input: &Input, max_secs: i64, out: &Path, cancel: 
     if size < 1024 {
         let _ = std::fs::remove_file(out);
         let detail = err.lines().filter(|l| !l.trim().is_empty()).next_back().unwrap_or("FFmpeg a échoué");
-        bail!("export impossible ({detail})");
+        // FFmpeg recopie l'adresse de la caméra, mot de passe compris : jamais au journal.
+        bail!("export impossible ({})", ffmpeg::without_credentials(detail));
     }
     Ok(())
 }
@@ -1284,7 +1293,7 @@ pub fn thumbnail_blocking(tape: &Tape, at: DateTime<Utc>, width: u32, height: u3
     let mut cmd = ffmpeg_command(&ffmpeg);
     // Fichiers : l'image clé voisine suffit, et sort tout de suite.
     cmd.args(["-hide_banner", "-nostats", "-loglevel", "error", "-noaccurate_seek"]);
-    input.apply(&mut cmd);
+    input.apply(&mut cmd, ffmpeg::dialect(&ffmpeg));
     cmd.args(["-an", "-frames:v", "1", "-vf"])
         .arg(&vf)
         .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
@@ -1352,7 +1361,7 @@ mod tests {
             _ => None,
         };
         let list = made("/v/l'été.mp4").unwrap();
-        assert!(list.contains("file '/v/l'\\''été.mp4'\n") && list.lines().count() == 5, "{list}");
+        assert!(list.contains("file 'file:/v/l'\\''été.mp4'\n") && list.lines().count() == 5, "{list}");
         assert!(made("/v/a\nfile '/etc/passwd").is_none() && made("/v/a\rb").is_none());
     }
 
@@ -1550,6 +1559,27 @@ mod tests {
     fn audio_block_lines() {
         let l = "[Parsed_ashowinfo_2 @ 0000012af8808780] n:1 pts:1024 pts_time:0.064 fmt:s16 channels:1 chlayout:mono rate:16000 nb_samples:1024 checksum:8ABDF1DC";
         assert_eq!((parse_pts_time(l), parse_nb_samples(l)), (Some(0.064), Some(1024)));
+    }
+
+    /// Caméra injoignable : l'échec est dit, sans l'adresse complète (elle porte le mot de passe).
+    #[test]
+    fn failures_are_told_without_the_password() {
+        if ffmpeg::find().is_none() {
+            eprintln!("FFmpeg absent : test sauté");
+            return;
+        }
+        let mut cfg = CameraConfig::new("127.0.0.1");
+        (cfg.rtsp_port, cfg.password) = (9, "Secret/2@x".into());
+        let (start, end) = (Utc::now() - ChronoDuration::hours(2), Utc::now() - ChronoDuration::hours(1));
+        let out = std::env::temp_dir().join(format!("homesmart-export-ko-{}.mp4", std::process::id()));
+        let stop = || Arc::new(AtomicBool::new(false));
+        let opts = ReplayOptions { clock: Some(new_clock()), ..ReplayOptions::default() };
+        let replay = decode_blocking(&Tape::sd(&cfg), start, end, 320, 180, stop(), Arc::new(|_| {}), || {}, opts).unwrap_err();
+        let export = export_blocking(&Tape::sd(&cfg), start, end, &out, stop(), &|_| {}).unwrap_err();
+        for (e, what) in [(replay, "rien n'a pu être relu ("), (export, "export impossible (")] {
+            let e = format!("{e:#}");
+            assert!(e.starts_with(what) && !e.contains("Secret") && !e.contains("admin:"), "{e}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

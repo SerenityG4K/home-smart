@@ -21,9 +21,10 @@ use std::time::Duration;
 /// Page des releases.
 pub const RELEASES: &str = "https://github.com/SerenityG4K/home-smart/releases";
 
-/// Clé publique officielle des releases (Ed25519, 32 octets en base64). `None` tant qu'elle n'a
-/// pas été créée : les mises à jour sont alors désactivées.
-const OFFICIAL_KEY: Option<&str> = None;
+/// Clé publique officielle des releases (Ed25519, 32 octets en base64), créée le 27/12/2026. Ne jamais
+/// la remplacer simplement : les programmes installés refuseraient toutes les releases suivantes
+/// (docs/RELEASES.md).
+const OFFICIAL_KEY: Option<&str> = Some("+im8d6qCAP6oll036fKZyGJkhr2dJTm2rmJiesYz0KQ=");
 
 /// Version de ce programme.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -363,6 +364,12 @@ pub fn extract(archive: &Path, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Une faute de frappe dans la clé couperait les mises à jour sans rien dire.
+    #[test]
+    fn the_official_key_is_readable() {
+        assert!(OFFICIAL_KEY.is_some_and(|k| decode_key(k).is_ok()) && public_key().is_some());
+    }
 
     fn key() -> (Vec<u8>, [u8; 32]) {
         let (pkcs8, public) = generate_key().unwrap();

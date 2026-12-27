@@ -237,7 +237,8 @@ curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/in
   again: `sudo systemctl restart homesmart`.
 - `--recordings default` goes back to `/var/lib/homesmart/footage`; updates keep your choice
   (`/etc/systemd/system/homesmart.service.d/recordings.conf`).
-- `ffmpeg` is needed to play recordings back in the clients and to export them, not to record.
+- `ffmpeg` (4.4 or newer, as packaged by Ubuntu 22.04) is needed to play recordings back in the
+  clients and to export them, not to record.
 
 ### With a package
 

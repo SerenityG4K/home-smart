@@ -10,6 +10,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 /// Paquet winget installé par le bouton « Installer FFmpeg ».
 pub const WINGET_ID: &str = "Gyan.FFmpeg";
@@ -69,6 +71,57 @@ pub fn version(path: &Path) -> Option<String> {
     let first = text.lines().next()?.trim();
     let v = first.strip_prefix("ffmpeg version ")?.split_whitespace().next()?;
     Some(v.to_string())
+}
+
+/// Options dont le nom ou le sens dépend de la version de FFmpeg (Ubuntu 22.04 : 4.4 ; Debian 12 : 5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dialect {
+    /// Silence réseau toléré en RTSP. Avant la 5.0, `-timeout` voulait dire « attendre une connexion ».
+    pub rtsp_idle: &'static str,
+    /// Images à leur cadence d'origine, sans doublon (avec la valeur `passthrough`).
+    pub fps_mode: &'static str,
+}
+
+impl Dialect {
+    /// D'après l'aide de FFmpeg lui-même (les numéros de version des paquets sont trop variés).
+    /// Aide illisible : les noms actuels.
+    fn read(rtsp_help: &str, options_help: &str) -> Dialect {
+        let has = |text: &str, option: &str| text.lines().any(|l| l.trim_start().strip_prefix(option).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_')));
+        Dialect {
+            rtsp_idle: if has(rtsp_help, "-stimeout") { "-stimeout" } else { "-timeout" },
+            fps_mode: if has(options_help, "-vsync") && !has(options_help, "-fps_mode") { "-vsync" } else { "-fps_mode" },
+        }
+    }
+}
+
+/// Options comprises par ce FFmpeg (demandées une fois, puis à chaque mise à jour du programme).
+pub fn dialect(path: &Path) -> Dialect {
+    type Known = (PathBuf, Option<SystemTime>, Dialect);
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    let date = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if let Some((_, _, d)) = KNOWN.lock().unwrap().as_ref().filter(|(p, t, _)| p == path && *t == date) {
+        return *d;
+    }
+    let help = |topic: &str| {
+        let out = quiet(Command::new(path)).args(["-hide_banner", "-h", topic]).stdin(Stdio::null()).output();
+        out.map(|o| format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))).unwrap_or_default()
+    };
+    let d = Dialect::read(&help("demuxer=rtsp"), &help("long"));
+    *KNOWN.lock().unwrap() = Some((path.to_path_buf(), date, d));
+    d
+}
+
+/// Message de FFmpeg sans les identifiants des adresses qu'il recopie (`rtsp://nom:mot de passe@…`).
+pub fn without_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let (before, after) = rest.split_at(i + 3);
+        out.push_str(before);
+        let host = after.find(|c: char| c == '/' || c.is_whitespace()).unwrap_or(after.len());
+        rest = after[..host].rfind('@').map_or(after, |at| &after[at + 1..]);
+    }
+    out + rest
 }
 
 /// FFmpeg peut-il être installé en un clic ici ? (Windows avec winget)
@@ -194,6 +247,29 @@ pub fn install(progress: impl Fn(String)) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_of_old_and_new_versions() {
+        // Extraits de l'aide des versions 4.4.2, 5.1, 7.1 et 9.1.
+        let old = "  -listen_timeout    <int>        .D.... set maximum timeout\n  -timeout           <int>        .D.... set maximum timeout (in seconds) to wait for incoming connections (deprecated, use listen_timeout)\n  -stimeout          <int>        .D.... set timeout (in microseconds) of socket TCP I/O operations";
+        let new = "  -listen_timeout    <int>        .D.... set maximum timeout\n  -timeout           <int64>      .D.... set timeout (in microseconds) of socket I/O operations";
+        let now = Dialect { rtsp_idle: "-timeout", fps_mode: "-fps_mode" };
+        assert_eq!(Dialect::read(old, "-vsync              video sync method"), Dialect { rtsp_idle: "-stimeout", fps_mode: "-vsync" });
+        assert_eq!(Dialect::read(new, "-vsync <>           set video sync method globally; deprecated, use -fps_mode\n-fps_mode[:<stream_spec>]  set framerate mode"), now);
+        assert_eq!(Dialect::read(new, "-fps_mode[:<stream_spec>]  set framerate mode for matching video streams"), now);
+        assert_eq!(Dialect::read("", ""), now, "aide illisible");
+    }
+
+    #[test]
+    fn messages_never_carry_a_password() {
+        let m = "rtsp://admin:L2%40x%2F9@192.168.1.20:554/cam/playback?channel=1&a=b@c: Address already in use";
+        assert_eq!(without_credentials(m), "rtsp://192.168.1.20:554/cam/playback?channel=1&a=b@c: Address already in use");
+        assert_eq!(without_credentials("a rtsp://u:p@h b http://v@k/ c@d"), "a rtsp://h b http://k/ c@d");
+        assert_eq!(without_credentials("rtsp://u:p@h"), "rtsp://h");
+        for same in ["", "sans adresse : a@b", "rtsp://h/p@q", "://", "C:\\été.mp4: Invalid data"] {
+            assert_eq!(without_credentials(same), same);
+        }
+    }
 
     #[test]
     fn winget_progress() {
