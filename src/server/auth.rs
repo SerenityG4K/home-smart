@@ -221,6 +221,8 @@ impl std::fmt::Display for Denied {
 pub struct Auth {
     path: PathBuf,
     store: Mutex<Store>,
+    /// Ordre des écritures de `path` : un ancien mot de passe ne revient pas après un changement.
+    saves: crate::protect::SaveOrder,
     throttle: Mutex<Throttle>,
     hashing: tokio::sync::Semaphore,
     log: std::sync::Arc<ConnLog>,
@@ -332,6 +334,7 @@ impl Auth {
         let auth = Auth {
             path,
             store: Mutex::new(store),
+            saves: Default::default(),
             throttle: Mutex::default(),
             hashing: tokio::sync::Semaphore::new(2),
             log,
@@ -371,9 +374,12 @@ impl Auth {
     }
 
     fn save(&self) -> Result<()> {
-        let bytes = serde_json::to_vec(&*self.store.lock().unwrap())?;
-        match crate::protect::write_file(&self.path, WHAT, &bytes)? {
-            crate::protect::Stored::Sealed(_) => {}
+        let (bytes, ticket) = {
+            let store = self.store.lock().unwrap();
+            (serde_json::to_vec(&*store)?, self.saves.ticket())
+        };
+        match self.saves.write(ticket, || crate::protect::write_file(&self.path, WHAT, &bytes))? {
+            None | Some(crate::protect::Stored::Sealed(_)) => {}
             _ => tracing::warn!("comptes du serveur écrits SANS chiffrement : aucune clé du service ni trousseau sur ce système"),
         }
         Ok(())
@@ -1119,6 +1125,33 @@ mod tests {
 
     fn lan(client: &str) -> Origin {
         Origin { ip: "192.168.1.20".parse().unwrap(), via: None, client: client.into(), home: true }
+    }
+
+    /// Deux changements au même moment sont tous les deux gardés.
+    #[test]
+    fn accounts_saved_together_are_all_kept() {
+        let dir = temp("croises");
+        let (auth, ..) = open(&dir);
+        std::thread::scope(|s| {
+            for t in 0..6 {
+                let auth = &auth;
+                s.spawn(move || {
+                    for n in 0..10 {
+                        {
+                            let mut st = auth.store.lock().unwrap();
+                            let model = serde_json::to_value(&st.accounts[0]).unwrap();
+                            let mut a: Account = serde_json::from_value(model).unwrap();
+                            a.name = format!("compte-{t}-{n}");
+                            st.accounts.push(a);
+                        }
+                        auth.save().unwrap();
+                    }
+                });
+            }
+        });
+        let (again, ..) = open(&dir);
+        assert_eq!(again.store.lock().unwrap().accounts.len(), 61);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

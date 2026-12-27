@@ -25,6 +25,9 @@ use tokio::time::timeout;
 pub const QUEUE: usize = 512;
 /// Mémoire au plus pour les secondes gardées avant un événement.
 const BUFFER_MAX: usize = 64 << 20;
+/// Paquets au plus en attente d'écriture : une caméra dont l'horloge n'avance pas ne finirait jamais
+/// son morceau d'une seconde.
+const PENDING_MAX: usize = 16 << 20;
 /// Un morceau du fichier par seconde : ce qu'une coupure de courant peut faire perdre…
 const FRAGMENT: i64 = VIDEO_SCALE as i64;
 /// …sauf si le système garde l'écriture en mémoire : on la force régulièrement.
@@ -47,10 +50,16 @@ pub enum Packet {
 }
 
 impl Packet {
+    /// Place prise en mémoire : un paquet vide compte aussi.
     fn size(&self) -> usize {
-        match self {
-            Packet::Video { data, .. } | Packet::Audio { data, .. } => data.len(),
-        }
+        std::mem::size_of::<Self>()
+            + match self {
+                Packet::Video { data, .. } | Packet::Audio { data, .. } => data.len(),
+            }
+    }
+
+    fn is_key(&self) -> bool {
+        matches!(self, Packet::Video { key: true, .. })
     }
 }
 
@@ -109,6 +118,8 @@ pub struct Muxer {
     note: Box<dyn Fn(Note) + Send>,
     file: Option<Open>,
     buffer: VecDeque<Packet>,
+    /// Octets de `buffer`.
+    kept: usize,
     /// Séquence en cours : début, octets des fichiers déjà terminés.
     run: Option<(DateTime<Utc>, u64)>,
 }
@@ -127,13 +138,15 @@ struct Open {
     to: u64,
     audio: Vec<Sample>,
     audio_from: u64,
+    /// Octets de `video` et `audio`.
+    pending: usize,
     size: u64,
     synced: Instant,
 }
 
 impl Muxer {
     pub fn new(store: Arc<Store>, cam: &str, gate: Arc<Gate>, note: Box<dyn Fn(Note) + Send>) -> Self {
-        Muxer { store, cam: cam.to_string(), gate, note, file: None, buffer: VecDeque::new(), run: None }
+        Muxer { store, cam: cam.to_string(), gate, note, file: None, buffer: VecDeque::new(), kept: 0, run: None }
     }
 
     pub fn push(&mut self, p: Packet) -> Result<()> {
@@ -141,6 +154,7 @@ impl Muxer {
             self.keep(p);
             return Ok(());
         }
+        self.kept = 0;
         for old in std::mem::take(&mut self.buffer) {
             self.write(old)?;
         }
@@ -152,25 +166,32 @@ impl Muxer {
     }
 
     /// Garde le paquet en mémoire, et oublie ce qui est plus vieux que l'avant-événement. La mémoire
-    /// commence toujours par une image clé.
+    /// commence toujours par une image clé, et ne dépasse jamais `BUFFER_MAX` : les plus vieilles
+    /// images partent d'abord, même si la caméra n'envoie plus d'image clé.
     fn keep(&mut self, p: Packet) {
-        let key = matches!(p, Packet::Video { key: true, .. });
-        if self.buffer.is_empty() && !key {
+        if let Packet::Video { key: true, at, .. } = &p {
+            let limit = *at - chrono::Duration::from_std(self.gate.before()).unwrap_or_default();
+            let cut = if *at <= limit {
+                self.buffer.len()
+            } else {
+                self.buffer.iter().rposition(|q| matches!(q, Packet::Video { key: true, at, .. } if *at <= limit)).unwrap_or(0)
+            };
+            self.forget(cut);
+        }
+        while !self.buffer.is_empty() && self.kept + p.size() > BUFFER_MAX {
+            let next = self.buffer.iter().skip(1).position(Packet::is_key).map_or(self.buffer.len(), |i| i + 1);
+            self.forget(next);
+        }
+        if (self.buffer.is_empty() && !p.is_key()) || p.size() > BUFFER_MAX {
             return;
         }
-        if let (true, Packet::Video { at, .. }) = (key, &p) {
-            let limit = *at - chrono::Duration::from_std(self.gate.before()).unwrap_or_default();
-            let total: usize = self.buffer.iter().map(Packet::size).sum();
-            let cut = if total + p.size() > BUFFER_MAX {
-                Some(self.buffer.len())
-            } else if *at <= limit {
-                Some(self.buffer.len())
-            } else {
-                self.buffer.iter().rposition(|q| matches!(q, Packet::Video { key: true, at, .. } if *at <= limit))
-            };
-            self.buffer.drain(..cut.unwrap_or(0));
-        }
+        self.kept += p.size();
         self.buffer.push_back(p);
+    }
+
+    /// Oublie les `n` paquets les plus anciens.
+    fn forget(&mut self, n: usize) {
+        self.kept -= self.buffer.drain(..n).map(|p| p.size()).sum::<usize>();
     }
 
     fn write(&mut self, p: Packet) -> Result<()> {
@@ -179,6 +200,9 @@ impl Muxer {
             Packet::Audio { ticks, len, data } => {
                 if let Some(f) = self.file.as_mut() {
                     f.sound(ticks, len, data);
+                    if f.pending >= PENDING_MAX {
+                        f.flush(&self.store, &self.cam)?;
+                    }
                 }
                 return Ok(());
             }
@@ -214,7 +238,7 @@ impl Muxer {
         }
         let Some(f) = self.file.as_mut() else { return Ok(()) };
         f.image(ticks, key, data);
-        if (f.to - f.from) as i64 >= FRAGMENT {
+        if (f.to - f.from) as i64 >= FRAGMENT || f.pending >= PENDING_MAX {
             f.flush(&self.store, &self.cam)?;
         }
         Ok(())
@@ -252,7 +276,7 @@ impl Drop for Muxer {
 
 impl Open {
     fn new(out: std::fs::File, start: DateTime<Utc>, base: i64, tracks: Arc<Tracks>) -> Self {
-        Open { out, start, base, tracks, seq: 0, last: None, video: Vec::new(), from: 0, to: 0, audio: Vec::new(), audio_from: 0, size: 0, synced: Instant::now() }
+        Open { out, start, base, tracks, seq: 0, last: None, video: Vec::new(), from: 0, to: 0, audio: Vec::new(), audio_from: 0, pending: 0, size: 0, synced: Instant::now() }
     }
 
     fn image(&mut self, ticks: i64, key: bool, data: Vec<u8>) {
@@ -267,6 +291,7 @@ impl Open {
         let shown = ticks - self.base;
         let usual = self.video.last().map_or(VIDEO_SCALE / 25, |s| s.duration);
         let duration = next.map_or(usual as i64, |n| n - self.base - self.to as i64).clamp(1, JUMP) as u32;
+        self.pending += std::mem::size_of::<Sample>() + data.len();
         self.video.push(Sample { duration, offset: (shown - self.to as i64) as i32, key, data });
         self.to += duration as u64;
     }
@@ -281,11 +306,17 @@ impl Open {
         if self.audio.is_empty() {
             self.audio_from = at as u64;
         }
+        self.pending += std::mem::size_of::<Sample>() + data.len();
         self.audio.push(Sample { duration: len, offset: 0, key: true, data });
     }
 
     fn flush(&mut self, store: &Store, cam: &str) -> Result<()> {
         if self.video.is_empty() {
+            // Du son sans image, sans fin : il n'a pas de morceau où aller.
+            if self.pending >= PENDING_MAX {
+                self.audio.clear();
+                self.pending = 0;
+            }
             return Ok(());
         }
         self.seq += 1;
@@ -295,6 +326,7 @@ impl Open {
         self.from = self.to;
         self.video.clear();
         self.audio.clear();
+        self.pending = 0;
         store.progress(cam, (self.to * 1000 / VIDEO_SCALE as u64) as i64);
         if self.synced.elapsed() >= SYNC_EVERY {
             let _ = self.out.sync_data();
@@ -527,6 +559,44 @@ mod tests {
     }
 
     /// Place réservée pleine sans rien d'ancien à effacer : l'erreur remonte, rien ne déborde.
+    /// Une caméra qui n'envoie qu'une image clé, ou dont l'horloge est arrêtée, ne remplit pas la mémoire.
+    #[test]
+    fn memory_stays_bounded_without_key_frames() {
+        let gate = Gate::default();
+        gate.set(false, Duration::from_secs(30), Duration::from_millis(60));
+        let (root, store, mut m, gate, _) = setup("memoire", gate);
+        let (t0, tr) = (noon(), tracks());
+        let big = |n: i64, key: bool, size: usize| Packet::Video { ticks: 5_000 + n * 900, key, at: t0 + chrono::Duration::milliseconds(n * 10), data: vec![1; size], tracks: tr.clone() };
+        let total = |m: &Muxer| m.buffer.iter().map(Packet::size).sum::<usize>();
+        for n in 0..100 {
+            m.push(big(n, n == 0, 1 << 20)).unwrap();
+            assert!(total(&m) <= BUFFER_MAX && total(&m) == m.kept, "{n}");
+        }
+        assert!(m.buffer.is_empty(), "sans nouvelle image clé, rien d'utilisable à garder");
+        // Avec des images clés, seules les plus vieilles images partent.
+        for n in 0..100 {
+            m.push(big(n, n % 10 == 0, 1 << 20)).unwrap();
+            assert!(total(&m) <= BUFFER_MAX && total(&m) == m.kept, "{n}");
+        }
+        assert!(m.buffer.len() > 50 && m.buffer[0].is_key(), "{}", m.buffer.len());
+        // Du son seul, par petits paquets, compte aussi.
+        let before = m.buffer.len();
+        m.push(Packet::Audio { ticks: 0, len: 1024, data: Vec::new() }).unwrap();
+        assert!(m.buffer.len() == before + 1 && total(&m) == m.kept);
+
+        // Fichier ouvert : horloge arrêtée, puis son sans image.
+        gate.set(true, Duration::ZERO, Duration::ZERO);
+        for _ in 0..40 {
+            m.push(big(100, true, 1 << 20)).unwrap();
+            assert!(m.file.as_ref().unwrap().pending <= PENDING_MAX);
+        }
+        assert_eq!(m.kept, 0);
+        m.finish().unwrap();
+        drop(m);
+        assert!(store.used() > 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn a_full_store_stops_the_recording() {
         let gate = Gate::default();

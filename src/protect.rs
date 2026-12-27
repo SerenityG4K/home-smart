@@ -19,6 +19,8 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// Comment des données sont chiffrées.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +162,34 @@ pub fn write_file(path: &Path, what: &str, plain: &[u8]) -> Result<Stored> {
     write_private(&tmp, &bytes).with_context(|| format!("écriture de {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("écriture de {}", path.display()))?;
     Ok(stored)
+}
+
+/// Ordre des écritures d'un même fichier. Deux fils qui l'enregistrent presque en même temps
+/// photographient les données l'un après l'autre, mais peuvent écrire dans l'ordre inverse : la plus
+/// ancienne photo effacerait alors le dernier réglage. Ici, une seule écriture à la fois, et jamais une
+/// photo plus vieille que celle qui est déjà sur le disque.
+#[derive(Default)]
+pub struct SaveOrder {
+    taken: AtomicU64,
+    written: Mutex<u64>,
+}
+
+impl SaveOrder {
+    /// Numéro d'une photo : à prendre pendant que le verrou des données est tenu.
+    pub fn ticket(&self) -> u64 {
+        self.taken.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Écrit cette photo. `None` : une plus récente, qui contient tout ce qu'elle contient, est déjà écrite.
+    pub fn write<T>(&self, ticket: u64, save: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+        let mut last = self.written.lock().unwrap();
+        if ticket <= *last {
+            return Ok(None);
+        }
+        let done = save()?;
+        *last = ticket;
+        Ok(Some(done))
+    }
 }
 
 /// Écrit un fichier lisible par ton seul compte (droits 600 sous Linux ; sous Windows, le
@@ -440,6 +470,16 @@ mod tests {
             assert_eq!(read_file(&f, "t").unwrap(), Some((plain.to_vec(), Stored::Clear)), "{}", String::from_utf8_lossy(plain));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_snapshot_never_replaces_a_newer_one() {
+        let order = SaveOrder::default();
+        let (old, new) = (order.ticket(), order.ticket());
+        assert!(order.write::<()>(new, || Err(anyhow!("disque plein"))).is_err());
+        assert_eq!(order.write(old, || Ok("ancien")).unwrap(), Some("ancien"), "la plus récente n'a pas été écrite : celle-ci vaut mieux que rien");
+        assert_eq!(order.write(new, || Ok("nouveau")).unwrap(), Some("nouveau"));
+        assert_eq!(order.write(old, || Ok("ancien")).unwrap(), None);
     }
 
     #[test]

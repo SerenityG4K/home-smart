@@ -170,6 +170,8 @@ pub struct DevicePatch {
 pub struct Hub {
     config_path: PathBuf,
     config: Mutex<Config>,
+    /// Ordre des écritures de `config_path`.
+    saves: crate::protect::SaveOrder,
     devices: RwLock<HashMap<String, Arc<DeviceHandle>>>,
     discovered: RwLock<HashMap<String, Discovered>>,
     energy: Mutex<EnergyStore>,
@@ -217,6 +219,7 @@ impl Hub {
         Ok(Arc::new(Hub {
             config_path,
             config: Mutex::new(config),
+            saves: Default::default(),
             devices: RwLock::new(HashMap::new()),
             discovered: RwLock::new(HashMap::new()),
             energy: Mutex::new(energy),
@@ -357,7 +360,7 @@ impl Hub {
     }
 
     fn persist(&self) {
-        let snapshot = {
+        let (snapshot, ticket) = {
             let devices = self.devices.read().unwrap();
             let mut cfg = self.config.lock().unwrap();
             for d in cfg.devices.iter_mut() {
@@ -365,9 +368,9 @@ impl Hub {
                     *d = h.cfg.read().unwrap().clone();
                 }
             }
-            cfg.clone()
+            (cfg.clone(), self.saves.ticket())
         };
-        if let Err(e) = snapshot.save(&self.config_path) {
+        if let Err(e) = self.saves.write(ticket, || snapshot.save(&self.config_path)) {
             tracing::error!("sauvegarde de la configuration impossible : {e:#}");
         }
     }

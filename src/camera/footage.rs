@@ -417,6 +417,9 @@ impl Store {
     /// Efface les enregistrements d'un dossier de caméra commencés dans la période : (nombre, octets).
     /// Le fichier en cours d'écriture reste.
     pub fn delete(&self, folder: &str, a: DateTime<Utc>, b: DateTime<Utc>) -> (u32, u64) {
+        if b <= a {
+            return (0, 0);
+        }
         let mut g = self.inner.lock().unwrap();
         let keys: Vec<Key> = g.segments.range((a.timestamp_millis(), String::new())..(b.timestamp_millis(), String::new())).filter(|((_, c), _)| c == folder).map(|(k, _)| k.clone()).collect();
         let mut out = (0, 0);
@@ -428,8 +431,12 @@ impl Store {
         out
     }
 
-    /// Fichiers d'une caméra qui touchent la période, dans l'ordre.
+    /// Fichiers d'une caméra qui touchent la période, dans l'ordre. Période à l'envers : aucun
+    /// (`range` arrêterait le programme).
     pub fn between(&self, cam: &str, a: DateTime<Utc>, b: DateTime<Utc>) -> Vec<Segment> {
+        if b <= a {
+            return Vec::new();
+        }
         let cam = folder_of(cam);
         let g = self.inner.lock().unwrap();
         let (from, to) = (a.timestamp_millis() - LONGEST_MS, b.timestamp_millis());
@@ -678,6 +685,13 @@ mod tests {
         }
         st.set_limit(5000);
         assert_eq!((st.used(), st.usage()["cam-a"].secs), (4000, 120));
+
+        // Période vide, à l'envers, ou aux limites du calendrier.
+        for (a, b) in [(at(20), at(0)), (at(5), at(5)), (DateTime::<Utc>::MAX_UTC, DateTime::<Utc>::MIN_UTC)] {
+            assert!(st.between("cam-a", a, b).is_empty());
+            assert_eq!(st.delete("cam-a", a, b), (0, 0));
+        }
+        assert_eq!(st.between("cam-a", DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC).len(), 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 

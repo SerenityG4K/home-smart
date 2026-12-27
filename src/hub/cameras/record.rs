@@ -435,6 +435,9 @@ impl Hub {
 
     /// Relit une période enregistrée par HomeSmart, à la place d'une relecture en cours.
     pub async fn play_footage(self: &Arc<Self>, id: &str, start: DateTime<Local>, end: DateTime<Local>, source: Source) -> Result<()> {
+        if end <= start {
+            bail!("période invalide");
+        }
         self.footage_ready(false).await?;
         let list = self.footage.store.between(id, start.with_timezone(&Utc), end.with_timezone(&Utc));
         let first = list.first().ok_or_else(|| anyhow!("aucun enregistrement sur cette période"))?;
@@ -466,6 +469,9 @@ fn check_folder(dir: &Path) -> Result<()> {
     let elsewhere = matches!(dir.components().next(), Some(Component::Prefix(p)) if !matches!(p.kind(), Prefix::Disk(_)));
     if double || elsewhere {
         bail!("dossier réseau : associe-lui d'abord une lettre de lecteur (ou un point de montage)");
+    }
+    if dir.to_string_lossy().contains(char::is_control) {
+        bail!("nom de dossier refusé : il contient un caractère invisible");
     }
     if !dir.is_absolute() || dir.components().any(|c| c == Component::ParentDir) {
         bail!("donne le chemin complet du dossier");
@@ -617,6 +623,10 @@ mod tests {
         let (good, bad) = if cfg!(windows) { ([r"D:\Videos", "D:/Videos"], [r"\??\UNC\serveur\partage", r"D:Videos", r"D:\Videos\..\x", "Videos"]) } else { (["/mnt/videos", "/srv/videos"], ["videos", "./videos", "/mnt/../etc", "../x"]) };
         assert!(good.iter().all(|p| check_folder(Path::new(p)).is_ok()));
         assert!(bad.iter().all(|p| check_folder(Path::new(p)).is_err()));
+        // Un retour à la ligne ajouterait une directive à la liste donnée à FFmpeg.
+        for c in ['\n', '\r', '\0'] {
+            assert!(check_folder(Path::new(&format!("{}{c}file x", good[0]))).is_err(), "{c:?}");
+        }
     }
 
     async fn until(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
@@ -676,10 +686,17 @@ mod tests {
 
         // Le fichier en cours se relit déjà : à la bonne heure, à vitesse normale, avec le son.
         let start = day.clips[0].start;
-        if crate::camera::ffmpeg::find().is_some() {
+        let replay = crate::camera::ffmpeg::find().is_some();
+        if replay {
             let thumb = hub.footage_thumbnail(&id, start, 320, 180).await.unwrap();
             assert!(thumb.rgba.chunks(4).any(|p| p[0] > 60), "vignette noire");
             let (a, b) = (start.with_timezone(&Local) + chrono::Duration::seconds(1), start.with_timezone(&Local) + chrono::Duration::seconds(5));
+            for (a, b) in [(b, a), (a, a)] {
+                assert!(hub.play_footage(&id, a, b, Source::User).await.is_err() && hub.export_footage(&id, a, b, Source::User).await.is_err());
+            }
+            for at in [DateTime::<Utc>::MAX_UTC, DateTime::<Utc>::MIN_UTC] {
+                assert!(hub.footage_thumbnail(&id, at, 320, 180).await.is_err());
+            }
             let heard = Arc::new(Mutex::new(0usize));
             let h2 = heard.clone();
             hub.set_playback_audio(&id, Some(Arc::new(move |s: &[f32], _| *h2.lock().unwrap() += s.len())), Source::User).unwrap();
@@ -712,7 +729,12 @@ mod tests {
         let hub2 = Hub::new(dir.join("homesmart.json")).unwrap();
         assert_eq!(hub2.camera_config(&id).map(|c| c.record.mode), None, "pas encore démarré");
         hub2.start(false);
-        until("reprise", 15, || state(&hub2) == RecordState::Recording).await;
+        let t0 = Instant::now();
+        while state(&hub2) != RecordState::Recording {
+            // L'état et le journal disent pourquoi, si ça ne reprend pas.
+            assert!(t0.elapsed() < Duration::from_secs(15), "pas de reprise : {:?}\n{}", hub2.camera(&id).map(|c| c.rec), log(&hub2));
+            sleep(Duration::from_millis(100)).await;
+        }
         assert!(length(&hub2.footage_day(&id, today).await.unwrap()) >= 6000);
 
         // Arrêté, effacé.
@@ -724,7 +746,8 @@ mod tests {
         assert!(n >= 1 && bytes > 0);
         assert_eq!((hub2.recording().await.used, files(&dir.join("videos")).len()), (0, 0));
         let all = log(&hub2);
-        for s in ["Enregistrement vidéo : en continu", "Enregistrement démarré", "Relecture ouverte (enregistrements de HomeSmart", "Enregistrement vidéo : arrêté", "Enregistrements de « Salon » effacés", "Enregistrements vidéo : 1 Go réservés"] {
+        assert_eq!(all.contains("Relecture ouverte (enregistrements de HomeSmart"), replay, "{all}");
+        for s in ["Enregistrement vidéo : en continu", "Enregistrement démarré", "Enregistrement vidéo : arrêté", "Enregistrements de « Salon » effacés", "Enregistrements vidéo : 1 Go réservés"] {
             assert!(all.contains(s), "absent du journal : {s}\n{all}");
         }
         hub2.shutdown_all().await;

@@ -298,7 +298,11 @@ impl Config {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(&public)?)?;
+        // Sur le disque avant de remplacer l'ancien : une coupure de courant ne laisse pas un fichier vide.
+        let mut f = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, serde_json::to_string_pretty(&public)?.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
         std::fs::rename(&tmp, path).with_context(|| format!("écriture de {}", path.display()))?;
         Ok(stored)
     }

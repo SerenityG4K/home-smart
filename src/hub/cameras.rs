@@ -436,12 +436,14 @@ impl Hub {
     }
 
     fn persist_cameras(&self) {
-        let list: Vec<CameraConfig> = {
+        {
+            // Lus et rangés d'un seul tenant : sinon, deux appels proches se croisent et le premier
+            // remet l'ancien réglage.
             let cams = self.cameras.read().unwrap();
-            let order: Vec<String> = self.config.lock().unwrap().cameras.iter().map(|c| c.id.clone()).collect();
-            order.iter().filter_map(|id| cams.get(id)).map(|h| h.cfg.read().unwrap().clone()).collect()
-        };
-        self.config.lock().unwrap().cameras = list;
+            let mut cfg = self.config.lock().unwrap();
+            let list: Vec<CameraConfig> = cfg.cameras.iter().filter_map(|c| cams.get(&c.id)).map(|h| h.cfg.read().unwrap().clone()).collect();
+            cfg.cameras = list;
+        }
         self.persist();
     }
 
@@ -2710,6 +2712,45 @@ mod tests {
         assert_eq!(hub.camera_config(&id).unwrap().host, "127.0.0.4");
         hub.update_camera(&id, CameraPatch { name: Some("Jardin".into()), ..Default::default() }, Source::User).unwrap();
         hub.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Des réglages changés au même moment (page web, téléphone, détection ONVIF) sont tous sur le
+    /// disque : l'un n'écrase pas l'autre avec une photo plus ancienne.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_saved_together_are_all_kept() {
+        const CAMS: usize = 6;
+        let dir = std::env::temp_dir().join(format!("homesmart-savetest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("homesmart.json");
+        let hub = Hub::new(path.clone()).unwrap();
+        hub.start(false);
+        let ids: Vec<String> = (0..CAMS)
+            .map(|i| {
+                let mut c = CameraConfig::new(&format!("127.0.0.{}", i + 1));
+                // Ports fermés : rien ne répond.
+                (c.rtsp_port, c.onvif_port, c.password) = (1 + i as u16, 11 + i as u16, format!("code-{i}"));
+                hub.add_camera(c, Source::User).unwrap().id
+            })
+            .collect();
+        std::thread::scope(|s| {
+            for id in &ids {
+                s.spawn(|| {
+                    let h = hub.camera_handle(id).unwrap();
+                    for n in 0..15 {
+                        h.cfg.write().unwrap().name = format!("nom {n}");
+                        hub.persist_cameras();
+                        // Ce qui vient d'être enregistré l'est vraiment, tout de suite.
+                        let on_disk = crate::config::Config::load(&path).unwrap();
+                        assert_eq!(on_disk.cameras.iter().find(|c| c.id == *id).unwrap().name, format!("nom {n}"));
+                    }
+                });
+            }
+        });
+        let c = crate::config::Config::load(&path).unwrap();
+        assert!(c.cameras.len() == CAMS && c.cameras.iter().all(|c| c.name == "nom 14" && c.password.starts_with("code-")), "{:?}", c.cameras.iter().map(|c| &c.name).collect::<Vec<_>>());
+        hub.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

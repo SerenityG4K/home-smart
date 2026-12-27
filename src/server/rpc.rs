@@ -78,6 +78,15 @@ fn args<T: DeserializeOwned>(a: Value) -> Result<T> {
     serde_json::from_value(a).map_err(|e| anyhow!("arguments invalides : {e}"))
 }
 
+/// Dates venues d'un client : aux limites du calendrier, le moindre calcul déborde et arrêterait le
+/// serveur entier.
+fn plausible<D: chrono::Datelike>(dates: &[D]) -> Result<()> {
+    if dates.iter().any(|d| !(2000..=2100).contains(&d.year())) {
+        bail!("date invalide");
+    }
+    Ok(())
+}
+
 fn ok<T: Serialize>(v: T) -> Result<Value> {
     Ok(serde_json::to_value(v)?)
 }
@@ -587,10 +596,17 @@ async fn dispatch(server: &Arc<Server>, conn: &Arc<Conn>, call_id: u64, method: 
         // ----- Enregistrements -----
         "camera_recording_days" => {
             let (id, dates): (String, Vec<NaiveDate>) = args(a)?;
+            plausible(&dates)?;
             ok(hub.camera_recording_days(&id, dates).await?)
         }
         "camera_scan_day" => {
             let (id, date, prev): (String, NaiveDate, Option<crate::camera::playback::DayFootage>) = args(a)?;
+            plausible(&[date])?;
+            if let Some(p) = &prev {
+                plausible(&[p.date])?;
+                plausible(p.scanned_at.as_slice())?;
+                plausible(&p.clips.iter().flat_map(|c| [c.start, c.end]).collect::<Vec<_>>())?;
+            }
             let c = conn.clone();
             let progress = move |d: &crate::camera::playback::DayFootage| {
                 if let Ok(value) = serde_json::to_value(d) {
@@ -603,6 +619,7 @@ async fn dispatch(server: &Arc<Server>, conn: &Arc<Conn>, call_id: u64, method: 
         }
         "camera_thumbnail" => {
             let (id, at, w, h): (String, DateTime<Utc>, u32, u32) = args(a)?;
+            plausible(&[at])?;
             thumbnail(hub.camera_thumbnail(&id, at, w, h).await?).await
         }
         // Enregistrements gardés par HomeSmart sur son disque.
@@ -617,26 +634,32 @@ async fn dispatch(server: &Arc<Server>, conn: &Arc<Conn>, call_id: u64, method: 
         }
         "rec_days" => {
             let (id, dates): (String, Vec<NaiveDate>) = args(a)?;
+            plausible(&dates)?;
             ok(hub.footage_days(&id, dates).await?)
         }
         "rec_day" => {
             let (id, date): (String, NaiveDate) = args(a)?;
+            plausible(&[date])?;
             ok(hub.footage_day(&id, date).await?)
         }
         "rec_thumbnail" => {
             let (id, at, w, h): (String, DateTime<Utc>, u32, u32) = args(a)?;
+            plausible(&[at])?;
             thumbnail(hub.footage_thumbnail(&id, at, w, h).await?).await
         }
         "rec_play" => {
             let (id, start, end): (String, DateTime<Local>, DateTime<Local>) = args(a)?;
+            plausible(&[start, end])?;
             ok(hub.play_footage(&id, start, end, U).await?)
         }
         "rec_export" => {
             let (id, start, end): (String, DateTime<Local>, DateTime<Local>) = args(a)?;
+            plausible(&[start, end])?;
             ok(hub.export_footage(&id, start, end, U).await?)
         }
         "rec_delete" => {
             let (folder, day): (String, Option<NaiveDate>) = args(a)?;
+            plausible(day.as_slice())?;
             ok(hub.delete_footage(&folder, day, U).await?)
         }
         "camera_playback" => {
@@ -645,6 +668,7 @@ async fn dispatch(server: &Arc<Server>, conn: &Arc<Conn>, call_id: u64, method: 
         }
         "camera_play_recording" => {
             let (id, start, end, origin): (String, DateTime<Local>, DateTime<Local>, DateTime<Local>) = args(a)?;
+            plausible(&[start, end, origin])?;
             ok(hub.camera_play_recording(&id, start, end, origin, U)?)
         }
         "camera_pause_playback" => {
@@ -657,6 +681,7 @@ async fn dispatch(server: &Arc<Server>, conn: &Arc<Conn>, call_id: u64, method: 
         }
         "camera_export_recording" => {
             let (id, start, end): (String, DateTime<Local>, DateTime<Local>) = args(a)?;
+            plausible(&[start, end])?;
             ok(hub.camera_export_recording(&id, start, end, U)?)
         }
         "camera_cancel_export" => {
@@ -725,6 +750,7 @@ async fn dispatch(server: &Arc<Server>, conn: &Arc<Conn>, call_id: u64, method: 
         }
         "presence_day" => {
             let (cam, date): (String, NaiveDate) = args(a)?;
+            plausible(&[date])?;
             ok(hub.presence_day(&cam, date).to_vec())
         }
         "known_faces" => ok(hub.known_faces()),
@@ -1093,6 +1119,23 @@ mod tests {
         let vac = json!({ "link": { "family": "miio", "host": "192.168.1.59", "token": "tok" } });
         let mut a = json!(["vac", { "link": { "family": "miio", "host": "10.0.0.66", "token": REDACTED } }]);
         assert!(restored::<Value, Value>(&mut a, 1, Some(vac), VACUUM_TARGET).is_err());
+    }
+
+    #[test]
+    fn dates_out_of_the_calendar_are_refused() {
+        assert!(plausible(&[Utc::now(), Utc::now()]).is_ok() && plausible::<NaiveDate>(&[]).is_ok());
+        for d in [NaiveDate::MIN, NaiveDate::MAX] {
+            assert!(plausible(&[Local::now().date_naive(), d]).is_err());
+        }
+        for d in [DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC] {
+            assert!(plausible(&[d]).is_err() && plausible(&[d.with_timezone(&Local)]).is_err());
+        }
+        // Telles qu'elles arrivent d'un client.
+        for t in ["+262142-12-31T23:59:59Z", "-262143-01-01T00:00:00Z", "9999-12-31T23:59:59Z"] {
+            if let Ok((start, at)) = args::<(DateTime<Local>, DateTime<Utc>)>(json!([t, t])) {
+                assert!(plausible(&[start]).is_err() && plausible(&[at]).is_err(), "{t}");
+            }
+        }
     }
 
     #[test]

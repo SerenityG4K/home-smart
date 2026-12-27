@@ -687,6 +687,10 @@ impl Input {
     /// sinon les séquences se suivent (export).
     fn files(list: &[Segment], from: DateTime<Utc>, end: DateTime<Utc>, gaps: bool) -> Option<Input> {
         let first = list.first()?;
+        // Une ligne par fichier : un retour à la ligne dans un chemin y ajouterait une directive.
+        if list.iter().any(|s| s.path.to_string_lossy().contains(char::is_control)) {
+            return None;
+        }
         let mut text = String::from("ffconcat version 1.0\n");
         let mut length = 0.0;
         for (i, s) in list.iter().enumerate() {
@@ -1265,7 +1269,7 @@ pub fn thumbnail_blocking(tape: &Tape, at: DateTime<Utc>, width: u32, height: u3
         ensure_sd_playback_supported(cfg)?;
     }
     let ffmpeg = ffmpeg::find().ok_or_else(|| anyhow!("FFmpeg introuvable"))?;
-    let end = at + ChronoDuration::seconds(120);
+    let end = at.checked_add_signed(ChronoDuration::seconds(120)).ok_or_else(|| anyhow!("date invalide"))?;
     let _hold;
     let input = match tape {
         Tape::Sd(cfg) => Input::Rtsp(playback_url_with_creds(cfg, at, end)),
@@ -1338,6 +1342,18 @@ mod tests {
         cfg.password = "x".into();
         let e = thumbnail_blocking(&Tape::sd(&cfg), Utc::now(), 1 << 20, 1 << 20).unwrap_err();
         assert!(format!("{e}").contains("refusée"), "{e}");
+    }
+
+    #[test]
+    fn a_path_cannot_add_a_line_to_the_file_list() {
+        let seg = |p: &str| Segment { path: p.into(), start: utc(20, 0), ms: 4000, size: 10 };
+        let made = |p: &str| match Input::files(&[seg("/v/a.mp4"), seg(p)], utc(20, 0), utc(20, 1), true) {
+            Some(Input::Files { list, .. }) => Some(list),
+            _ => None,
+        };
+        let list = made("/v/l'été.mp4").unwrap();
+        assert!(list.contains("file '/v/l'\\''été.mp4'\n") && list.lines().count() == 5, "{list}");
+        assert!(made("/v/a\nfile '/etc/passwd").is_none() && made("/v/a\rb").is_none());
     }
 
     #[test]
