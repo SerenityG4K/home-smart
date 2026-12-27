@@ -493,7 +493,9 @@ keeps its own (admin / admin until changed).
 - **Reverse proxy**: `X-Forwarded-For` believed only from `trusted_proxies`.
 - **Secrets never leave the server**: Tuya local keys, camera and vacuum passwords, pairing secrets
   and the TP-Link password hashes are masked in everything sent to a client, and the client sends the
-  mask back to mean "unchanged". The Smart Life import runs on the server.
+  mask back to mean "unchanged". The Smart Life import runs on the server. A saved camera password is
+  never sent to a new address or port: whoever changes them must type it again (a HomeSmart camera
+  must be paired again), and a refused change is logged.
 - **Radio and network protocols** (Zigbee, Z-Wave, Matter, MQTT): the network keys are encrypted like
   the other secrets, one file per protocol (`homesmart.zwave.json`, `homesmart.matter.json`…), and
   never sent to a client; pairing codes are never logged. HomeSmart's own MQTT server (TCP 1883, off

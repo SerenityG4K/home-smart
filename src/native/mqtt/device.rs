@@ -108,6 +108,12 @@ fn plain(v: &Value) -> String {
     }
 }
 
+/// Un nombre, écrit en chiffres ou en texte. « nan », « inf » et les démesurés ne comptent pas :
+/// n'importe quel appareil du réseau peut les envoyer.
+fn finite(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()).filter(|n: &f64| n.abs() <= 1e12)
+}
+
 /// « Rien » : la valeur n'est pas connue de l'appareil.
 fn nothing(s: &str) -> bool {
     matches!(s.to_ascii_lowercase().as_str(), "none" | "null" | "unknown" | "unavailable" | "nan")
@@ -131,8 +137,13 @@ impl Item {
     }
 
     fn num(&self, k: &str) -> Option<f64> {
-        let v = self.cfg.get(k)?;
-        v.as_f64().or_else(|| v.as_str()?.trim().parse().ok())
+        finite(self.cfg.get(k)?)
+    }
+
+    /// Vitesses d'un ventilateur : de la plus lente à la plus rapide.
+    fn speeds(&self) -> (f64, f64) {
+        let min = self.num("speed_range_min").unwrap_or(1.0);
+        (min, self.num("speed_range_max").unwrap_or(100.0).max(min))
     }
 
     fn list(&self, k: &str) -> Vec<String> {
@@ -375,8 +386,7 @@ impl Dev {
     }
 
     fn level(&self, i: &Item, role: &str) -> Option<f64> {
-        let v = self.value(i, role)?;
-        v.as_f64().or_else(|| v.as_str()?.trim().parse().ok())
+        finite(self.value(i, role)?)
     }
 
     /// Allumé ou éteint, d'après les mots de l'appareil.
@@ -483,7 +493,7 @@ impl Dev {
             "fan" => {
                 let mut c = vec![e::onoff(on)];
                 if i.has("percentage_command_topic") {
-                    let (min, max) = (i.num("speed_range_min").unwrap_or(1.0), i.num("speed_range_max").unwrap_or(100.0));
+                    let (min, max) = i.speeds();
                     let now = self.level(i, "speed").map(|v| ((v - min + 1.0) * 100.0 / (max - min + 1.0)).clamp(0.0, 100.0).round());
                     c.push(e::powers(e::range("speed", "Vitesse", now, (0.0, 100.0, (100.0 / (max - min + 1.0)).max(1.0).round()), "%")));
                 }
@@ -582,7 +592,7 @@ impl Dev {
         let class = if class == "atmospheric_pressure" { "pressure" } else { class };
         let mut unit = i.or("unit_of_measurement", "");
         let known = MEASURES.iter().find(|m| m.class == class);
-        let what = Measure { digits: i.num("suggested_display_precision").map_or(known.map_or(2, |m| m.digits), |p| p as usize), ..known.copied().unwrap_or(Measure { class: "", name: "Mesure", unit: "", digits: 2 }) };
+        let what = Measure { digits: i.num("suggested_display_precision").map_or(known.map_or(2, |m| m.digits), |p| p.clamp(0.0, 6.0) as usize), ..known.copied().unwrap_or(Measure { class: "", name: "Mesure", unit: "", digits: 2 }) };
         let name = self.name(i, what.name);
         let said = self.said(i, "state");
         let v = self.level(i, "state").map(|v| self.celsius(i, v));
@@ -627,9 +637,9 @@ impl Dev {
 
     fn white(i: &Item) -> (f64, f64) {
         let round = |k: f64| (k / 50.0).round() * 50.0;
-        let low = i.num("min_kelvin").or_else(|| i.num("max_mireds").map(|m| 1e6 / m)).unwrap_or(2000.0);
-        let high = i.num("max_kelvin").or_else(|| i.num("min_mireds").map(|m| 1e6 / m)).unwrap_or(6500.0);
-        (round(low), round(high.max(low + 50.0)))
+        let limit = |kelvin: &str, mireds: &str, usual: f64| i.num(kelvin).or_else(|| i.num(mireds).map(|m| 1e6 / m)).filter(|k| (500.0..=20_000.0).contains(k)).unwrap_or(usual);
+        let low = limit("min_kelvin", "max_mireds", 2000.0);
+        (round(low), round(limit("max_kelvin", "min_mireds", 6500.0).max(low + 50.0)))
     }
 
     fn colour(&self, i: &Item) -> Option<(f64, f64)> {
@@ -799,7 +809,7 @@ impl Dev {
                 if pct == 0.0 {
                     vec![i.send("command_topic", "command_template", json!(power(false)), &[])?]
                 } else {
-                    let (min, max) = (i.num("speed_range_min").unwrap_or(1.0), i.num("speed_range_max").unwrap_or(100.0));
+                    let (min, max) = i.speeds();
                     let raw = (pct * (max - min + 1.0) / 100.0 + min - 1.0).ceil();
                     assume = Some(("speed", e::value(raw)));
                     vec![i.send("percentage_command_topic", "percentage_command_template", e::value(raw), &[])?]
@@ -1100,6 +1110,54 @@ mod tests {
         assert_eq!(d.card().entities.iter().find(|e| e.id == "binary_sensor.p_c").unwrap().text, "Inconnu");
         // Une annonce retirée emporte sa fonction.
         assert!(d.withdraw("homeassistant/select/p/power_on/config") && d.card().entities.len() == 4);
+    }
+
+    /// N'importe quel appareil du réseau peut s'annoncer : aucun nombre ne doit bloquer le pilote.
+    #[test]
+    fn absurd_numbers_in_an_announcement_do_no_harm() {
+        let kinds: [(&str, &[&str], &[&str]); 8] = [
+            ("sensor", &["suggested_display_precision", "expire_after"], &[]),
+            ("light", &["min_mireds", "max_mireds", "min_kelvin", "max_kelvin", "brightness_scale", "qos"], &["on", "brightness", "temperature"]),
+            ("fan", &["speed_range_min", "speed_range_max"], &["on", "speed"]),
+            ("cover", &["position_open", "position_closed", "tilt_min", "tilt_max"], &["open", "position", "tilt"]),
+            ("climate", &["min_temp", "max_temp", "temp_step", "precision"], &["target"]),
+            ("number", &["min", "max", "step"], &["value"]),
+            ("humidifier", &["min_humidity", "max_humidity"], &["on", "target"]),
+            ("valve", &["position_open", "position_closed"], &["open", "position"]),
+        ];
+        let absurd = [json!("nan"), json!("inf"), json!("-inf"), json!(1e308), json!(-1e308), json!(4_000_000_000_u64), json!(0), json!(-7), json!("rien")];
+        for (kind, numbers, keys) in kinds {
+            for (a, b) in absurd.iter().flat_map(|a| absurd.iter().map(move |b| (a, b))) {
+                let mut cfg = json!({ "name": "X", "unique_id": "x", "state_topic": "t/s", "command_topic": "t/c", "device": z2m("x"),
+                    "brightness_state_topic": "t/v", "brightness_command_topic": "t/c", "color_temp_state_topic": "t/v", "color_temp_command_topic": "t/c",
+                    "percentage_state_topic": "t/v", "percentage_command_topic": "t/c", "position_topic": "t/v", "set_position_topic": "t/c", "tilt_status_topic": "t/v", "tilt_command_topic": "t/c",
+                    "temperature_state_topic": "t/v", "temperature_command_topic": "t/c", "target_humidity_state_topic": "t/v", "target_humidity_command_topic": "t/c" });
+                for (n, k) in numbers.iter().enumerate() {
+                    cfg[*k] = if n % 2 == 0 { a.clone() } else { b.clone() };
+                }
+                let mut d = dev(&[(&format!("{kind}/x/x"), cfg)]);
+                for said in ["21.123456789", "0", "nan", "inf", "-1e308"] {
+                    d.hear("t/s", said.as_bytes(), false, 1);
+                    d.hear("t/v", said.as_bytes(), false, 1);
+                    let card = d.card();
+                    for c in card.entities.iter().flat_map(|e| &e.controls).filter(|c| c.kind == "range") {
+                        let (min, max, step) = (c.min.unwrap(), c.max.unwrap(), c.step.unwrap());
+                        assert!(min < max && step > 0.0 && (max - min + step).is_finite(), "{kind} {a} {b} : {c:?}");
+                    }
+                    assert!(card.entities.iter().all(|e| e.text.len() < 400), "{kind} {a} {b} : {card:?}");
+                }
+                d.expire(10);
+                for k in keys {
+                    for v in [json!(50), json!(1e308), json!(-3), json!(true)] {
+                        let _ = d.plan(&format!("{kind}.x"), k, &v, 2);
+                    }
+                }
+            }
+        }
+        // Des bornes et une précision raisonnables restent celles de l'appareil.
+        let mut d = dev(&[("sensor/y/y", json!({ "name": "Y", "unique_id": "y", "state_topic": "t/s", "suggested_display_precision": 3, "device": z2m("y") }))]);
+        d.hear("t/s", b"21.123456789", false, 1);
+        assert_eq!(d.card().entities[0].text, "21,123");
     }
 
     #[test]

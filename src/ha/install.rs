@@ -232,6 +232,15 @@ mod tests {
         assert_eq!(reason("warning: x\nerror: No solution found"), "No solution found");
     }
 
+    /// Les secrets des formulaires, avec le vrai cœur de Home Assistant (`host_test.py`).
+    #[test]
+    #[ignore = "demande le module installé"]
+    fn real_module_keeps_saved_secrets_to_itself() {
+        let test = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("ha").join("host_test.py");
+        let out = Command::new(python(&module_dir())).arg("-B").arg(test).env("PYTHONIOENCODING", "utf-8").stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
     /// Vraie installation (plusieurs centaines de Mo) : `cargo test --lib real_install -- --ignored`
     /// avec `HOMESMART_INTEGRATIONS` vers un dossier d'essai.
     #[test]

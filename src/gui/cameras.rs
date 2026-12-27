@@ -417,6 +417,18 @@ impl CamSettings {
         }
     }
 
+    /// Adresse ou port changé : le serveur exige alors que le mot de passe soit retapé.
+    fn moved(&self, now: &CameraConfig) -> bool {
+        let port = |s: &str, old: u16| s.trim().parse().is_ok_and(|p: u16| p > 0 && p != old);
+        let host = self.host.trim();
+        (!host.is_empty() && host != now.host) || port(&self.rtsp_port, now.rtsp_port) || port(&self.onvif_port, now.onvif_port)
+    }
+
+    /// Le mot de passe enregistré (montré par des points) est encore là, alors qu'il faut le retaper.
+    fn must_retype(&self, now: &CameraConfig) -> bool {
+        !now.password.is_empty() && self.moved(now) && (self.password == now.password || self.password.trim().is_empty())
+    }
+
     fn patch(&self) -> CameraPatch {
         CameraPatch {
             name: Some(self.name.clone()),
@@ -1227,7 +1239,11 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut s.room).desired_width(w));
                 ui.end_row();
                 ui.label("Adresse IP");
-                ui.add(egui::TextEdit::singleline(&mut s.host).desired_width(w));
+                if s.brand == Brand::HomeSmart {
+                    ui.label(&s.host).on_hover_text("Elle a changé d'adresse ? Supprime-la, puis appaire-la à nouveau.");
+                } else {
+                    ui.add(egui::TextEdit::singleline(&mut s.host).desired_width(w));
+                }
                 ui.end_row();
                 // Caméra HomeSmart : identifiants nés de l'appairage, ports annoncés par son agent.
                 if s.brand != Brand::HomeSmart {
@@ -1236,7 +1252,15 @@ impl App {
                     ui.end_row();
                     ui.label("Code / mot de passe");
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut s.password).password(!s.show_pw).desired_width(w - 50.0));
+                        let r = ui.add(egui::TextEdit::singleline(&mut s.password).password(!s.show_pw).desired_width(w - 50.0));
+                        // À retaper : les points s'effacent quand on clique, et reviennent si rien n'est tapé.
+                        if let Some(now) = cfg.as_ref().filter(|now| s.must_retype(now)) {
+                            if r.gained_focus() {
+                                s.password.clear();
+                            } else if r.lost_focus() {
+                                s.password = now.password.clone();
+                            }
+                        }
                         ui.checkbox(&mut s.show_pw, "voir");
                     });
                     ui.end_row();
@@ -1265,7 +1289,13 @@ impl App {
                 }
             });
             ui.add_space(8.0);
-            if ui.add(widgets::primary_button("Enregistrer", theme::accent())).clicked() {
+            let must = cfg.as_ref().is_some_and(|now| s.must_retype(now));
+            if must {
+                let more = if s.brand == Brand::Tapo { " Le compte TP-Link sera aussi à ressaisir si l'adresse change." } else { "" };
+                ui.label(RichText::new(format!("Adresse ou port changé : retape le mot de passe, l'ancien n'est pas envoyé ailleurs.{more}")).size(12.5).color(theme::warn()));
+                ui.add_space(6.0);
+            }
+            if ui.add_enabled(!must, widgets::primary_button("Enregistrer", theme::accent())).clicked() {
                 save = Some(s.patch());
             }
             ui.add_space(10.0);
@@ -2193,6 +2223,26 @@ fn open_folder(last: Option<&std::path::Path>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_address_asks_for_the_password_again() {
+        let mut now = CameraConfig::new("192.168.1.20");
+        now.password = "••••••••".into();
+        let form = |f: fn(&mut CamSettings)| {
+            let mut s = CamSettings::of(&now);
+            f(&mut s);
+            s.must_retype(&now)
+        };
+        assert!(!form(|_| ()) && !form(|s| (s.host, s.name) = (" 192.168.1.20 ".into(), "Salon".into())), "rien ne change de place");
+        assert!(form(|s| s.host = "192.168.1.21".into()) && form(|s| s.rtsp_port = "555".into()) && form(|s| s.onvif_port = "81".into()));
+        assert!(form(|s| (s.host, s.password) = ("192.168.1.21".into(), " ".into())), "vide : toujours à retaper");
+        assert!(!form(|s| (s.host, s.password) = ("192.168.1.21".into(), "nouveau".into())));
+        assert!(!form(|s| s.rtsp_port = "abc".into()), "un port illisible n'est pas envoyé");
+        now.password.clear();
+        let mut s = CamSettings::of(&now);
+        s.host = "192.168.1.21".into();
+        assert!(!s.must_retype(&now), "pas de mot de passe : rien à retaper");
+    }
 
     /// Appui maintenu 3 s à 60 images/s, relâché, puis une seconde sans rien ; à chaque image le
     /// pavé et le clavier proposent tous deux (dans l'ordre `pad_first` ou l'inverse), le clavier

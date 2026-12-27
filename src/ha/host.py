@@ -73,11 +73,38 @@ COUNTRIES = {
     "ES": "Espagne", "IT": "Italie", "GB": "Royaume-Uni", "US": "États-Unis", "NL": "Pays-Bas", "PT": "Portugal",
     "MA": "Maroc", "DZ": "Algérie", "TN": "Tunisie", "SN": "Sénégal", "CI": "Côte d’Ivoire", "MC": "Monaco",
 }
-SECRET = re.compile(r"pass|secret|token|api_?key|pin$|^pin|psk|credential|private_?key", re.I)
+# Champs de formulaire qui portent un secret, d'après les noms qu'emploient les intégrations.
+SECRET = re.compile(
+    r"(?<!by)pass(?!iv|eng|age|ing)|secret|(?<!max_)token|api_?key|(?<!public)_key$|^key$|(bind|private)_?key|key_?pem|psk|irk$|credential"
+    r"|pin$|^pin(?![a-z])|pin_?code|(user|access|alarm|lock|door|security|installer|arm|disarm)_?codes?$", re.I)
+# Mot de passe écrit dans une adresse : « rtsp://moi:secret@192.168.1.20/ », « …/image.cgi?user=moi&pwd=secret ».
+IN_URL = re.compile(r"(://[^/@\s:]*:)[^/\s]+(?=@)|([?&][^=&\s]*(?:pass|pwd|psw|token|secret|key|auth)[^=&\s]*=)[^&\s]+", re.I)
+# Ce qui dit où part un secret, et comment ; un champ de texte libre en fait partie, sauf ces noms.
+WHERE = re.compile(r"host|ur[il]|addr|server|broker|endpoint|gateway|proxy|(?<![a-z])(ip|port)(?![a-z])|transport|ssl|tls|cert|verif(?!ication)|secure|protocol|scheme", re.I)
+HARMLESS = {"name", "title", "label", "description", "language", "prompt", "device_name", "friendly_name"}
 # Déjà pris en charge par HomeSmart sans ce module.
 NATIVE = {"tuya": "Smart Life et Tuya", "freebox": "Freebox", "zha": "Zigbee", "zwave_js": "Z-Wave", "matter": "Matter", "mqtt": "MQTT"}
 # Montré à la place d'un secret déjà enregistré ; renvoyé tel quel, il veut dire « inchangé ».
 MASK = "••••••••"
+RETYPE = "L'adresse ou le compte a changé : retape ce champ, l'ancien secret n'est pas envoyé ailleurs."
+UNMASK = "Remplace les points par les vrais secrets : en modifiant ce champ, il faut les retaper."
+
+
+def hide(v, secret=False):
+    """Copie de `v` où les secrets, même au fond d'un objet, sont remplacés par des points."""
+    if isinstance(v, dict):
+        return {k: hide(x, secret or bool(SECRET.search(str(k)))) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [hide(x, secret) for x in v]
+    if secret and not isinstance(v, bool) and v not in (None, ""):
+        return MASK
+    return IN_URL.sub(lambda m: (m[1] or m[2]) + MASK, v) if isinstance(v, str) else v
+
+
+def holds(v, secret):
+    """`secret` est-il dans `v` ?"""
+    inside = v.values() if hasattr(v, "values") else v if isinstance(v, (list, tuple)) else ()
+    return v == secret or any(holds(x, secret) for x in inside)
 
 
 def humanize(key):
@@ -446,6 +473,7 @@ class Host:
         self.init = init
         self.hass = None
         self.flows = {}  # identifiant du formulaire → (gestionnaire, domaine, catégorie, champs, résultat)
+        self.said = {}  # identifiant du formulaire → (destination changée ?, secrets tapés)
         self.found = {}  # appareils vus sur le réseau, pas encore ajoutés
         self.sent = {}  # dernière version envoyée de chaque appareil
         self.dirty = set()
@@ -1048,20 +1076,40 @@ class Host:
             if not task.done():
                 return await self.flow_view(kind, domain, last, sub)
         given = m.get("input")
-        if given is not None:
-            given = given if last["type"].value == "menu" else self.answers(fields, given)
+        if given is not None and last["type"].value != "menu":
+            moved, typed = self.said.get(flow_id, (False, []))
+            seen = {"moved": moved, "typed": list(typed), "kept": [], "errors": {}}
+            given = self.answers(fields, given, seen)
+            # Un secret enregistré ne vaut que là où il servait : sinon, changer l'adresse suffirait à
+            # l'envoyer ailleurs, sans jamais l'avoir connu.
+            if seen["moved"]:
+                seen["errors"].update({k: RETYPE for k, v in seen["kept"] if str(v) not in seen["typed"] and self.stored(flow_id, kind, v)})
+            if seen["errors"]:
+                return await self.flow_view(kind, domain, {**last, "errors": seen["errors"]}, sub)
+            self.said[flow_id] = (seen["moved"], seen["typed"])
         try:
             result = await self.manager(kind).async_configure(flow_id, given)
         except InvalidData as e:
             result = dict(last)
             result["errors"] = {str(k): v if isinstance(v, str) else ", ".join(map(str, v)) for k, v in (e.schema_errors or {"base": str(e)}).items()}
         except UnknownFlow:
-            self.flows.pop(flow_id, None)
+            self.over(flow_id)
             raise ValueError("ce formulaire a expiré, recommence") from None
         return await self.flow_view(kind, domain, result, sub)
 
+    def over(self, flow_id):
+        self.said.pop(flow_id, None)
+        return self.flows.pop(flow_id, None)
+
+    def stored(self, flow_id, kind, secret):
+        """Ce secret vient-il d'une intégration déjà ajoutée, et non d'une valeur proposée d'office ?"""
+        if kind != "config" or self.source_of(flow_id) in ("reconfigure", "reauth"):
+            return True
+        entries = self.hass.config_entries.async_entries()
+        return any(holds(d, secret) for e in entries for d in (e.data, e.options, *(s.data for s in e.subentries.values())))
+
     async def cmd_flow_abort(self, m):
-        kind, _, _, _, last = self.flows.pop(m["flow"], ("config", None, None, None, {}))
+        kind, _, _, _, _ = self.over(m["flow"]) or ("config", None, None, None, {})
         # Un appareil trouvé ou une reconnexion restent proposés : seul un formulaire ouvert ici se ferme.
         try:
             if kind != "config" or self.source_of(m["flow"]) in ("user", "reconfigure", None):
@@ -1090,7 +1138,7 @@ class Host:
         title = texts.get(f"component.{domain}.title") or await self.name_of(domain)
         view = {"flow": r["flow_id"], "domain": domain, "integration": title, "type": t, "title": "", "text": "", "fields": [], "options": [], "errors": {}}
         if t == "create_entry":
-            self.flows.pop(r["flow_id"], None)
+            self.over(r["flow_id"])
             made = r.get("result")
             view["type"] = "done"
             view["title"] = str(r.get("title") or title)
@@ -1102,7 +1150,7 @@ class Host:
             self.touch_status()
             return view
         if t == "abort":
-            self.flows.pop(r["flow_id"], None)
+            self.over(r["flow_id"])
             reason = str(r.get("reason") or "")
             view["text"] = plain(look(f"{base}.abort.{reason}", f"component.{domain}.config.abort.{reason}"), ph) or humanize(reason)
             # « Reconnexion réussie », « Réglages changés » sont des abandons pour Home Assistant.
@@ -1156,7 +1204,7 @@ class Host:
         sel = f.get("selector") or {}
         st = next(iter(sel), None)
         cfg = (sel.get(st) or {}) if st else {}
-        secret = bool(SECRET.search(name))
+        secret = bool(SECRET.search(name)) or cfg.get("type") == "password" or (name == "code" and value not in (None, ""))
 
         def choice(options, multi=False, custom=False):
             opts = []
@@ -1187,7 +1235,7 @@ class Host:
             out.update(kind="number", min=cfg.get("min"), max=cfg.get("max"), step=step if isinstance(step, (int, float)) else None, unit=cfg.get("unit_of_measurement"),
                        slider=cfg.get("mode") == "slider")
         elif st == "text":
-            out.update(kind="list" if cfg.get("multiple") else "text", secret=cfg.get("type") == "password" or secret, long=bool(cfg.get("multiline")))
+            out.update(kind="list" if cfg.get("multiple") else "text", long=bool(cfg.get("multiline")))
         elif st == "select":
             choice(cfg.get("options") or [], bool(cfg.get("multiple")), bool(cfg.get("custom_value")))
         elif st in ("date", "time", "datetime"):
@@ -1212,20 +1260,42 @@ class Host:
         elif st in ("file", "media", "backup_location", "addon", "assist_pipeline", "conversation_agent"):
             out.update(kind="unsupported")
         elif st in ("object", "action", "condition", "trigger", "target", "choose", "numeric_threshold"):
-            out.update(kind="json", value=json.dumps(value, ensure_ascii=False, default=str) if value is not None else None)
+            out.update(kind="json")
         elif st:
             out.update(kind="text", long=st == "template")
-        else:
-            out.update(secret=secret)
         if isinstance(out.get("value"), (timedelta, datetime, date, time)):
             out["value"] = str(out["value"])
-        if out.get("secret") and out["value"]:
-            out["was"], out["value"] = out["value"], MASK
+        self.veil(out, secret)
         return {k: v for k, v in out.items() if v is not None}
+
+    def veil(self, f, secret):
+        """Remplace par des points les secrets déjà enregistrés, quel que soit le type du champ. La
+        vraie valeur reste ici, dans `was`."""
+        kind, value = f["kind"], f.get("value")
+        if kind in ("section", "bool", "qr", "unsupported"):
+            return
+        if kind == "text" and isinstance(value, (dict, list, tuple)):
+            kind = f["kind"] = "json"
+        if kind in ("choice", "multi"):
+            # Les choix proposés ne sont pas des secrets ; une autre valeur, tapée à la main, peut l'être.
+            known = {str(o["v"]) for o in f["options"]}
+            secret = secret and any(str(v) not in known for v in (value if isinstance(value, (list, tuple)) else [value]))
+        elif secret and kind == "number":
+            # Un code à chiffres se tape comme un mot de passe ; `as` dit comment le convertir au retour.
+            f.update({"kind": "text", "as": "number", "min": None, "max": None, "step": None, "unit": None, "slider": None})
+        if secret and kind in ("text", "number", "list"):
+            f["secret"] = True
+        if value is None:
+            return
+        # Un objet garde sa forme, sauf si le champ entier est un secret, où seuls ses contenus sont cachés.
+        shown = hide(value, secret) if kind == "json" or not secret else MASK if value not in ("", [], ()) else value
+        if shown != value:
+            f["was"] = value
+        f["value"] = json.dumps(shown, ensure_ascii=False, default=str) if kind == "json" else shown
 
     def public(self, fields):
         """Champs tels qu'envoyés au client : sans les secrets déjà enregistrés."""
-        return [{k: self.public(v) if k == "fields" else v for k, v in f.items() if k != "was"} for f in fields]
+        return [{k: self.public(v) if k == "fields" else v for k, v in f.items() if k not in ("was", "as")} for f in fields]
 
     def targets(self, kind, cfg):
         """Entités, appareils ou intégrations à choisir dans un formulaire."""
@@ -1249,45 +1319,90 @@ class Host:
                     out.append((e["id"], d["name"] if e["whole"] else f"{d['name']} : {e['name']}"))
         return sorted(out, key=lambda o: o[1].lower())
 
-    def answers(self, fields, given):
-        """Réponses du client, converties comme l'intégration les attend ; les champs vides sont omis."""
+    def answers(self, fields, given, seen):
+        """Réponses du client, converties comme l'intégration les attend ; les champs vides sont omis.
+        `seen` relève les destinations changées, et les secrets tapés ou laissés tels quels."""
         out = {}
         for f in fields:
             k, kind = f["key"], f["kind"]
             if kind == "section":
-                out[k] = self.answers(f["fields"], given.get(k) or {})
+                out[k] = self.answers(f["fields"], given.get(k) or {}, seen)
                 continue
             if kind == "constant":
                 if k in given or f["required"]:
-                    out[k] = f.get("value")
+                    out[k] = f.get("was", f.get("value"))
                 continue
-            if kind in ("qr", "unsupported") or k not in given:
+            if kind in ("qr", "unsupported"):
                 continue
-            v = f["was"] if "was" in f and given[k] == MASK else given[k]
-            if v is None or (v == "" and not f["required"]) or (v == "" and kind != "text"):
+            v = given.get(k)
+            if "was" in f and self.same(f, v):
+                seen["kept"].append((k, f["was"]))
+                out[k] = f["was"]
                 continue
-            if kind == "number":
+            if "was" in f and MASK in (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)):
+                seen["errors"][k] = UNMASK
+                continue
+            v = self.convert(f, v)
+            if v is not None and (f.get("secret") or hide(v, bool(SECRET.search(k))) != v):
+                seen["typed"].append(str(v))
+            if not f.get("secret") and self.leads(f, v):
+                seen["moved"] = True
+            if v is not None:
+                out[k] = v
+        return out
+
+    def same(self, f, v):
+        """La réponse est-elle ce que le champ montrait, points compris ?"""
+        if f["kind"] == "json" and v is not None:
+            try:
+                return (json.loads(v) if isinstance(v, str) else v) == json.loads(f["value"])
+            except ValueError:
+                return False
+        return v == f["value"]
+
+    def leads(self, f, v):
+        """Cette réponse change-t-elle l'endroit où partent les secrets, le compte, ou leur protection ?"""
+        if f["key"] in HARMLESS:
+            return False
+        if "was" not in f:
+            try:
+                if self.convert(f, f.get("value")) == v:
+                    return False
+            except ValueError:
+                pass
+        other = f["kind"] in ("choice", "multi") and any(str(x) not in {str(o["v"]) for o in f["options"]} for x in (v if isinstance(v, list) else [v]))
+        return f["kind"] in ("text", "list", "json") or other or bool(WHERE.search(f["key"]))
+
+    def convert(self, f, v):
+        """Une réponse dans le type attendu ; `None` : pas de réponse."""
+        kind = f.get("as") or f["kind"]
+        if v is None or (v == "" and (not f["required"] or kind != "text")):
+            return None
+        if kind == "number":
+            try:
                 v = float(str(v).replace(",", "."))
                 v = int(v) if f.get("whole") or v.is_integer() else v
-            elif kind == "bool":
-                v = v is True
-            elif kind == "choice":
-                v = next((o["v"] for o in f["options"] if o["v"] == v or str(o["v"]) == str(v)), v)
-            elif kind == "multi":
-                chosen = {str(x) for x in v}
-                v = [o["v"] for o in f["options"] if str(o["v"]) in chosen]
-            elif kind == "list":
-                v = [x.strip() for x in (v if isinstance(v, list) else str(v).splitlines()) if x.strip()]
-            elif kind == "json":
-                try:
-                    v = json.loads(v) if isinstance(v, str) else v
-                except ValueError:
-                    raise ValueError(f"« {f['label']} » : ce n'est pas du JSON valide") from None
-            elif kind == "duration" and not isinstance(v, dict):
-                total = int(float(v))
-                v = {"hours": total // 3600, "minutes": total % 3600 // 60, "seconds": total % 60}
-            out[k] = v
-        return out
+            except (ValueError, OverflowError):
+                # Sans citer la réponse : ce peut être un code secret.
+                raise ValueError(f"« {f['label']} » : il faut un nombre") from None
+        elif kind == "bool":
+            v = v is True
+        elif kind == "choice":
+            v = next((o["v"] for o in f["options"] if o["v"] == v or str(o["v"]) == str(v)), v)
+        elif kind == "multi":
+            chosen = {str(x) for x in v}
+            v = [o["v"] for o in f["options"] if str(o["v"]) in chosen]
+        elif kind == "list":
+            v = [x for x in (str(x).strip() for x in (v if isinstance(v, (list, tuple)) else str(v).splitlines())) if x]
+        elif kind == "json":
+            try:
+                v = json.loads(v) if isinstance(v, str) else v
+            except ValueError:
+                raise ValueError(f"« {f['label']} » : ce n'est pas du JSON valide") from None
+        elif kind == "duration" and not isinstance(v, dict):
+            total = int(float(v))
+            v = {"hours": total // 3600, "minutes": total % 3600 // 60, "seconds": total % 60}
+        return v
 
     # --- Commandes -----------------------------------------------------------------------------------
 
@@ -1346,6 +1461,9 @@ class Host:
         return await self.hass.config_entries.async_reload(m["entry"])
 
     async def cmd_actions(self, m):
+        return [{**a, "fields": self.public(a["fields"])} for a in await self.actions(m)]
+
+    async def actions(self, m):
         """Actions propres à l'intégration (ses « services »), avec leur formulaire."""
         from homeassistant.helpers import translation
         from homeassistant import loader
@@ -1385,10 +1503,13 @@ class Host:
         entry = self.hass.config_entries.async_get_entry(m["entry"])
         if entry is None:
             raise ValueError("cette intégration n'est plus là")
-        action = next((a for a in await self.cmd_actions(m) if a["service"] == m["service"]), None)
+        action = next((a for a in await self.actions(m) if a["service"] == m["service"]), None)
         if action is None:
             raise ValueError("cette action n'existe plus")
-        data = self.answers(action["fields"], m.get("data") or {})
+        seen = {"moved": False, "typed": [], "kept": [], "errors": {}}
+        data = self.answers(action["fields"], m.get("data") or {}, seen)
+        if seen["errors"]:
+            raise ValueError(next(iter(seen["errors"].values())))
         target = None
         if action["target"]:
             device = self.sent.get(m.get("device"))

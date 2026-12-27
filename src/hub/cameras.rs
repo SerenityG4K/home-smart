@@ -190,7 +190,8 @@ pub struct CameraView {
     pub waiting_retry: bool,
 }
 
-/// Modification partielle d'une caméra (`None` = inchangé).
+/// Modification partielle d'une caméra (`None` = inchangé). Une autre adresse ou un autre port exigent
+/// le mot de passe : celui qui est enregistré ne part pas vers une machine choisie par le client.
 #[derive(Deserialize, Default, Clone, Serialize)]
 pub struct CameraPatch {
     pub name: Option<String>,
@@ -928,6 +929,7 @@ impl Hub {
         if let Some(v) = p.username {
             c.username = v.trim().to_string();
         }
+        let retyped = p.password.is_some();
         if let Some(v) = p.password {
             c.password = v;
         }
@@ -952,7 +954,21 @@ impl Hub {
         if let Some(v) = p.invert_pan {
             c.invert_pan = v;
         }
+        let moved = (&c.host, c.rtsp_port, c.onvif_port) != (&before.host, before.rtsp_port, before.onvif_port);
+        // Caméra HomeSmart : son secret d'appairage la suit, un mot de passe retapé ne suffit pas.
+        let paired = before.agent.is_some();
+        if moved && (paired || (!retyped && !before.password.is_empty())) {
+            let why = if paired { "caméra à appairer de nouveau" } else { "mot de passe non retapé" };
+            self.log(Level::Warning, source, id, format!("Nouvelle adresse refusée ({}, ports {} et {}) : {why}", c.host, c.rtsp_port, c.onvif_port));
+            if paired {
+                bail!("cette caméra HomeSmart a changé d'adresse : supprime-la, puis appaire-la à nouveau");
+            }
+            bail!("adresse ou port changé : retape le mot de passe de la caméra");
+        }
         let mut changes = Vec::new();
+        if c.host != before.host && c.tapo.take().is_some() {
+            changes.push("compte TP-Link à ressaisir".into());
+        }
         if c.name != before.name {
             changes.push(format!("nom « {} » → « {} »", before.display_name(), c.display_name()));
         }
@@ -2592,6 +2608,60 @@ mod tests {
         let log: Vec<String> = hub.alerts(50).iter().map(|a| a.message.clone()).collect();
         assert!(log.iter().any(|m| m.contains("orientation par petits pas")), "{log:#?}");
         assert!(!log.iter().any(|m| m.contains("refusé")), "aucun refus au journal : {log:#?}");
+        hub.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Une demande qui change l'adresse sans renvoyer le mot de passe ne l'envoie pas ailleurs.
+    #[tokio::test]
+    async fn a_saved_password_does_not_follow_a_new_address() {
+        let dir = std::env::temp_dir().join(format!("homesmart-cam-adresse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = Hub::new(dir.join("homesmart.json")).unwrap();
+        let mut cfg = CameraConfig::new("127.0.0.1");
+        (cfg.rtsp_port, cfg.onvif_port, cfg.password, cfg.name, cfg.brand) = (1, 2, "CODE1234".into(), "Salon".into(), Brand::Tapo);
+        cfg.tapo = Some(tplink::camera::TapoSecret::from_password("compte"));
+        let id = hub.add_camera(cfg, Source::User).unwrap().id;
+        let now = || hub.camera_config(&id).unwrap();
+        let ask = |p: CameraPatch| hub.update_camera(&id, p, Source::User).map(|_| ()).map_err(|e| e.to_string());
+
+        for p in [
+            CameraPatch { host: Some("127.0.0.2".into()), ..Default::default() },
+            CameraPatch { rtsp_port: Some(3), ..Default::default() },
+            CameraPatch { onvif_port: Some(3), name: Some("Autre".into()), ..Default::default() },
+        ] {
+            let e = ask(p).unwrap_err();
+            assert!(e.contains("retape le mot de passe"), "{e}");
+            let c = now();
+            assert_eq!((c.host.as_str(), c.rtsp_port, c.onvif_port, c.name.as_str(), c.password.as_str()), ("127.0.0.1", 1, 2, "Salon", "CODE1234"), "rien ne change");
+        }
+        assert!(hub.alerts(20).iter().any(|a| a.message.contains("Nouvelle adresse refusée")), "le refus est au journal");
+
+        // Le reste ne demande rien, même avec l'adresse actuelle renvoyée.
+        ask(CameraPatch { name: Some("Entrée".into()), host: Some(" 127.0.0.1 ".into()), rtsp_port: Some(1), invert_pan: Some(true), username: Some("moi".into()), ..Default::default() }).unwrap();
+        assert_eq!((now().name.as_str(), now().password.as_str(), now().tapo.is_some()), ("Entrée", "CODE1234", true));
+        // Un autre port garde le compte TP-Link : il ne sert qu'à l'adresse, qui n'a pas changé.
+        ask(CameraPatch { rtsp_port: Some(3), password: Some("CODE1234".into()), ..Default::default() }).unwrap();
+        assert!(now().tapo.is_some());
+        // Mot de passe retapé, le même ou un autre : accepté. Le compte TP-Link, lui, est à ressaisir.
+        ask(CameraPatch { host: Some("127.0.0.2".into()), password: Some("CODE1234".into()), ..Default::default() }).unwrap();
+        assert_eq!((now().host.as_str(), now().password.as_str(), now().tapo), ("127.0.0.2", "CODE1234", None));
+        assert!(hub.alerts(20).iter().any(|a| a.message.contains("compte TP-Link à ressaisir")));
+        // Sans mot de passe enregistré, il n'y a rien à protéger.
+        ask(CameraPatch { password: Some(String::new()), ..Default::default() }).unwrap();
+        ask(CameraPatch { host: Some("127.0.0.3".into()), ..Default::default() }).unwrap();
+        assert_eq!(now().host, "127.0.0.3");
+
+        // Caméra HomeSmart : son secret d'appairage ne part pas non plus, même avec un mot de passe.
+        let mut cfg = CameraConfig::new("127.0.0.4");
+        (cfg.rtsp_port, cfg.onvif_port, cfg.password, cfg.brand) = (1, 2, "né de l'appairage".into(), Brand::HomeSmart);
+        cfg.agent = Some(camera::AgentLink { api_port: 3, client_id: "pc".into(), secret: "00".repeat(32) });
+        let id = hub.add_camera(cfg, Source::User).unwrap().id;
+        let e = hub.update_camera(&id, CameraPatch { host: Some("127.0.0.5".into()), password: Some("x".into()), ..Default::default() }, Source::User).map(|_| ()).unwrap_err();
+        assert!(e.to_string().contains("appaire-la à nouveau"), "{e}");
+        assert_eq!(hub.camera_config(&id).unwrap().host, "127.0.0.4");
+        hub.update_camera(&id, CameraPatch { name: Some("Jardin".into()), ..Default::default() }, Source::User).unwrap();
         hub.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -176,7 +176,9 @@ impl Node {
     fn whites(&self, ep: u8) -> (f64, f64) {
         let limit = |attr, usual: f64| self.attr(ep, COLOR, attr).filter(|m| (50.0..1000.0).contains(m)).unwrap_or(usual);
         let k = |mired: f64| (1e6 / mired / 50.0).round() * 50.0;
-        (k(limit(0x400C, 500.0)), k(limit(0x400B, 153.0)))
+        // Certaines lampes annoncent les deux bornes à l'envers.
+        let (a, b) = (k(limit(0x400C, 500.0)), k(limit(0x400B, 153.0)));
+        (a.min(b), a.max(b))
     }
 
     /// Ouverture annoncée à l'envers de la norme ?
@@ -855,6 +857,15 @@ mod tests {
     fn report(n: &mut Node, cluster: u16, body: &[u8]) -> Learned {
         let raw = [&[0x18, 9, REPORT][..], body].concat();
         n.take(1, cluster, &zcl::parse(&raw).unwrap(), 1_700_000_000)
+    }
+
+    #[test]
+    fn a_lamp_with_its_white_limits_reversed_still_works() {
+        let mut n = node("Lampe", true, 0x010C, &[BASIC, ON_OFF, LEVEL, COLOR], &[]);
+        n.expect(vec![(key(1, COLOR, 0x400A), json!(0x10)), (key(1, COLOR, 0x400B), json!(454)), (key(1, COLOR, 0x400C), json!(153)), (key(1, COLOR, 7), json!(370)), (key(1, COLOR, 8), json!(2))]);
+        let c = n.card().main_entity().unwrap().control("temperature").unwrap().clone();
+        assert_eq!((c.min, c.max, c.value), (Some(2200.0), Some(6550.0), json!(2700)));
+        n.plan("light.1", "temperature", &json!(3000)).unwrap();
     }
 
     #[test]

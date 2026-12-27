@@ -36,7 +36,13 @@ pub fn button(key: &str, label: &str) -> HaControl {
     control(key, "button", label, Value::Null)
 }
 
+/// Curseur. Ses bornes viennent souvent de l'appareil : elles sont remises dans l'ordre, et un pas ou
+/// une borne sans queue ni tête est remplacé.
 pub fn range(key: &str, label: &str, v: Option<f64>, (min, max, step): (f64, f64, f64), unit: &str) -> HaControl {
+    let sane = |v: f64, usual: f64| if v.is_finite() { v.clamp(-1e12, 1e12) } else { usual };
+    let (a, b) = (sane(min, 0.0), sane(max, 100.0));
+    let (min, max) = (a.min(b), if a == b { a + 1.0 } else { a.max(b) });
+    let step = if step.is_finite() && step > 0.0 { step } else { 1.0 };
     let unit = Some(unit.to_string()).filter(|u| !u.is_empty());
     HaControl { min: Some(min), max: Some(max), step: Some(step), unit, ..control(key, "range", label, v.map_or(Value::Null, value)) }
 }
@@ -337,6 +343,18 @@ mod tests {
     fn numbers_read_well() {
         assert_eq!((num(21.50, 2), num(230.0, 0), num(100.0, 1), num(-0.01, 1)), ("21,5".into(), "230".into(), "100".into(), "0".into()));
         assert_eq!((value(3.0), value(2.5)), (json!(3), json!(2.5)));
+    }
+
+    #[test]
+    fn sliders_always_have_usable_bounds() {
+        let bounds = |b| {
+            let c = range("x", "X", Some(1.0), b, "");
+            (c.min.unwrap(), c.max.unwrap(), c.step.unwrap())
+        };
+        assert_eq!(bounds((5.0, 30.0, 0.5)), (5.0, 30.0, 0.5));
+        assert_eq!(bounds((16650.0, 1100.0, 50.0)), (1100.0, 16650.0, 50.0));
+        assert_eq!(bounds((f64::NAN, f64::INFINITY, 0.0)), (0.0, 100.0, 1.0));
+        assert_eq!(bounds((7.0, 7.0, -1.0)), (7.0, 8.0, 1.0));
     }
 
     #[test]

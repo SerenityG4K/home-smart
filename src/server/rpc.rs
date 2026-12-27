@@ -447,9 +447,11 @@ async fn dispatch(server: &Arc<Server>, conn: &Arc<Conn>, call_id: u64, method: 
             ok(hub.pair_camera(cfg, port, code, U).await?)
         }
         "update_camera" => {
-            let id = id_of(&a, 0);
-            let stored = hub.camera_config(&id);
-            let patch: crate::hub::CameraPatch = restored(&mut a, 1, stored, CAMERA_TARGET)?;
+            let (id, mut patch): (String, crate::hub::CameraPatch) = args(a)?;
+            // Renvoyé masqué, le mot de passe n'a pas été retapé : `update_camera` en tient compte.
+            if patch.password.as_deref() == Some(REDACTED) {
+                patch.password = None;
+            }
             ok(hub.update_camera(&id, patch, U)?)
         }
         "remove_camera" => {

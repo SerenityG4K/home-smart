@@ -357,7 +357,9 @@ impl Node {
 
     fn whites(&self, ep: u16) -> (f64, f64) {
         let limit = |attr, usual: f64| self.attr(ep, COLOR, attr).filter(|m| (50.0..1000.0).contains(m)).unwrap_or(usual);
-        (round_k(1e6 / limit(0x400C, 500.0)), round_k(1e6 / limit(0x400B, 153.0)))
+        // Certaines lampes annoncent les deux bornes à l'envers.
+        let (a, b) = (round_k(1e6 / limit(0x400C, 500.0)), round_k(1e6 / limit(0x400B, 153.0)));
+        (a.min(b), a.max(b))
     }
 
     fn outlet(&self, ep: u16, kinds: &[u32]) -> HaEntity {

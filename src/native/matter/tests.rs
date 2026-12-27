@@ -210,6 +210,18 @@ async fn a_device_joins_with_its_code_and_leaves() {
 }
 
 #[test]
+fn a_lamp_with_its_white_limits_reversed_still_works() {
+    let mut n = Node { key: "essai".into(), node: 9, online: true, ..Default::default() };
+    for (c, a, v) in [(0x1D, 0, json!([{ "0": 0x010C, "1": 1 }])), (0x1D, 1, json!([0x1D, 6, 8, 0x300])), (6, 0, json!(true)), (8, 0, json!(127)), (0x300, 7, json!(370)), (0x300, 8, json!(2)), (0x300, 0x400A, json!(0x10)), (0x300, 0x400B, json!(454)), (0x300, 0x400C, json!(153))] {
+        n.learn(1, c, a, v);
+    }
+    let d = n.cards().remove(0);
+    let c = d.entities[0].control("temperature").unwrap();
+    assert_eq!((c.min, c.max, &c.value), (Some(2200.0), Some(6550.0), &json!(2700)));
+    n.plan("light.1", "temperature", &json!(3000)).unwrap();
+}
+
+#[test]
 fn values_are_read_and_written_as_the_standard_says() {
     let mut n = Node { key: "essai".into(), node: 9, online: true, ..Default::default() };
     let mut says = |all: &[(u16, u32, u32, Value)]| all.iter().for_each(|(e, c, a, v)| assert!(n.learn(*e, *c, *a, v.clone())));
