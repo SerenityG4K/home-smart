@@ -300,6 +300,9 @@ struct Client {
 /// 127.0.0.1 : elles sont de la maison, et Internet y entrerait avec elles (un tunnel devant nginx,
 /// sur la même machine, arrive de 127.0.0.1). La lecture s'arrête au premier élément illisible : ce
 /// qui est plus à gauche a pu être écrit par le client lui-même.
+///
+/// Une adresse de la maison n'est donc crue que si le proxy l'a vue lui-même : rien avant elle, pas de
+/// 127.0.0.1 entre elle et lui, et aucun autre en-tête qui nomme quelqu'un d'autre.
 fn client_of(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr]) -> Client {
     let peer = canonical(peer);
     let is_proxy = |ip: IpAddr| trusted.iter().any(|t| canonical(*t) == ip);
@@ -312,12 +315,15 @@ fn client_of(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr]) -> Client {
     }
     // En octets : un seul caractère non ASCII rendrait tout l'en-tête illisible en texte.
     let hops: Vec<&[u8]> = headers.get_all("x-forwarded-for").iter().flat_map(|v| v.as_bytes().split(|b| *b == b',')).collect();
+    let mut through_loopback = false;
     for (i, hop) in hops.iter().enumerate().rev() {
         match forwarded_ip(hop) {
-            Some(ip) if is_proxy(ip) => {}
-            // Quelqu'un est nommé avant elle : cette machine a relayé sa demande.
-            Some(ip) if !ip.is_loopback() => return Client { ip, via: Some(peer), relays: i > 0 },
-            _ => break,
+            Some(ip) if is_proxy(ip) => through_loopback |= ip.is_loopback(),
+            Some(ip) if ip.is_loopback() => break,
+            // Un tunnel qui relaie sans rien ajouter laisse passer ce que son visiteur a écrit.
+            Some(ip) if through_loopback && super::auth::is_local(ip) => break,
+            Some(ip) => return Client { ip, via: Some(peer), relays: i > 0 || names_another(headers, ip) },
+            None => break,
         }
     }
     Client { ip: UNKNOWN, via: Some(peer), relays: false }
@@ -342,9 +348,18 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// En-têtes où un proxy (ou un hébergeur, comme Cloudflare) nomme son client par une adresse.
+const NAMES_CLIENT: [&str; 5] = ["x-real-ip", "cf-connecting-ip", "true-client-ip", "x-client-ip", "x-cluster-client-ip"];
+
 /// En-têtes qu'ajoute un proxy (le vrai client est derrière lui).
 fn relayed(headers: &HeaderMap) -> bool {
-    ["x-forwarded-for", "forwarded", "x-real-ip"].iter().any(|h| headers.contains_key(*h))
+    headers.keys().map(|k| k.as_str()).any(|k| k.starts_with("x-forwarded-") || k == "forwarded" || k == "via" || NAMES_CLIENT.contains(&k))
+}
+
+/// Un autre en-tête que `X-Forwarded-For` nomme un autre client que `ip` : un proxy non déclaré l'a
+/// écrit avant le nôtre. `Forwarded` n'est pas lu : sa présence suffit.
+fn names_another(headers: &HeaderMap, ip: IpAddr) -> bool {
+    headers.contains_key("forwarded") || NAMES_CLIENT.iter().flat_map(|h| headers.get_all(*h)).any(|v| forwarded_ip(v.as_bytes()) != Some(ip))
 }
 
 /// D'où vient une demande : adresse réelle, proxy de confiance, et maison ou Internet (`lan`).
@@ -979,12 +994,64 @@ mod tests {
             (c.ip.to_string(), c.relays)
         };
         assert_eq!(of("127.0.0.1", Some("192.168.1.50")), ("192.168.1.50".into(), false));
-        assert_eq!(of("127.0.0.1", Some("192.168.1.50, 127.0.0.1")), ("192.168.1.50".into(), false));
+        // Écrite par le visiteur d'un tunnel qui n'ajoute rien, devant nginx : pas crue. Une adresse
+        // d'Internet, elle, l'est (elle ne donne aucun droit).
+        assert_eq!(of("127.0.0.1", Some("192.168.1.50, 127.0.0.1")), (UNKNOWN.to_string(), false));
+        assert_eq!(of("127.0.0.1", Some("192.168.1.50, 127.0.0.1, 127.0.0.1")), (UNKNOWN.to_string(), false));
+        assert_eq!(of("127.0.0.1", Some("203.0.113.7, 127.0.0.1")), ("203.0.113.7".into(), false));
         assert_eq!(of("192.168.1.50", None), ("192.168.1.50".into(), false));
         // Un tunnel sur une autre machine (ou par l'adresse de celle-ci sur le réseau), non déclaré.
         assert_eq!(of("127.0.0.1", Some("203.0.113.7, 192.168.1.10")), ("192.168.1.10".into(), true));
         assert_eq!(of("127.0.0.1", Some(", 192.168.1.10")), ("192.168.1.10".into(), true));
         assert_eq!(of("192.168.1.10", Some("203.0.113.7")), ("192.168.1.10".into(), true));
+
+        // Un proxy non déclaré qui nomme son client ailleurs que dans X-Forwarded-For.
+        let with = |name: &'static str, value: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert("x-forwarded-for", HeaderValue::from_static("192.168.1.10"));
+            h.append(name, HeaderValue::from_static(value));
+            let c = client_of("127.0.0.1".parse().unwrap(), &h, &trusted);
+            assert_eq!(c.ip.to_string(), "192.168.1.10");
+            c.relays
+        };
+        for name in NAMES_CLIENT {
+            assert!(with(name, "203.0.113.7") && with(name, "illisible") && with(name, ""), "{name}");
+            // Notre proxy qui répète l'adresse du client : rien de caché.
+            assert!(!with(name, "192.168.1.10"), "{name}");
+        }
+        assert!(with("forwarded", "for=203.0.113.7"));
+        assert!(!with("x-forwarded-proto", "https") && !with("via", "1.1 Caddy"), "en-têtes de notre proxy");
+    }
+
+    /// Toutes les chaînes courtes possibles : à travers un proxy, « maison » demande une seule adresse,
+    /// de la maison, écrite par le proxy.
+    #[test]
+    fn only_a_lone_home_address_is_home() {
+        let trusted: Vec<IpAddr> = ["127.0.0.1", "::1", "192.168.1.2"].iter().map(|s| s.parse().unwrap()).collect();
+        const SEEN: [&str; 8] = ["192.168.77.50", "192.168.77.10", "203.0.113.7", "127.0.0.1", "::1", "192.168.1.2", "illisible", ""];
+        let home = |peer: &str, line: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("x-forwarded-for", HeaderValue::from_str(line).unwrap());
+            let c = client_of(peer.parse().unwrap(), &h, &trusted);
+            c.ip != UNKNOWN && super::super::lan::classify(c.ip, c.relays) == Ok(true)
+        };
+        // Seuls des proxys déclarés sur une autre machine peuvent se trouver entre l'adresse et nous.
+        let lone = |line: &str| {
+            let hops: Vec<&str> = line.split(", ").collect();
+            hops[0].starts_with("192.168.77.") && hops[1..].iter().all(|h| *h == "192.168.1.2")
+        };
+        for peer in ["127.0.0.1", "::1", "192.168.1.2", "192.168.77.10", "203.0.113.7"] {
+            for a in SEEN {
+                for b in SEEN {
+                    for c in SEEN {
+                        for line in [a.to_string(), format!("{a}, {b}"), format!("{a}, {b}, {c}")] {
+                            let want = !["192.168.77.10", "203.0.113.7"].contains(&peer) && lone(&line);
+                            assert_eq!(home(peer, &line), want, "{peer} : {line}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1021,7 +1088,7 @@ mod tests {
     #[test]
     fn proxy_headers_are_seen() {
         assert!(!relayed(&HeaderMap::new()));
-        for name in ["x-forwarded-for", "forwarded", "x-real-ip"] {
+        for name in ["x-forwarded-for", "forwarded", "x-real-ip", "x-forwarded-proto", "x-forwarded-host", "via", "cf-connecting-ip", "true-client-ip"] {
             let mut h = HeaderMap::new();
             h.insert(name, HeaderValue::from_static("203.0.113.9"));
             assert!(relayed(&h), "{name}");

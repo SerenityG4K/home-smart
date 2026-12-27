@@ -139,7 +139,7 @@ struct Store {
     sessions: Vec<Session>,
 }
 
-/// Client inconnu : son proxy ne le nomme pas (`http::client_ip`). Ce n'est pas une adresse de la
+/// Client inconnu : son proxy ne le nomme pas (`http::client_of`). Ce n'est pas une adresse de la
 /// maison, et ses essais ratés ne bloquent personne d'autre.
 pub const UNKNOWN: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
 

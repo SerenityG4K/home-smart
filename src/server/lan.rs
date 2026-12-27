@@ -10,9 +10,9 @@
 //!
 //! Sont donc traitées comme venant d'Internet : la passerelle par défaut de la machine (la box, la
 //! passerelle de Docker : jamais un client de la maison), et toute connexion qui porte des en-têtes
-//! de proxy (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`) sans venir d'un proxy de confiance (son
+//! de proxy (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`…) sans venir d'un proxy de confiance (son
 //! vrai client est inconnu), ou qui vient d'un proxy de confiance sans que son `X-Forwarded-For` dise
-//! lisiblement qui est le client (`http::client_ip`).
+//! lisiblement qui est le client (`http::client_of`).
 //!
 //! Reste un cas indétectable : un tunnel sur la machine elle-même qui relaie sans aucun en-tête
 //! (connexions venues de 127.0.0.1). La documentation le signale.

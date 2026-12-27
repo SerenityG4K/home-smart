@@ -567,19 +567,21 @@ keeps its own (admin / admin until changed).
 - **Home network or Internet**: a private address is not enough to count as home, because the
   Internet often arrives with one. Treated as the Internet: the machine's default gateway (a box that
   rewrites the address of the connections it forwards, Docker's gateway: never a client of the
-  house), and any connection carrying proxy headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`)
+  house), and any connection carrying proxy headers (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Via`…)
   without coming from a trusted proxy (its real client is unknown). The **Réseau** page and the log
   show such addresses. Behind a proxy, declare it in `trusted_proxies` (it must send
   `X-Forwarded-For`, as nginx, Apache, Caddy, Traefik and cloudflared do). A trusted proxy that does
   not say legibly who its client is (header missing, empty or unreadable; only `Forwarded` or
   `X-Real-IP`; nobody named but proxies or `127.0.0.1`) is treated as the Internet too, with an
   *unknown* address (`ip=-` in the connection log), and so is a direct connection from a trusted proxy
-  on another machine. In front of nginx or Apache, a home machine that relays someone else (a second
-  proxy, a tunnel) is an undeclared proxy as well. Keep the proxy *adding* to the header
-  (`$proxy_add_x_forwarded_for`), not replacing it: replacing hides such a chain. One case cannot be seen:
-  a tunnel running on the server itself that relays connections without any header (ngrok or frp
-  in TCP mode, `ssh -R`): everything then comes from 127.0.0.1, which is home (and in front of
-  nginx or Apache, visitors can claim any address). Do not use one, or
+  on another machine. Through a proxy, a home address counts as home only if that proxy saw it itself:
+  not when the address relays someone else (a second proxy or a tunnel in front of nginx or Apache,
+  seen in `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`…), nor when the request went through
+  `127.0.0.1` on its way. Keep the proxy *adding* to the header (`$proxy_add_x_forwarded_for`), not
+  replacing it: replacing hides such a chain. One case cannot be seen:
+  a tunnel running on the server itself that relays connections straight to HomeSmart without any
+  header (ngrok or frp in TCP mode, `ssh -R`): everything then comes from 127.0.0.1, which is home. Do
+  not use one, or
   keep two-factor authentication on (it is asked at every sign-in anyway).
 - **Two-factor authentication**: TOTP (RFC 6238: HMAC-SHA1, 6 digits, 30 s, one step of clock
   tolerance each way), asked at every sign-in with a password; a code is never accepted twice; the
