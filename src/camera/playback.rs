@@ -247,7 +247,10 @@ fn parse_npt(sdp: &str) -> Option<f64> {
     dur.parse().ok()
 }
 
-async fn read_rtsp(s: &mut tokio::net::TcpStream) -> Result<(u16, String, String)> {
+/// Une réponse RTSP tient en quelques Ko : au-delà, ce n'en est pas une.
+const RTSP_MOST: usize = 256 << 10;
+
+async fn read_rtsp(s: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<(u16, String, String)> {
     use tokio::io::AsyncReadExt;
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
@@ -259,6 +262,9 @@ async fn read_rtsp(s: &mut tokio::net::TcpStream) -> Result<(u16, String, String
                 .lines()
                 .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok()))
                 .unwrap_or(0);
+            if clen > RTSP_MOST {
+                bail!("réponse RTSP trop longue ({clen} octets annoncés)");
+            }
             while buf.len() < body_start + clen {
                 let n = s.read(&mut tmp).await?;
                 if n == 0 {
@@ -269,6 +275,9 @@ async fn read_rtsp(s: &mut tokio::net::TcpStream) -> Result<(u16, String, String
             let status = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|c| c.parse().ok()).unwrap_or(0);
             let body = String::from_utf8_lossy(&buf[body_start..(body_start + clen).min(buf.len())]).to_string();
             return Ok((status, head, body));
+        }
+        if buf.len() > RTSP_MOST {
+            bail!("réponse RTSP sans fin");
         }
         let n = s.read(&mut tmp).await?;
         if n == 0 {
@@ -1653,5 +1662,27 @@ mod tests {
         let expected = md5_hex(&format!("{ha1}:ABCD:{ha2}"));
         assert!(h.contains(&format!("response=\"{expected}\"")), "{h}");
         assert!(!h.contains("qop"));
+    }
+
+    #[tokio::test]
+    async fn damaged_answers_never_stop_the_server() {
+        let real = "RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\nContent-Length: 24\r\nWWW-Authenticate: Digest realm=\"é\", nonce=\"b\", qop=\"auth\"\r\n\r\na=range:npt=0-12.5\r\nm=é\r\n";
+        let (status, head, body) = read_rtsp(&mut real.as_bytes()).await.unwrap();
+        assert_eq!((status, parse_www_auth(&head).unwrap().1.as_str(), parse_npt(&body)), (401, "b", Some(12.5)));
+        // Une longueur démesurée arrêtait le serveur ; une réponse sans fin remplissait sa mémoire.
+        for n in [u64::MAX, u64::MAX - 40, 1 << 40] {
+            assert!(read_rtsp(&mut format!("RTSP/1.0 200 OK\r\nContent-Length: {n}\r\n\r\nabc").as_bytes()).await.is_err(), "{n}");
+        }
+        assert!(read_rtsp(&mut tokio::io::repeat(b'a')).await.is_err());
+        crate::noise::damaged_text(&[real, "[Parsed_showinfo_1] n:0 pts_time:0.04 nb_samples:1024 pts_time:1"], |t| {
+            parse_www_auth(t);
+            parse_npt(t);
+            stamps_of(t).count();
+        });
+        let mut all = Vec::new();
+        crate::noise::damaged(&[real.as_bytes()], |m| all.push(m.to_vec()));
+        for m in all {
+            let _ = read_rtsp(&mut &m[..]).await;
+        }
     }
 }

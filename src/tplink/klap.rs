@@ -262,4 +262,11 @@ mod tests {
         // Les deux preuves de la poignée de main ne se confondent pas.
         assert_ne!(server_proof(&local, &remote, &auth), client_proof(&local, &remote, &auth));
     }
+
+    #[test]
+    fn damaged_answers_never_stop_the_server() {
+        let mut c = Cipher::new(&[1; 16], &[2; 16], &[3; 32]);
+        let (seq, real) = c.encrypt(br#"{"error_code":0}"#);
+        crate::noise::damaged(&[&real], |m| drop(c.decrypt(seq, m)));
+    }
 }

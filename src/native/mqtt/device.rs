@@ -1178,4 +1178,47 @@ mod tests {
         d.hear("stat/tas/RESULT", br#"{"Dimmer":10}"#, false, 1);
         assert_eq!(d.card().on, Some(true));
     }
+
+    #[test]
+    fn absurd_announcements_never_stop_the_server() {
+        let light = json!({ "name": "Lampe", "schema": "json", "brightness": true, "brightness_scale": 254, "supported_color_modes": ["xy", "color_temp"], "min_mireds": 250, "max_mireds": 454, "command_topic": "l/set", "state_topic": "l", "unique_id": "l1", "effect": true, "effect_list": ["blink"], "availability": [{ "topic": "l/ok" }], "device": z2m("L") });
+        let sensor = json!({ "name": "Mesure", "device_class": "temperature", "unit_of_measurement": "°C", "state_topic": "s", "value_template": "{{ value_json.t | round(1) }}", "suggested_display_precision": 1, "unique_id": "s1", "device": z2m("S") });
+        let climate = json!({ "name": "Chauffage", "temperature_command_topic": "c/t", "temperature_state_topic": "c", "temperature_state_template": "{{ value_json.t }}", "min_temp": 5, "max_temp": 30, "temp_step": 0.5, "modes": ["off", "heat"], "mode_command_topic": "c/m", "mode_state_topic": "c", "unique_id": "c1", "device": z2m("C") });
+        let cover = json!({ "name": "Volet", "command_topic": "v/set", "position_topic": "v", "set_position_topic": "v/p", "position_open": 100, "position_closed": 0, "unique_id": "v1", "device": z2m("V") });
+        let number = json!({ "name": "Réglage", "command_topic": "n/set", "state_topic": "n", "min": 0, "max": 10, "step": 1, "unique_id": "n1", "device": z2m("N") });
+        let says = [r#"{"state":"ON","brightness":300,"color":{"x":-1,"y":0},"color_temp":0,"t":1e400}"#, r#"{"state":[],"brightness":"é","t":21.55}"#, "", "NaN", "-1", "1e308", "\u{0}é"];
+        for (kind, cfg) in [("light", light), ("sensor", sensor), ("climate", climate), ("cover", cover), ("number", number)] {
+            crate::noise::damaged_json(&cfg, |cfg| {
+                let Some(f) = discovery::home_assistant(&format!("homeassistant/{kind}/x/config"), cfg.to_string().as_bytes()) else { return };
+                let mut d = Dev::new(&f);
+                d.announce(f);
+                for topic in d.topics() {
+                    for s in says {
+                        d.hear(&topic, s.as_bytes(), false, 1);
+                    }
+                }
+                let card = d.card();
+                for e in &card.entities {
+                    for c in &e.controls {
+                        for v in [json!(1e308), json!(-1), json!("é"), json!(true), json!(null)] {
+                            let _ = d.plan(&e.id, &c.key, &v, 2);
+                        }
+                    }
+                }
+            });
+        }
+        let tasmota = json!({ "ip": "192.168.1.9", "dn": "Prise", "fn": ["Prise", null], "hn": "prise", "mac": "AABBCCDDEEFF", "md": "NOUS", "ofln": "Offline", "onln": "Online", "state": ["OFF", "ON", "TOGGLE", "HOLD"], "sw": "14.0", "t": "prise", "ft": "%prefix%/%topic%/", "tp": ["cmnd", "stat", "tele"], "rl": [1, 2, 3], "so": { "17": 1, "68": 0 }, "lk": 1, "lt_st": 5, "dslp": 0 });
+        let sensors = json!({ "sn": { "Time": "2026", "ENERGY": { "Power": 45, "Today": 1.5, "Voltage": [230, 231] }, "DS18B20": { "Temperature": 21.5 } }, "ver": 1 });
+        for mac in ["AABBCCDDEEFF", "é", "éééé", ""] {
+            let read = |c: &Value, s: &Value| {
+                if let Some(f) = discovery::tasmota(mac, c, Some(s)) {
+                    let mut d = Dev::new(&f);
+                    d.announce(f);
+                    d.card();
+                }
+            };
+            crate::noise::damaged_json(&tasmota, |c| read(c, &sensors));
+            crate::noise::damaged_json(&sensors, |s| read(&tasmota, s));
+        }
+    }
 }

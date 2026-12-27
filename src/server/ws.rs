@@ -221,3 +221,23 @@ pub(super) fn text_msg(m: &ServerMsg) -> Message {
 pub(super) fn granted_of(conn: &Conn) -> Granted {
     conn.granted()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Premier message d'un inconnu, avant tout mot de passe : imbriqué à l'excès, il est refusé, sans
+    /// arrêter le serveur (RUSTSEC-2026-0650 : la limite de profondeur se contournait).
+    #[test]
+    fn a_deeply_nested_first_message_is_refused() {
+        let mut nested = "1".to_string();
+        for _ in 0..400 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120)).replace('\\', "\\u005c").replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let m = format!(r#"{{"t":"call","id":1,"method":"x","args":{nested}}}"#);
+        assert!(serde_json::from_str::<ClientMsg>(&m).is_err());
+        let deep = format!(r#"{{"t":"call","id":1,"method":"x","args":{}1{}}}"#, "[".repeat(5000), "]".repeat(5000));
+        assert!(serde_json::from_str::<ClientMsg>(&deep).is_err());
+    }
+}

@@ -778,4 +778,25 @@ mod tests {
         let imou = r#"<trt:Configurations token="Analytics000"><tt:AnalyticsEngineConfiguration><tt:AnalyticsModule Name="MyCellMotionEngine" Type="tt:CellMotionEngine"/></tt:AnalyticsEngineConfiguration></trt:Configurations>"#;
         assert!(parse_tamper_module(imou).is_none());
     }
+
+    #[test]
+    fn damaged_answers_never_stop_the_server() {
+        let time = r#"<s:Body><tt:UTCDateTime><tt:Time><tt:Hour>14</tt:Hour><tt:Minute>10</tt:Minute><tt:Second>24</tt:Second></tt:Time><tt:Date><tt:Year>2026</tt:Year><tt:Month>10</tt:Month><tt:Day>20</tt:Day></tt:Date></tt:UTCDateTime></s:Body>"#;
+        let profiles = r#"<trt:Profiles token='a' fixed="true"><tt:Name>M&amp;é</tt:Name><tt:VideoEncoderConfiguration token="v"><tt:Encoding>H264</tt:Encoding><tt:Resolution><tt:Width>2304</tt:Width></tt:Resolution></tt:VideoEncoderConfiguration><tt:Profiles/></trt:Profiles>"#;
+        let event = r#"<wsnt:NotificationMessage><wsnt:Topic>tns1:A/B</wsnt:Topic><wsnt:Message><tt:Message UtcTime="2026-10-26T03:31:46Z" PropertyOperation="Changed"><tt:Source><tt:SimpleItem Name="S" Value="0"/></tt:Source></tt:Message></wsnt:Message></wsnt:NotificationMessage>"#;
+        crate::noise::damaged_text(&[time, profiles, event], |t| {
+            parse_utc(t);
+            parse_profiles(t);
+            parse_presets(t);
+            parse_encoder_configs(t);
+            parse_encoder_options(t);
+            parse_device_info(t);
+            parse_events(t);
+            parse_tamper_module(t);
+            parse_imaging_settings(t);
+            parse_imaging_options(t);
+            fault(t);
+            rebase(t, "192.168.1.9");
+        });
+    }
 }

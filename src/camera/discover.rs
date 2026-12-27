@@ -140,7 +140,8 @@ pub fn parse_dhip(data: &[u8]) -> Option<Found> {
     let json = if data.len() > 32 && &data[4..8] == b"DHIP" { &data[32..] } else { data };
     let start = json.iter().position(|&b| b == b'{')?;
     let end = json.iter().rposition(|&b| b == b'}')?;
-    let v: Value = serde_json::from_slice(&json[start..=end]).ok()?;
+    // « } » avant « { » : rien à lire.
+    let v: Value = serde_json::from_slice(json.get(start..=end)?).ok()?;
     let info = v.get("params")?.get("deviceInfo")?;
     let s = |k: &str| info.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let ip = info.get("IPv4Address").and_then(|a| a.get("IPAddress")).and_then(Value::as_str)?.to_string();
@@ -542,5 +543,13 @@ mod tests {
         // Une imprimante qui répond aussi à WS-Discovery n'est pas une caméra.
         let printer = r#"<wsd:ProbeMatch><wsd:Types>wsdp:Device wprt:PrintDeviceType</wsd:Types><wsd:XAddrs>http://192.168.1.56:3911/</wsd:XAddrs></wsd:ProbeMatch>"#;
         assert!(parse_probe_matches(printer).is_empty());
+    }
+
+    #[test]
+    fn damaged_answers_never_stop_the_server() {
+        // Un seul paquet comme celui-ci arrêtait le serveur.
+        assert!(parse_dhip(b"} {").is_none());
+        let json = br#"{"mac":"a8:31","params":{"deviceInfo":{"DeviceType":"IPC","IPv4Address":{"IPAddress":"192.168.1.164"},"Vendor":"LC"}}}"#;
+        crate::noise::damaged(&[json, &dhip_packet(json)], |m| drop(parse_dhip(m)));
     }
 }

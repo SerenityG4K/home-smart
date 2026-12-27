@@ -152,7 +152,7 @@ notify-rust = { version = "4", optional = true }
 # Écoute (sons, parole) : transformée de Fourier pour les spectrogrammes (MIT / Apache-2.0).
 rustfft = "6"
 # Modèles de vision téléchargés en archive (RTMO, format MMDeploy) : lecture du .zip.
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # Caméras HomeSmart (fabriquées soi-même) : protocole de leur agent, et leur annonce mDNS
 # (pur Rust, MIT / Apache-2.0).
 homesmart-cam-proto = { path = "cam/proto" }

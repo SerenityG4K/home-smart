@@ -231,4 +231,13 @@ mod tests {
         let msg = frame::pack_6699(0, cmd::REQ_DEVINFO, None, br#"{"from":"app","ip":"1.2.3.4"}"#, udp_key());
         assert!(parse_datagram(&msg, None).is_none());
     }
+
+    #[test]
+    fn damaged_announces_never_stop_the_server() {
+        let json = br#"{"gwId":"bf1234","ip":"192.168.1.42","version":"3.4","productKey":"k"}"#;
+        crate::noise::damaged(&[&build_announce("bf1234", "192.168.1.42", "3.4"), json], |m| {
+            parse_datagram(m, None);
+            parse_datagram(&crypto::ecb_encrypt(udp_key(), m, true), None);
+        });
+    }
 }

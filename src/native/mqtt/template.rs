@@ -106,4 +106,15 @@ mod tests {
         let vars = Map::from_iter([("value".to_string(), Value::from(12))]);
         assert_eq!(write(r#"{"seuil": {{ value }}}"#, vars).as_deref(), Some(r#"{"seuil": 12}"#));
     }
+
+    #[test]
+    fn endless_or_broken_templates_give_nothing() {
+        let t = std::time::Instant::now();
+        for t in ["{% for i in range(99999) %}{% for j in range(99999) %}x{% endfor %}{% endfor %}", "{{ 'x' * 999999999 }}", "{{ value_json | round(-999999) }}", "{{ value | int | multiply(1e308) }}", "{{ value[99:1] }}", "{{ value_json['a'][-9] }}"] {
+            read(t, r#"{"a":[1]}"#);
+            read(t, "99999999999999999999");
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+        crate::noise::damaged_text(&["{{ value_json.t | float(0) | round(1) if value_json.t is defined else 'x' }}"], |t| drop(read(t, r#"{"t":21.5}"#)));
+    }
 }

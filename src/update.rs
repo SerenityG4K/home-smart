@@ -330,7 +330,7 @@ pub fn extract(archive: &Path, dir: &Path) -> Result<()> {
         let mut zip = zip::ZipArchive::new(file).context("archive illisible")?;
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i)?;
-            let Some(rel) = entry.enclosed_name() else { bail!("chemin refusé dans l'archive : {}", entry.name()) };
+            let Some(rel) = entry.enclosed_name() else { bail!("chemin refusé dans l'archive : {}", entry.name().unwrap_or_default()) };
             let out = dir.join(rel);
             if entry.is_dir() {
                 std::fs::create_dir_all(&out)?;

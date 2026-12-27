@@ -422,4 +422,19 @@ mod tests {
         let got: Vec<_> = all.chunks(2).flat_map(|c| r.push(c)).collect();
         assert_eq!(got.iter().filter(|m| is_pong(m)).count(), 2, "{got:?}");
     }
+
+    #[test]
+    fn damaged_frames_never_stop_the_server() {
+        let heard = [0, 0, 6, 0, 0x34, 0x12, 1, 1, 0, 200, 0, 1, 2, 3, 4, 9, 3, 0x18, 7, 1];
+        let asked = Asked::default();
+        crate::noise::damaged(&[&heard, &frame(0x44, 0x81, &heard), &ping()], |m| {
+            let mut r = Reader::default();
+            let (a, b) = m.split_at(m.len() / 2);
+            r.push(a);
+            r.push(b);
+            for (a, b) in [(0x44, 0x81), (0x45, 0xCA), (0x45, 0xC9), (0x45, 0xC1), (0x45, 0x81), (0x45, 0x84)] {
+                event(&(a, b, m.to_vec()), &asked);
+            }
+        });
+    }
 }

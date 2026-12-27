@@ -623,4 +623,11 @@ mod tests {
         assert!(!hevc_key(&nal(1, 40)));
         assert!(!hevc_key(&[0, 0, 0, 200]) && !hevc_key(&[]));
     }
+
+    #[test]
+    fn damaged_images_never_stop_the_server() {
+        crate::noise::damaged(&[&[0, 0, 0, 2, 0x40, 1, 0, 0, 0, 2, 0x2A, 1]], |m| {
+            hevc_key(m);
+        });
+    }
 }

@@ -272,4 +272,17 @@ mod tests {
         assert_eq!((f.kind, f.family, f.model.as_deref(), f.name.as_deref(), f.on), (TpKind::Plug, Family::Kasa, Some("HS110"), Some("Lampe du salon"), Some(true)));
         assert_eq!(f.encryption, "XOR");
     }
+
+    #[test]
+    fn damaged_answers_never_stop_the_server() {
+        let ip = Ipv4Addr::new(192, 168, 1, 9);
+        let tdp = json!({ "result": { "device_type": "SMART.TAPOPLUG", "device_model": "P110(EU)", "ip": "192.168.1.9", "mac": "AA-BB", "factory_default": false, "mgt_encrypt_schm": { "encrypt_type": "KLAP", "http_port": 80, "is_support_https": false } } });
+        crate::noise::damaged_json(&tdp, |v| drop(parse_tdp(&[&[0; 16], v.to_string().as_bytes()].concat(), Some(ip))));
+        let kasa = json!({ "system": { "get_sysinfo": { "type": "IOT.SMARTPLUGSWITCH", "model": "HS110(EU)", "mac": "AA:BB", "alias": "Prise", "relay_state": 1, "light_state": { "on_off": 1 } } } });
+        crate::noise::damaged_json(&kasa, |v| drop(parse_legacy(&kasa::encrypt(v.to_string().as_bytes()), ip)));
+        crate::noise::damaged(&[&tdp_query(1)], |m| {
+            parse_tdp(m, Some(ip));
+            parse_legacy(m, ip);
+        });
+    }
 }

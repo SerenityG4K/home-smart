@@ -227,6 +227,12 @@ fn restored<T: DeserializeOwned, S: Serialize>(a: &mut Value, i: usize, stored: 
     serde_json::from_value(arg.take()).map_err(|e| anyhow!("argument {i} invalide : {e}"))
 }
 
+/// Argument n°`i` d'une liste. Jamais `a[i]` : une liste trop courte arrêterait le serveur.
+fn arg<T: DeserializeOwned>(a: &Value, i: usize) -> Result<T> {
+    let v = a.get(i).ok_or_else(|| anyhow!("argument {i} manquant"))?;
+    T::deserialize(v).map_err(|e| anyhow!("argument {i} invalide : {e}"))
+}
+
 fn id_of(a: &Value, i: usize) -> String {
     a.get(i).and_then(|x| x.as_str()).unwrap_or_default().to_string()
 }
@@ -458,7 +464,7 @@ async fn dispatch(server: &Arc<Server>, conn: &Arc<Conn>, call_id: u64, method: 
         "pair_camera" => {
             let stored = hub.camera_config(&field_of(&a, 0, "id"));
             let cfg: crate::camera::CameraConfig = restored(&mut a, 0, stored, CAMERA_TARGET)?;
-            let (port, code): (u16, String) = (serde_json::from_value(a[1].take())?, serde_json::from_value(a[2].take())?);
+            let (port, code): (u16, String) = (arg(&a, 1)?, arg(&a, 2)?);
             ok(hub.pair_camera(cfg, port, code, U).await?)
         }
         "update_camera" => {
@@ -1119,6 +1125,18 @@ mod tests {
         let vac = json!({ "link": { "family": "miio", "host": "192.168.1.59", "token": "tok" } });
         let mut a = json!(["vac", { "link": { "family": "miio", "host": "10.0.0.66", "token": REDACTED } }]);
         assert!(restored::<Value, Value>(&mut a, 1, Some(vac), VACUUM_TARGET).is_err());
+    }
+
+    /// Une liste trop courte, ou qui n'en est pas une, est refusée : `a[i]` arrêtait le serveur.
+    #[test]
+    fn a_missing_argument_is_an_error() {
+        for a in [json!([]), json!([{}]), json!([{}, 80]), json!({}), json!("x"), Value::Null] {
+            let e = format!("{}", arg::<String>(&a, 2).unwrap_err());
+            assert_eq!(e, "argument 2 manquant");
+        }
+        let a = json!([{}, 80, "1234"]);
+        assert_eq!((arg::<u16>(&a, 1).unwrap(), arg::<String>(&a, 2).unwrap()), (80, "1234".to_string()));
+        assert!(format!("{}", arg::<u16>(&json!([0, 70000]), 1).unwrap_err()).starts_with("argument 1 invalide"));
     }
 
     #[test]

@@ -365,4 +365,26 @@ mod tests {
         assert_eq!(main_switch_dp(&m(json!({"1": false, "19": 0}))).as_deref(), Some("1"));
         assert_eq!(main_switch_dp(&m(json!({"101": true, "7": false}))).as_deref(), Some("7"));
     }
+
+    #[test]
+    fn damaged_answers_never_stop_the_server() {
+        let json = br#"{"dps":{"1":true,"18":12}}"#;
+        for v in [Version::V31, Version::V32, Version::V33, Version::V34, Version::V35] {
+            let c = Codec::new(v, "bf1234", KEY);
+            let real = c.encode(1, 8, json, Some(0));
+            crate::noise::damaged(&[&real, json], |m| {
+                let mut buf = m.to_vec();
+                while let Some(r) = frame::next_frame(&mut buf, c.decode_opts(true)) {
+                    drop(r.map(|f| c.decode_payload(&f)));
+                }
+                // Bien emballé et bien chiffré, contenu faux.
+                if let Ok(f) = frame::decode_one(&c.encode(2, 8, m, Some(0)), c.decode_opts(true)) {
+                    drop(c.decode_payload(&f));
+                }
+                let f = Frame { seq: 1, cmd: 4, retcode: None, payload: m.to_vec() };
+                drop(c.decode_payload(&f));
+                drop(c.check_negotiation(&f, &KEY));
+            });
+        }
+    }
 }

@@ -332,4 +332,31 @@ mod tests {
         }
         assert!(valid_filter("a/+/#") && !valid_filter("a/#/b") && !valid_filter("a+") && !valid_filter(""));
     }
+
+    #[test]
+    fn damaged_packets_never_stop_the_server() {
+        let write = |p: Packet| {
+            let mut b = BytesMut::new();
+            Codec { max: 4096 }.encode(p, &mut b).unwrap();
+            b.to_vec()
+        };
+        let will = Some(Publish { topic: "a/b".into(), payload: b"off".to_vec(), qos: 1, ..Default::default() });
+        let hello = write(Packet::Connect(Box::new(Connect { client: "lampe".into(), level: 4, clean: true, keep_alive: 30, user: Some("u".into()), password: Some(b"p".to_vec()), will })));
+        let say = write(Packet::Publish(Publish { topic: "a/b".into(), payload: b"on".to_vec(), qos: 1, id: 7, ..Default::default() }));
+        let listen = write(Packet::Subscribe { id: 3, filters: vec![("a/#".into(), 1), ("+/b".into(), 0)] });
+        crate::noise::damaged(&[&hello, &say, &listen], |m| {
+            // Chaque genre de message, avec ce contenu.
+            for first in std::iter::once(m.first().copied().unwrap_or(0)).chain((1..=15).map(|k| k << 4 | m.len() as u8 & 0x0F)) {
+                let body = m.get(2..).unwrap_or_default();
+                let mut b = BytesMut::from(&[&[first, (body.len() & 0x7F) as u8], body].concat()[..]);
+                while let Ok(Some(_)) = (Codec { max: 4096 }).decode(&mut b) {}
+            }
+            let mut b = BytesMut::from(m);
+            while let Ok(Some(_)) = (Codec { max: 4096 }).decode(&mut b) {}
+            let text = String::from_utf8_lossy(m);
+            valid_filter(&text);
+            matches(&text, "a/b/c");
+            matches("a/+/#", &text);
+        });
+    }
 }

@@ -650,4 +650,16 @@ mod tests {
         assert_eq!(dialect_of("roborock.vacuum.s5"), Dialect::Roborock);
         assert_eq!(dialect_of("dreame.vacuum.p2008"), Dialect::Miot);
     }
+
+    #[test]
+    fn damaged_packets_never_stop_the_server() {
+        let token = [7; 16];
+        let h = Header { device_id: 1, stamp: 2 };
+        crate::noise::damaged(&[&encode(&token, h, br#"{"id":1,"result":["ok"]}"#)], |m| {
+            drop(parse_header(m));
+            drop(decode(&token, m));
+            // Bien signé, contenu faux.
+            drop(decode(&token, &encode(&token, Header { device_id: 1, stamp: 2 }, m)));
+        });
+    }
 }

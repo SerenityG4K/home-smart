@@ -976,4 +976,24 @@ mod tests {
         assert!(d.with_prefs(None).confirm_on, "un chauffage demande confirmation");
         assert_eq!(n.plan("climate.1", "target", &json!(19.5)).unwrap().steps, vec![Step::Write { ep: 1, cluster: THERMOSTAT, attr: 0x12, kind: I16, value: 1950 }]);
     }
+
+    #[test]
+    fn damaged_messages_never_stop_the_server() {
+        let clusters = [BASIC, ON_OFF, LEVEL, COLOR, OCCUPANCY, ZONE, TUYA, LOCK, AQARA, MULTISTATE, SIREN, HUE];
+        let report = [0x18, 1, REPORT, 0, 0, 0x20, 1, 1, 0xFF, 0x42, 5, 1, 0x21, 0xE8, 0x0B, 0];
+        let points = [0x09, 1, 2, 0, 1, 1, 2, 0, 4, 0, 0, 0, 215, 2, 4, 0, 1, 1];
+        let mut n = 0;
+        crate::noise::damaged(&[&report, &points], |m| {
+            // Un seul appareil par message : les cartes coûtent plus que la lecture.
+            n += 1;
+            let maker = ["LUMI", "_TZE200_abcdefgh", "Signify Netherlands B.V."][n % 3];
+            let mut node = Node { maker: maker.into(), ..node("lumi.x", n % 2 == 0, 0x0100, &clusters, &[ON_OFF, LEVEL]) };
+            if let Some(p) = zcl::parse(m) {
+                for (i, c) in clusters.iter().enumerate() {
+                    node.take([1, 0, 255][i % 3], *c, &p, 1);
+                }
+            }
+            node.card();
+        });
+    }
 }

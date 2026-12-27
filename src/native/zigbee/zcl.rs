@@ -159,6 +159,11 @@ pub fn value(b: &mut Bytes, kind: u8) -> Option<Value> {
         0x48 | 0x50 | 0x51 => {
             let kind = b.u8()?;
             let n = b.u16()?;
+            // Chaque élément occupe au moins un octet : sans cela, quelques octets annonceraient des
+            // milliers d'éléments vides.
+            if usize::from(n) > b.0.len() {
+                return None;
+            }
             Value::Array((0..n).map(|_| value(b, kind)).collect::<Option<_>>()?)
         }
         0x4C => {
@@ -280,5 +285,23 @@ mod tests {
         assert!(m.specific && m.from_server && !m.quiet);
         assert_eq!(default_answer(&m, 0), [0x10, 0x21, 0x0B, 0x00, 0x00]);
         assert_eq!(parse(&[0x1C, 0x5F, 0x11, 7, 0x0A]).unwrap().maker, Some(0x115F));
+    }
+
+    #[test]
+    fn damaged_messages_never_stop_the_server() {
+        let report = [0x18, 1, REPORT, 5, 0, 0x42, 3, b'a', b'b', b'c', 0, 0, 0x29, 1, 2, 1, 0xFF, 0x4C, 2, 0, 0x10, 1, 0x21, 9, 0];
+        crate::noise::damaged(&[&report, &report[3..], &[0x48, 0x20, 3, 0, 1, 2, 3]], |m| {
+            if let Some(p) = parse(m) {
+                attributes(p.body, true);
+                default_answer(&p, 0);
+            }
+            attributes(m, false);
+            for kind in 0..=0xFF {
+                value(&mut Bytes(m), kind);
+            }
+        });
+        // Quelques octets annoncent 65 535 éléments sans contenu : refusé, sans remplir la mémoire.
+        assert!(value(&mut Bytes(&[0x00, 0xFF, 0xFF]), 0x48).is_none());
+        assert_eq!(value(&mut Bytes(&[0x20, 2, 0, 7, 8]), 0x48), Some(json!([7, 8])));
     }
 }

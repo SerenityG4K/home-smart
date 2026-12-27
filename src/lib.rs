@@ -20,6 +20,8 @@ pub mod journal;
 pub mod kinds;
 pub mod listen;
 pub mod native;
+#[cfg(test)]
+mod noise;
 pub mod protect;
 pub mod protocol;
 pub mod problems;

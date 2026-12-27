@@ -330,4 +330,18 @@ mod tests {
         assert_eq!((f[offsets[0]], f[offsets[1]], f.len()), (7, 9, moof + 8 + 210));
         assert_eq!(video_end(&f[8..moof]), Some(9090));
     }
+
+    #[test]
+    fn damaged_files_never_stop_the_server() {
+        let mut traf = Vec::new();
+        boxed(&mut traf, b"traf", |o| {
+            full(o, b"tfhd", 0, 0, |o| u32s(o, &[VIDEO]));
+            full(o, b"tfdt", 1, 0, |o| u32s(o, &[0, 9000]));
+            full(o, b"trun", 0, 0, |o| u32s(o, &[1, 0, 90, 10, 0, 0]));
+        });
+        assert_eq!(video_end(&traf), Some(9090));
+        crate::noise::damaged(&[&traf], |m| {
+            video_end(m);
+        });
+    }
 }

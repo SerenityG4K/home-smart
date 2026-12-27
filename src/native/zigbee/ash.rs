@@ -223,4 +223,16 @@ mod tests {
         let got: Vec<_> = all.chunks(3).flat_map(|c| r.push(c)).collect();
         assert_eq!(got, vec![(0x25, vec![FLAG, ESCAPE, XON, 7])]);
     }
+
+    #[test]
+    fn damaged_frames_never_stop_the_server() {
+        crate::noise::damaged(&[&frame(0x25, &[0, 0, 0, 2]), &reset()], |m| {
+            let mut r = Reader::default();
+            let (a, b) = m.split_at(m.len() / 2);
+            r.push(a);
+            r.push(b);
+            // Bien emballé, contenu faux.
+            Reader::default().push(&frame(m.first().copied().unwrap_or(0), m));
+        });
+    }
 }
