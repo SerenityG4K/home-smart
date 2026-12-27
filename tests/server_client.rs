@@ -156,11 +156,12 @@ async fn thin_client_drives_the_server() {
     // Derrière le proxy de cette machine, un client d'Internet reste d'Internet, quoi qu'il écrive
     // dans X-Forwarded-For : admin/admin refusé. Ici, sans proxy, il est encore accepté.
     let pin = remote.profile().pin_for(&format!("https://127.0.0.1:{port}"));
-    for (value, want) in [(&b"\xff, 203.0.113.7"[..], "203.0.113.7"), (b"192.168.1.50, 203.0.113.8:4455", "203.0.113.8"), (b"192.168.1.50, \xff", ""), (b"", "")] {
+    // (Quatre cas : au-delà, les essais en série sont freinés. Les autres : `server::http`.)
+    for (value, want) in [(&b"\xff, 203.0.113.7"[..], "203.0.113.7"), (b"192.168.1.50, 203.0.113.8:4455", "203.0.113.8"), (b"127.0.0.1", ""), (b"203.0.113.9, 192.168.77.10", "192.168.77.10")] {
         let (status, said) = web_login(port, pin.clone(), Some(value)).await;
         assert!((400..500).contains(&status) && !said.to_lowercase().contains("set-cookie"), "{} : {said}", String::from_utf8_lossy(value));
-        let seen = server.conns.query(&Default::default()).into_iter().find(|r| r.event == homesmart::server::connlog::ConnEvent::DefaultRefused).expect("refus noté");
-        assert_eq!((seen.ip.as_str(), seen.via.as_str()), (want, "127.0.0.1"), "{}", String::from_utf8_lossy(value));
+        let seen = server.conns.query(&Default::default()).into_iter().next().expect("refus noté");
+        assert_eq!((seen.event, seen.ip.as_str(), seen.via.as_str()), (homesmart::server::connlog::ConnEvent::DefaultRefused, want, "127.0.0.1"), "{}", String::from_utf8_lossy(value));
     }
     assert!(server.outside_notes().iter().any(|n| n.why == homesmart::server::lan::Outside::SilentProxy), "proxy qui ne nomme pas son client signalé");
     let (status, said) = web_login(port, pin, None).await;

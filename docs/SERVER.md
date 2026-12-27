@@ -452,8 +452,7 @@ server {
         proxy_set_header Connection $connection_upgrade;
         # $http_host keeps the port (the web page is refused if it does not match its origin).
         proxy_set_header Host $http_host;
-        # Only the address nginx sees: what the client wrote itself is dropped.
-        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
         proxy_read_timeout 1h;
         proxy_buffering off;
@@ -573,10 +572,14 @@ keeps its own (admin / admin until changed).
   show such addresses. Behind a proxy, declare it in `trusted_proxies` (it must send
   `X-Forwarded-For`, as nginx, Apache, Caddy, Traefik and cloudflared do). A trusted proxy that does
   not say legibly who its client is (header missing, empty or unreadable; only `Forwarded` or
-  `X-Real-IP`) is treated as the Internet too, with an *unknown* address (`ip=-` in the connection
-  log), and so is a direct connection from a trusted proxy on another machine. One case cannot be seen:
+  `X-Real-IP`; nobody named but proxies or `127.0.0.1`) is treated as the Internet too, with an
+  *unknown* address (`ip=-` in the connection log), and so is a direct connection from a trusted proxy
+  on another machine. In front of nginx or Apache, a home machine that relays someone else (a second
+  proxy, a tunnel) is an undeclared proxy as well. Keep the proxy *adding* to the header
+  (`$proxy_add_x_forwarded_for`), not replacing it: replacing hides such a chain. One case cannot be seen:
   a tunnel running on the server itself that relays connections without any header (ngrok or frp
-  in TCP mode, `ssh -R`): everything then comes from 127.0.0.1, which is home. Do not use one, or
+  in TCP mode, `ssh -R`): everything then comes from 127.0.0.1, which is home (and in front of
+  nginx or Apache, visitors can claim any address). Do not use one, or
   keep two-factor authentication on (it is asked at every sign-in anyway).
 - **Two-factor authentication**: TOTP (RFC 6238: HMAC-SHA1, 6 digits, 30 s, one step of clock
   tolerance each way), asked at every sign-in with a password; a code is never accepted twice; the

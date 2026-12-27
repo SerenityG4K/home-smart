@@ -283,39 +283,44 @@ fn same_origin(server: &Server, headers: &HeaderMap, origin: &str) -> bool {
     origin.eq_ignore_ascii_case(&ours) || server.access().public_url.as_deref().is_some_and(|p| p.trim_end_matches('/').eq_ignore_ascii_case(origin))
 }
 
+/// Le client derrière une connexion (`client_of`).
+struct Client {
+    /// Son adresse, ou `UNKNOWN`.
+    ip: IpAddr,
+    /// Proxy de confiance par lequel il est passé.
+    via: Option<IpAddr>,
+    /// Cette adresse relaie quelqu'un d'autre sans être un proxy déclaré : le vrai client est derrière.
+    relays: bool,
+}
+
 /// Adresse réelle du client : celle de la connexion, ou celle donnée par un proxy de confiance
 /// (`X-Forwarded-For`, lu de droite à gauche en sautant les proxys de confiance).
 ///
-/// Un proxy de confiance qui ne dit pas qui est son client donne `UNKNOWN`, jamais sa propre
-/// adresse : elle est de la maison, et Internet y entrerait avec elle. La lecture s'arrête au premier
-/// élément illisible : ce qui est plus à gauche a pu être écrit par le client lui-même.
-pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr]) -> (IpAddr, Option<IpAddr>) {
+/// Un proxy de confiance qui ne nomme pas son client donne `UNKNOWN`, jamais sa propre adresse ni
+/// 127.0.0.1 : elles sont de la maison, et Internet y entrerait avec elles (un tunnel devant nginx,
+/// sur la même machine, arrive de 127.0.0.1). La lecture s'arrête au premier élément illisible : ce
+/// qui est plus à gauche a pu être écrit par le client lui-même.
+fn client_of(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr]) -> Client {
     let peer = canonical(peer);
     let is_proxy = |ip: IpAddr| trusted.iter().any(|t| canonical(*t) == ip);
     if !is_proxy(peer) {
-        return (peer, None);
+        return Client { ip: peer, via: None, relays: relayed(headers) };
     }
-    let unknown = (UNKNOWN, Some(peer));
+    // Un programme de cette machine, sans aucun en-tête de proxy : elle-même.
+    if peer.is_loopback() && !relayed(headers) {
+        return Client { ip: peer, via: None, relays: false };
+    }
     // En octets : un seul caractère non ASCII rendrait tout l'en-tête illisible en texte.
     let hops: Vec<&[u8]> = headers.get_all("x-forwarded-for").iter().flat_map(|v| v.as_bytes().split(|b| *b == b',')).collect();
-    if hops.is_empty() && relayed(headers) {
-        return unknown;
-    }
-    let mut last = peer;
-    for hop in hops.into_iter().rev() {
+    for (i, hop) in hops.iter().enumerate().rev() {
         match forwarded_ip(hop) {
-            None => return unknown,
-            Some(ip) if is_proxy(ip) => last = ip,
-            Some(ip) => return (ip, Some(peer)),
+            Some(ip) if is_proxy(ip) => {}
+            // Quelqu'un est nommé avant elle : cette machine a relayé sa demande.
+            Some(ip) if !ip.is_loopback() => return Client { ip, via: Some(peer), relays: i > 0 },
+            _ => break,
         }
     }
-    // Rien que des proxys : la demande vient de la machine du dernier. Celle-ci (127.0.0.1) parle pour
-    // elle-même ; un proxy sur une autre machine aurait dû nommer son client.
-    if last.is_loopback() {
-        (peer, None)
-    } else {
-        unknown
-    }
+    Client { ip: UNKNOWN, via: Some(peer), relays: false }
 }
 
 /// Un élément de `X-Forwarded-For` : une adresse, avec ou sans port (`203.0.113.7:4455`,
@@ -345,11 +350,8 @@ fn relayed(headers: &HeaderMap) -> bool {
 /// D'où vient une demande : adresse réelle, proxy de confiance, et maison ou Internet (`lan`).
 pub fn origin_of(server: &Server, peer: SocketAddr, headers: &HeaderMap, client: &str) -> Origin {
     let trusted = server.access().trusted_proxies;
-    let (ip, via) = client_ip(peer.ip(), headers, &trusted);
-    // Des en-têtes de proxy depuis une machine qui n'est pas un proxy de confiance : le vrai
-    // client est inconnu.
-    let peer_trusted = trusted.iter().any(|t| canonical(*t) == canonical(peer.ip()));
-    let verdict = if ip == UNKNOWN { Err(super::lan::Outside::SilentProxy) } else { super::lan::classify(ip, !peer_trusted && relayed(headers)) };
+    let Client { ip, via, relays } = client_of(peer.ip(), headers, &trusted);
+    let verdict = if ip == UNKNOWN { Err(super::lan::Outside::SilentProxy) } else { super::lan::classify(ip, relays) };
     let home = match verdict {
         Ok(home) => home,
         Err(why) => {
@@ -888,6 +890,11 @@ async fn web_connections(State(server): State<Arc<Server>>, headers: HeaderMap, 
 mod tests {
     use super::*;
 
+    fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr]) -> (IpAddr, Option<IpAddr>) {
+        let c = client_of(peer, headers, trusted);
+        (c.ip, c.via)
+    }
+
     #[test]
     fn forwarded_for_only_from_trusted_proxies() {
         let trusted: Vec<IpAddr> = vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()];
@@ -933,7 +940,7 @@ mod tests {
             assert_eq!(of("127.0.0.1", &[(XFF, line)]), (ip(want), Some(ip("127.0.0.1"))), "{}", String::from_utf8_lossy(line));
         }
         // Illisible à l'endroit qu'écrit le proxy : inconnu, sans croire ce qui est plus à gauche.
-        for line in [&b""[..], b" ", b",", b"unknown", b"192.168.1.50, unknown", b"192.168.1.50, \xff", b"192.168.1.50,", b"192.168.1.50, 203.0.113", b"127.0.0.1, 203.0.113.7:99999", b"0.0.0.0", b"192.168.1.50, _cache, 127.0.0.1", b"[192.168.1.50"] {
+        for line in [&b""[..], b" ", b",", b"unknown", b"192.168.1.50, unknown", b"192.168.1.50, \xff", b"192.168.1.50,", b"192.168.1.50, 203.0.113", b"127.0.0.1, 203.0.113.7:99999", b"0.0.0.0", b"192.168.1.50, _cache, 127.0.0.1", b"[192.168.1.50", b"192.168.1.50, 127.0.0.2"] {
             assert_eq!(of("127.0.0.1", &[(XFF, line)]), (UNKNOWN, Some(ip("127.0.0.1"))), "{}", String::from_utf8_lossy(line));
         }
         // En-tête répété : le dernier est celui du proxy.
@@ -946,10 +953,38 @@ mod tests {
         assert_eq!(of("192.168.1.2", &[]), (UNKNOWN, Some(ip("192.168.1.2"))));
         assert_eq!(of("127.0.0.1", &[(XFF, b"192.168.1.2")]).0, UNKNOWN);
         assert_eq!(of("192.168.1.2", &[(XFF, b"203.0.113.7")]), (ip("203.0.113.7"), Some(ip("192.168.1.2"))));
-        // Cette machine, par son propre proxy ou sans lui : elle-même.
-        assert_eq!(of("127.0.0.1", &[(XFF, b"127.0.0.1")]), (ip("127.0.0.1"), None));
+        // Cette machine sans proxy : elle-même. À travers un proxy, 127.0.0.1 peut être un tunnel.
         assert_eq!(of("::1", &[]), (ip("::1"), None));
+        for peer in ["127.0.0.1", "::1", "192.168.1.2"] {
+            assert_eq!(of(peer, &[(XFF, b"127.0.0.1")]), (UNKNOWN, Some(ip(peer))), "{peer}");
+        }
+        // 127.0.0.1 retiré des proxys de confiance : nommé par un autre proxy, il ne vaut pas mieux.
+        let mut h = HeaderMap::new();
+        h.insert(XFF, HeaderValue::from_static("192.168.1.50, 127.0.0.1"));
+        assert_eq!(client_ip(ip("192.168.1.2"), &h, &[ip("192.168.1.2")]).0, UNKNOWN);
         assert_eq!(super::super::lan::classify(UNKNOWN, false), Ok(false), "inconnu : jamais la maison");
+    }
+
+    /// Une machine de la maison qui relaie quelqu'un d'autre n'est pas le client : à travers nginx
+    /// aussi, elle est traitée comme un proxy non déclaré.
+    #[test]
+    fn a_home_machine_that_relays_is_not_the_client() {
+        let trusted = ["127.0.0.1".parse().unwrap()];
+        let of = |peer: &str, line: Option<&'static str>| {
+            let mut h = HeaderMap::new();
+            if let Some(l) = line {
+                h.insert("x-forwarded-for", HeaderValue::from_static(l));
+            }
+            let c = client_of(peer.parse().unwrap(), &h, &trusted);
+            (c.ip.to_string(), c.relays)
+        };
+        assert_eq!(of("127.0.0.1", Some("192.168.1.50")), ("192.168.1.50".into(), false));
+        assert_eq!(of("127.0.0.1", Some("192.168.1.50, 127.0.0.1")), ("192.168.1.50".into(), false));
+        assert_eq!(of("192.168.1.50", None), ("192.168.1.50".into(), false));
+        // Un tunnel sur une autre machine (ou par l'adresse de celle-ci sur le réseau), non déclaré.
+        assert_eq!(of("127.0.0.1", Some("203.0.113.7, 192.168.1.10")), ("192.168.1.10".into(), true));
+        assert_eq!(of("127.0.0.1", Some(", 192.168.1.10")), ("192.168.1.10".into(), true));
+        assert_eq!(of("192.168.1.10", Some("203.0.113.7")), ("192.168.1.10".into(), true));
     }
 
     #[test]
