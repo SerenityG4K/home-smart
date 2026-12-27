@@ -18,8 +18,12 @@
 //!   L'horodatage d'une image vaut donc toujours « heure de la première image + pts ».
 //!
 //! Le décodage (relecture) et l'export passent par FFmpeg (les enregistrements sont en H.265).
+//!
+//! Les enregistrements gardés par HomeSmart (`footage`) se relisent et s'exportent par le même code :
+//! seule l'entrée change (`Tape`).
 
 use serde::{Deserialize, Serialize};
+use super::footage::{Segment, Store};
 use super::stream::{AudioSink, FrameSink};
 use super::{ffmpeg, Brand, CameraConfig, Frame};
 use anyhow::{anyhow, bail, Context, Result};
@@ -420,7 +424,7 @@ fn build_clips(slots: &[Slot], joined: &[bool], exact: &HashMap<DateTime<Utc>, C
 }
 
 /// Minutes de vidéo de chaque heure, d'après les séquences.
-fn hours_from_clips(date: NaiveDate, clips: &[Clip], base: &[HourFootage]) -> Vec<HourFootage> {
+pub(super) fn hours_from_clips(date: NaiveDate, clips: &[Clip], base: &[HourFootage]) -> Vec<HourFootage> {
     (0..24u32)
         .map(|h| {
             let mut f = base.get(h as usize).copied().unwrap_or(HourFootage { hour: h, ..Default::default() });
@@ -624,6 +628,9 @@ pub const AUDIO_RATE: u32 = 16_000;
 /// Avance du son sur l'image : le temps que les échantillons passent dans la file et la carte son.
 const AUDIO_LEAD: f64 = 0.1;
 
+/// Une image tarde : le son continue ce temps-là sans elle, puis l'attend.
+const AUDIO_ALONE: f64 = 0.25;
+
 /// Son de la séquence relue (`ReplayOptions::sound`) : pas encore connu, présent, absent.
 pub const SOUND_UNKNOWN: u8 = 0;
 pub const SOUND_YES: u8 = 1;
@@ -642,13 +649,111 @@ pub struct ReplayOptions {
     pub sound: Option<Arc<AtomicU8>>,
 }
 
+/// Ce qu'on relit : la carte SD de la caméra, ou les fichiers gardés par HomeSmart.
+#[derive(Clone)]
+pub enum Tape {
+    Sd(Box<CameraConfig>),
+    /// Rangement, identifiant de la caméra.
+    Local(Arc<Store>, String),
+}
+
+impl Tape {
+    pub fn sd(cfg: &CameraConfig) -> Self {
+        Tape::Sd(Box::new(cfg.clone()))
+    }
+
+    /// Secondes de vidéo de la période (carte SD : la période entière, faute de mieux).
+    pub fn seconds(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> f64 {
+        match self {
+            Tape::Sd(_) => secs(end - start),
+            Tape::Local(store, cam) => store.between(cam, start, end).iter().map(|s| secs(s.end().min(end) - s.start.max(start))).sum(),
+        }
+    }
+}
+
+fn secs(d: ChronoDuration) -> f64 {
+    d.num_milliseconds() as f64 / 1000.0
+}
+
+/// Entrée de FFmpeg.
+enum Input {
+    Rtsp(String),
+    /// Liste de fichiers (format `concat`), instant de départ dans cette liste, et durée.
+    Files { list: String, at: f64, secs: f64 },
+}
+
+impl Input {
+    /// Relit ces fichiers de `from` à `end`. `gaps` : les trous comptent dans l'horodatage (relecture) ;
+    /// sinon les séquences se suivent (export).
+    fn files(list: &[Segment], from: DateTime<Utc>, end: DateTime<Utc>, gaps: bool) -> Option<Input> {
+        let first = list.first()?;
+        let mut text = String::from("ffconcat version 1.0\n");
+        let mut length = 0.0;
+        for (i, s) in list.iter().enumerate() {
+            let path = s.path.to_string_lossy().replace('\'', "'\\''");
+            text.push_str(&format!("file '{path}'\n"));
+            // Une durée pour chacun, le dernier compris : sans elle, FFmpeg ne sait pas se déplacer dans
+            // la liste et la relit depuis le début.
+            let span = list.get(i + 1).filter(|_| gaps).map_or(s.ms as f64 / 1000.0, |next| secs(next.start - s.start));
+            text.push_str(&format!("duration {span:.3}\n"));
+            length += secs(s.end().min(end) - s.start.max(from));
+        }
+        Some(Input::Files { list: text, at: secs(from - first.start).max(0.0), secs: if gaps { secs(end - from) } else { length } })
+    }
+
+    fn apply(&self, cmd: &mut Command) {
+        match self {
+            Input::Rtsp(url) => cmd.args(["-rtsp_transport", "tcp", "-timeout", RTSP_IDLE_US, "-i"]).arg(url),
+            Input::Files { at, secs, .. } => {
+                cmd.args(["-nostdin", "-f", "concat", "-safe", "0", "-protocol_whitelist", "file,pipe,fd"]).args(["-ss", &format!("{at:.3}"), "-t", &format!("{:.3}", secs.max(0.05)), "-i", "pipe:0"])
+            }
+        };
+    }
+
+    /// Donne la liste à FFmpeg. Rend son entrée si elle reste ouverte (« q » l'arrête proprement).
+    fn feed(&self, stdin: Option<std::process::ChildStdin>) -> Option<std::process::ChildStdin> {
+        let Input::Files { list, .. } = self else { return stdin };
+        if let Some(mut i) = stdin {
+            use std::io::Write;
+            let _ = i.write_all(list.as_bytes());
+        }
+        None
+    }
+}
+
+/// Rythme d'une relecture depuis des fichiers, que FFmpeg lirait sinon d'une traite. Les trous sont
+/// sautés, comme le fait la caméra avec sa carte.
+#[derive(Default)]
+struct Pace {
+    last: f64,
+    base: Option<(Instant, f64)>,
+}
+
+impl Pace {
+    fn wait(&mut self, t: f64, cancel: &AtomicBool) {
+        let now = Instant::now();
+        let due = self.base.map(|(at, t0)| at + Duration::from_secs_f64((t - t0).max(0.0)));
+        // Premier passage, trou, ou lecture en retard : on repart d'ici.
+        match due.filter(|d| (0.0..1.5).contains(&(t - self.last)) && *d + Duration::from_millis(500) > now) {
+            Some(due) => {
+                while !cancel.load(Ordering::Relaxed) && Instant::now() < due {
+                    std::thread::sleep((due - Instant::now().min(due)).min(Duration::from_millis(50)));
+                }
+            }
+            None => self.base = Some((now, t)),
+        }
+        self.last = t;
+    }
+}
+
 /// `nb_samples:1024` d'une ligne `ashowinfo` de FFmpeg.
 fn parse_nb_samples(line: &str) -> Option<usize> {
     let i = line.find("nb_samples:")? + "nb_samples:".len();
     line[i..].split_whitespace().next()?.parse().ok()
 }
 
-/// Décode la relecture d'une période en images RGBA (via FFmpeg lisant le RTSP de la carte SD).
+/// Décode la relecture d'une période en images RGBA (via FFmpeg, qui lit le RTSP de la carte SD ou les
+/// fichiers de HomeSmart).
 ///
 /// Bloquant : à lancer dans un fil (`spawn_blocking`). Rend la main quand la lecture est terminée
 /// (fin de la période), annulée (`cancel` passé à `true`), ou en cas d'erreur. Chaque image est
@@ -657,7 +762,7 @@ fn parse_nb_samples(line: &str) -> Option<usize> {
 /// voir `ReplayOptions` ; une séquence sans piste son est relue sans (FFmpeg relancé une fois).
 #[allow(clippy::too_many_arguments)]
 pub fn decode_blocking(
-    cfg: &CameraConfig,
+    tape: &Tape,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     width: u32,
@@ -667,18 +772,49 @@ pub fn decode_blocking(
     on_open: impl Fn(),
     opts: ReplayOptions,
 ) -> Result<()> {
-    ensure_sd_playback_supported(cfg)?;
-    let ffmpeg = ffmpeg::find().ok_or_else(|| anyhow!("FFmpeg est nécessaire pour relire les enregistrements (H.265) et reste introuvable"))?;
-    let job = Decode { ffmpeg: &ffmpeg, cfg, start, end, width, height, cancel: &cancel, sink: &sink, on_open: &on_open, opts: &opts };
-    if opts.audio.is_some() && job.run(true)? == Attempt::Done {
-        return Ok(());
+    if let Tape::Sd(cfg) = tape {
+        ensure_sd_playback_supported(cfg)?;
     }
-    if opts.audio.is_some() {
-        if let Some(s) = &opts.sound {
-            s.store(SOUND_NONE, Ordering::Relaxed);
+    let ffmpeg = ffmpeg::find().ok_or_else(|| anyhow!("FFmpeg est nécessaire pour relire les enregistrements et reste introuvable"))?;
+    let seq = AtomicU64::new(0);
+    let play = |input: Input, base: Option<f64>| -> Result<()> {
+        let job = Decode { ffmpeg: &ffmpeg, input, base, seq: &seq, width, height, cancel: &cancel, sink: &sink, on_open: &on_open, opts: &opts };
+        if opts.audio.is_some() && job.run(true)? == Attempt::Done {
+            return Ok(());
         }
+        if opts.audio.is_some() {
+            if let Some(s) = &opts.sound {
+                s.store(SOUND_NONE, Ordering::Relaxed);
+            }
+        }
+        job.run(false).map(|_| ())
+    };
+    let (store, cam) = match tape {
+        Tape::Sd(cfg) => return play(Input::Rtsp(playback_url_with_creds(cfg, start, end)), None),
+        Tape::Local(store, cam) => (store, cam),
+    };
+    // Les fichiers relus gardent leur nom tant qu'on les lit.
+    let _hold = store.hold();
+    let (mut at, mut origin) = (start, None);
+    while at < end && !cancel.load(Ordering::Relaxed) {
+        let list = store.between(cam, at, end);
+        let (Some(first), Some(last)) = (list.first(), list.last().map(Segment::end)) else { break };
+        // Rattrapé l'enregistrement en cours : c'est la fin.
+        if origin.is_some() && last - at < ChronoDuration::seconds(3) {
+            break;
+        }
+        let from = at.max(first.start);
+        let zero = *origin.get_or_insert(from);
+        let Some(input) = Input::files(&list, from, end, true) else { break };
+        play(input, Some(secs(first.start - zero)))?;
+        // L'enregistrement a pu avancer pendant la lecture : on reprend là où elle s'est arrêtée.
+        let seen = opts.clock.as_ref().and_then(read_clock).map(|s| zero + ChronoDuration::milliseconds((s * 1000.0) as i64 + 40));
+        at = last.max(seen.unwrap_or(last));
     }
-    job.run(false).map(|_| ())
+    if origin.is_none() {
+        bail!("aucun enregistrement sur cette période");
+    }
+    Ok(())
 }
 
 #[derive(PartialEq)]
@@ -690,9 +826,11 @@ enum Attempt {
 
 struct Decode<'a> {
     ffmpeg: &'a Path,
-    cfg: &'a CameraConfig,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    input: Input,
+    /// Position de l'horodatage 0 (fichiers) ; `None` : la première image vaut 0 (carte SD).
+    base: Option<f64>,
+    /// Numéro de la dernière image rendue.
+    seq: &'a AtomicU64,
     width: u32,
     height: u32,
     cancel: &'a Arc<AtomicBool>,
@@ -704,9 +842,8 @@ struct Decode<'a> {
 impl Decode<'_> {
     fn run(&self, with_audio: bool) -> Result<Attempt> {
         let (width, height) = (self.width, self.height);
-        let url = playback_url_with_creds(self.cfg, self.start, self.end);
         // Horodatages nécessaires pour l'horloge et pour caler le son.
-        let timed = self.opts.clock.is_some() || with_audio;
+        let timed = self.opts.clock.is_some() || with_audio || self.base.is_some();
         let mut vf = format!("scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2");
         if timed {
             // Horodatage de chaque image sur la sortie d'erreur (sans somme de contrôle : gratuit).
@@ -716,7 +853,11 @@ impl Decode<'_> {
         let listener = if with_audio { Some(std::net::TcpListener::bind("127.0.0.1:0").context("port local pour le son")?) } else { None };
         let mut cmd = ffmpeg_command(self.ffmpeg);
         cmd.args(["-hide_banner", "-nostats", "-loglevel", if timed { "info" } else { "error" }]);
-        cmd.args(["-rtsp_transport", "tcp", "-timeout", RTSP_IDLE_US, "-i"]).arg(&url);
+        if self.base.is_some() {
+            // L'horodatage de la liste, tel quel : FFmpeg « corrige » sinon les trous de plus de 10 s.
+            cmd.arg("-copyts");
+        }
+        self.input.apply(&mut cmd);
         cmd.args(["-map", "0:v:0", "-vf"])
             .arg(&vf)
             // Cadence d'origine, sans images dupliquées : aux trous, l'horodatage saute ; forcer une
@@ -770,7 +911,8 @@ impl Decode<'_> {
         // Fil veilleur : tue FFmpeg dès qu'on demande l'arrêt ; quand plus rien n'arrive après la
         // fin de la période (secours, FFmpeg finit normalement de lui-même), lui demande de
         // s'arrêter proprement, puis force au bout de 3 s ; se termine quand FFmpeg a fini.
-        let mut stdin = child.lock().unwrap().stdin.take();
+        let stdin = child.lock().unwrap().stdin.take();
+        let mut stdin = self.input.feed(stdin);
         let watcher = {
             let (child, cancel, done, last_frame) = (child.clone(), self.cancel.clone(), done.clone(), last_frame.clone());
             std::thread::spawn(move || {
@@ -806,6 +948,7 @@ impl Decode<'_> {
                     done: done.clone(),
                     sound: self.opts.sound.clone(),
                     t0,
+                    paced: self.base.is_some(),
                 };
                 Some(std::thread::spawn(move || a.run(l)))
             }
@@ -814,8 +957,9 @@ impl Decode<'_> {
 
         let frame_len = width as usize * height as usize * 4;
         let mut buf = vec![0u8; frame_len];
-        let mut seq = 0u64;
+        let mut got = false;
         let mut first: Option<f64> = None;
+        let mut pace = Pace::default();
         use std::io::Read;
         loop {
             if self.cancel.load(Ordering::Relaxed) {
@@ -824,15 +968,22 @@ impl Decode<'_> {
             if stdout.read_exact(&mut buf).is_err() {
                 break; // fin du flux = lecture terminée
             }
-            if seq == 0 {
+            if !got {
                 (self.on_open)();
             }
             if timed {
                 // La ligne de l'image précède normalement l'image elle-même ; on l'attend un instant sinon.
                 let waited = Instant::now();
                 loop {
-                    if let Some(t) = stamps.lock().unwrap().pop_front() {
-                        let p0 = *first.get_or_insert(t);
+                    let stamp = stamps.lock().unwrap().pop_front();
+                    if let Some(t) = stamp {
+                        let p0 = match self.base {
+                            Some(base) => {
+                                pace.wait(t, self.cancel);
+                                -base
+                            }
+                            None => *first.get_or_insert(t),
+                        };
                         if let Some(clock) = &self.opts.clock {
                             clock.store((t - p0).max(0.0).to_bits(), Ordering::Relaxed);
                         }
@@ -846,7 +997,8 @@ impl Decode<'_> {
                 }
             }
             last_frame.store((t0.elapsed().as_millis() as u64).max(1), Ordering::Relaxed);
-            seq += 1;
+            got = true;
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
             (self.sink)(Frame { seq, width: width as usize, height: height as usize, rgba: buf.clone() });
         }
         done.store(true, Ordering::Relaxed);
@@ -859,7 +1011,7 @@ impl Decode<'_> {
             let _ = p.join();
         }
         // Sans piste son, FFmpeg refuse la sortie son avant la première image.
-        let no_audio = with_audio && seq == 0 && tail.lock().unwrap().iter().any(|l| l.contains("does not contain any stream"));
+        let no_audio = with_audio && !got && tail.lock().unwrap().iter().any(|l| l.contains("does not contain any stream"));
         Ok(if no_audio { Attempt::NoAudio } else { Attempt::Done })
     }
 }
@@ -875,6 +1027,8 @@ struct AudioPump {
     done: Arc<AtomicBool>,
     sound: Option<Arc<AtomicU8>>,
     t0: Instant,
+    /// FFmpeg lit des fichiers, donc en avance : on le fait attendre au lieu de jeter le son.
+    paced: bool,
 }
 
 impl AudioPump {
@@ -900,11 +1054,16 @@ impl AudioPump {
         let mut bytes: Vec<u8> = Vec::new();
         let mut tmp = [0u8; 8192];
         let mut pending: std::collections::VecDeque<(f64, Vec<f32>)> = std::collections::VecDeque::new();
+        let mut full = false;
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 return; // pause ou arrêt : silence tout de suite
             }
-            let eof = match conn.read(&mut tmp) {
+            if full && !self.done.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let eof = match conn.read(if full { &mut tmp[..0] } else { &mut tmp }) {
+                Ok(0) if full => false,
                 Ok(0) => true,
                 Ok(n) => {
                     bytes.extend_from_slice(&tmp[..n]);
@@ -933,7 +1092,7 @@ impl AudioPump {
             let v = f64::from_bits(self.video_pts.load(Ordering::Relaxed));
             if v.is_finite() {
                 let since = (self.t0.elapsed().as_millis() as u64).saturating_sub(self.last_frame.load(Ordering::Relaxed)) as f64 / 1000.0;
-                let now = v + since.min(0.25);
+                let now = v + since.min(AUDIO_ALONE);
                 while pending.front().is_some_and(|(pts, _)| *pts <= now + AUDIO_LEAD) {
                     if let Some((_, s)) = pending.pop_front() {
                         (self.out)(&s, AUDIO_RATE);
@@ -943,6 +1102,7 @@ impl AudioPump {
             // Jamais plus de 6 s en attente (FFmpeg retient ~2 s au démarrage, le temps d'analyser
             // le flux, puis lâche tout d'un coup) : au-delà, les blocs les plus anciens sont jetés.
             let mut waiting: usize = pending.iter().map(|(_, s)| s.len()).sum();
+            full = self.paced && waiting > 3 * AUDIO_RATE as usize && !self.done.load(Ordering::Relaxed);
             while waiting > 6 * AUDIO_RATE as usize {
                 if let Some((_, s)) = pending.pop_front() {
                     waiting -= s.len();
@@ -961,23 +1121,35 @@ impl AudioPump {
 
 /// Exporte la période dans un fichier `.mp4` (image copiée telle quelle, sans ré-encodage). Bloquant.
 ///
-/// La caméra diffuse la relecture à vitesse réelle (les trous, eux, sont sautés) : l'export dure
+/// Depuis les fichiers de HomeSmart, c'est une simple copie, à la vitesse du disque. Depuis la carte SD,
+/// la caméra diffuse la relecture à vitesse réelle (les trous, eux, sont sautés) : l'export dure
 /// à peu près la durée de vidéo de la période — on vise des séquences, pas des heures. `start`/`end`
 /// en UTC. `progress` reçoit les secondes déjà copiées ; `cancel` interrompt (fichier supprimé).
 /// Le son est copié lui aussi (AAC chez Imou) ; un son que le .mp4 refuse (G.711 de certaines
 /// caméras) est converti en AAC.
-pub fn export_blocking(cfg: &CameraConfig, start: DateTime<Utc>, end: DateTime<Utc>, out: &Path, cancel: Arc<AtomicBool>, progress: &dyn Fn(f64)) -> Result<()> {
-    ensure_sd_playback_supported(cfg)?;
+pub fn export_blocking(tape: &Tape, start: DateTime<Utc>, end: DateTime<Utc>, out: &Path, cancel: Arc<AtomicBool>, progress: &dyn Fn(f64)) -> Result<()> {
+    if let Tape::Sd(cfg) = tape {
+        ensure_sd_playback_supported(cfg)?;
+    }
     let ffmpeg = ffmpeg::find().ok_or_else(|| anyhow!("FFmpeg est nécessaire pour exporter et reste introuvable"))?;
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("création de {}", dir.display()))?;
     }
-    let url = playback_url_with_creds(cfg, start, end);
-    let max_secs = (end - start).num_seconds().max(1);
+    let _hold;
+    let input = match tape {
+        Tape::Sd(cfg) => Input::Rtsp(playback_url_with_creds(cfg, start, end)),
+        Tape::Local(store, cam) => {
+            _hold = store.hold();
+            let list = store.between(cam, start, end);
+            let from = list.first().map_or(start, |s| s.start.max(start));
+            Input::files(&list, from, end, false).ok_or_else(|| anyhow!("aucun enregistrement sur cette période"))?
+        }
+    };
+    let max_secs = (tape.seconds(start, end).ceil() as i64).max(1);
     let mut refused = false;
-    match export_once(&ffmpeg, &url, max_secs, out, &cancel, progress, false, &mut refused) {
+    match export_once(&ffmpeg, &input, max_secs, out, &cancel, progress, false, &mut refused) {
         // Refusé dès l'en-tête du fichier, avant de lire la vidéo : on recommence aussitôt.
-        Err(_) if refused => export_once(&ffmpeg, &url, max_secs, out, &cancel, progress, true, &mut refused),
+        Err(_) if refused => export_once(&ffmpeg, &input, max_secs, out, &cancel, progress, true, &mut refused),
         r => r,
     }
 }
@@ -985,13 +1157,13 @@ pub fn export_blocking(cfg: &CameraConfig, start: DateTime<Utc>, end: DateTime<U
 /// Un essai d'export. `aac` : convertit le son en AAC au lieu de le copier. `refused` passe à
 /// vrai si le conteneur .mp4 a refusé le codec du son.
 #[allow(clippy::too_many_arguments)]
-fn export_once(ffmpeg: &Path, url: &str, max_secs: i64, out: &Path, cancel: &Arc<AtomicBool>, progress: &dyn Fn(f64), aac: bool, refused: &mut bool) -> Result<()> {
+fn export_once(ffmpeg: &Path, input: &Input, max_secs: i64, out: &Path, cancel: &Arc<AtomicBool>, progress: &dyn Fn(f64), aac: bool, refused: &mut bool) -> Result<()> {
     let codecs: &[&str] = if aac { &["-c:v", "copy", "-c:a", "aac", "-b:a", "64k"] } else { &["-c", "copy"] };
     let mut cmd = ffmpeg_command(ffmpeg);
+    cmd.args(["-hide_banner", "-nostats", "-loglevel", "error"]);
+    input.apply(&mut cmd);
     // Le fichier commence à la première image : sa durée ne peut pas dépasser la période (`-t`).
-    cmd.args(["-hide_banner", "-nostats", "-loglevel", "error", "-rtsp_transport", "tcp", "-timeout", RTSP_IDLE_US, "-i"])
-        .arg(url)
-        .args(["-t", &max_secs.to_string()])
+    cmd.args(["-t", &max_secs.to_string()])
         .args(codecs)
         .args(["-progress", "pipe:1", "-y"])
         .arg(out)
@@ -1001,7 +1173,6 @@ fn export_once(ffmpeg: &Path, url: &str, max_secs: i64, out: &Path, cancel: &Arc
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().context("lancement de FFmpeg")?;
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("FFmpeg : sortie indisponible"))?;
-    let mut stdin = child.stdin.take();
     let stderr = child.stderr.take();
     let errors = std::thread::spawn(move || {
         let mut s = String::new();
@@ -1011,6 +1182,7 @@ fn export_once(ffmpeg: &Path, url: &str, max_secs: i64, out: &Path, cancel: &Arc
         }
         s
     });
+    let mut stdin = input.feed(child.stdin.take());
     let child = Arc::new(Mutex::new(child));
     // Dernière avancée de la copie (ms depuis le lancement ; 0 = rien encore).
     let t0 = Instant::now();
@@ -1084,24 +1256,39 @@ pub fn check_thumbnail_size(width: u32, height: u32) -> Result<()> {
 }
 
 /// Vignette d'une séquence : la première image relue à partir de `at`, en `width`×`height` RGBA.
-/// Bloquant (une connexion RTSP, une image H.265 décodée) ; abandonne au bout de 20 s.
-pub fn thumbnail_blocking(cfg: &CameraConfig, at: DateTime<Utc>, width: u32, height: u32) -> Result<Frame> {
+/// Bloquant (une connexion RTSP ou un fichier, une image H.265 décodée) ; abandonne au bout de 20 s.
+pub fn thumbnail_blocking(tape: &Tape, at: DateTime<Utc>, width: u32, height: u32) -> Result<Frame> {
     // Taille demandée par un client : bornée avant toute allocation (4 Tio demandés arrêtaient le
     // processus entier).
     check_thumbnail_size(width, height)?;
-    ensure_sd_playback_supported(cfg)?;
+    if let Tape::Sd(cfg) = tape {
+        ensure_sd_playback_supported(cfg)?;
+    }
     let ffmpeg = ffmpeg::find().ok_or_else(|| anyhow!("FFmpeg introuvable"))?;
-    let url = playback_url_with_creds(cfg, at, at + ChronoDuration::seconds(120));
+    let end = at + ChronoDuration::seconds(120);
+    let _hold;
+    let input = match tape {
+        Tape::Sd(cfg) => Input::Rtsp(playback_url_with_creds(cfg, at, end)),
+        Tape::Local(store, cam) => {
+            _hold = store.hold();
+            let list = store.between(cam, at, end);
+            let from = list.first().map_or(at, |s| s.start.max(at));
+            Input::files(&list[..list.len().min(1)], from, end, true).ok_or_else(|| anyhow!("aucune image"))?
+        }
+    };
     let vf = format!("scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}");
     let mut cmd = ffmpeg_command(&ffmpeg);
-    cmd.args(["-hide_banner", "-nostats", "-loglevel", "error", "-rtsp_transport", "tcp", "-timeout", RTSP_IDLE_US, "-i"])
-        .arg(&url)
-        .args(["-an", "-frames:v", "1", "-vf"])
+    // Fichiers : l'image clé voisine suffit, et sort tout de suite.
+    cmd.args(["-hide_banner", "-nostats", "-loglevel", "error", "-noaccurate_seek"]);
+    input.apply(&mut cmd);
+    cmd.args(["-an", "-frames:v", "1", "-vf"])
         .arg(&vf)
         .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = cmd.spawn().context("lancement de FFmpeg")?;
+    let _stdin = input.feed(child.stdin.take());
     let mut stdout = child.stdout.take().ok_or_else(|| anyhow!("FFmpeg : sortie indisponible"))?;
     let child = Arc::new(Mutex::new(child));
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1149,7 +1336,7 @@ mod tests {
         }
         let mut cfg = CameraConfig::new("127.0.0.1");
         cfg.password = "x".into();
-        let e = thumbnail_blocking(&cfg, Utc::now(), 1 << 20, 1 << 20).unwrap_err();
+        let e = thumbnail_blocking(&Tape::sd(&cfg), Utc::now(), 1 << 20, 1 << 20).unwrap_err();
         assert!(format!("{e}").contains("refusée"), "{e}");
     }
 
@@ -1271,7 +1458,7 @@ mod tests {
         let c2 = cfg.clone();
         let cl = clock.clone();
         let opts = ReplayOptions { clock: Some(cl), ..ReplayOptions::default() };
-        tokio::task::spawn_blocking(move || decode_blocking(&c2, start, end, 320, 180, Arc::new(AtomicBool::new(false)), sink, || {}, opts))
+        tokio::task::spawn_blocking(move || decode_blocking(&Tape::sd(&c2), start, end, 320, 180, Arc::new(AtomicBool::new(false)), sink, || {}, opts))
             .await
             .unwrap()
             .unwrap();
@@ -1315,7 +1502,7 @@ mod tests {
         };
         let sound = Arc::new(AtomicU8::new(SOUND_UNKNOWN));
         let opts = ReplayOptions { clock: Some(clock.clone()), audio: Some(audio), sound: Some(sound.clone()) };
-        tokio::task::spawn_blocking(move || decode_blocking(&cfg, start, end, 320, 180, Arc::new(AtomicBool::new(false)), sink, || {}, opts))
+        tokio::task::spawn_blocking(move || decode_blocking(&Tape::sd(&cfg), start, end, 320, 180, Arc::new(AtomicBool::new(false)), sink, || {}, opts))
             .await
             .unwrap()
             .unwrap();
@@ -1333,8 +1520,9 @@ mod tests {
         assert!(frames > 20, "{frames} images");
         assert_eq!(sound, SOUND_YES);
         assert!((3.0..=5.0).contains(&secs), "{secs:.2} s de son pour 4 s de vidéo");
-        // Le son suit l'image : jamais plus d'un bloc (64 ms) + l'avance voulue + une image d'écart.
-        assert!(lead < AUDIO_LEAD + 0.064 + 0.12, "son en avance de {lead:.2} s");
+        // Le son suit l'image : au plus l'avance voulue, un bloc (64 ms), et le temps qu'il continue
+        // seul quand une image tarde (PC chargé).
+        assert!(lead < AUDIO_LEAD + AUDIO_ALONE + 0.064 + 0.01, "son en avance de {lead:.2} s");
 
         // Séquence muette : relue quand même (FFmpeg relancé sans le son), signalée sans son.
         let (frames, secs, sound, _) = replay_with_sound(false).await;
@@ -1363,7 +1551,7 @@ mod tests {
         let out = dir.join("extrait.mp4");
         let done = Arc::new(Mutex::new(0.0f64));
         let (c2, o2, d2) = (cfg.clone(), out.clone(), done.clone());
-        tokio::task::spawn_blocking(move || export_blocking(&c2, start, end, &o2, Arc::new(AtomicBool::new(false)), &|s| *d2.lock().unwrap() = s))
+        tokio::task::spawn_blocking(move || export_blocking(&Tape::sd(&c2), start, end, &o2, Arc::new(AtomicBool::new(false)), &|s| *d2.lock().unwrap() = s))
             .await
             .unwrap()
             .unwrap();

@@ -7,7 +7,8 @@
 
 use super::{Event, Hub, Level, Source};
 use crate::camera::onvif::{DeviceInfo, EncoderConfig, EncoderOptions, ImagingOptions, ImagingSettings, Onvif, Preset};
-use crate::camera::playback::{self, DayFootage};
+use crate::camera::footage::{RecordConfig, RecordMode};
+use crate::camera::playback::{self, DayFootage, Tape};
 use crate::camera::{self, discover, stream, Brand, CameraConfig, Frame, Quality, StreamStats};
 use crate::kinds;
 use crate::tplink;
@@ -21,6 +22,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 use tokio::time::sleep;
+
+mod record;
+pub(super) use record::Footage;
+pub use record::{RecordState, RecordUsage, RecordView, RecordingView};
 
 /// Le flux reste ouvert tant que l'interface le redemande dans ce délai.
 const WANT_TTL: Duration = Duration::from_millis(2500);
@@ -78,6 +83,8 @@ pub struct CameraHandle {
     motion_stop: Mutex<Option<Arc<AtomicBool>>>,
     /// Zone en mouvement à la dernière image jugée (0…1), et quand.
     motion_region: Mutex<Option<(crate::vision::geom::BBox, Instant)>>,
+    /// Enregistrement sur le disque de HomeSmart.
+    rec: record::Recorder,
     tx: mpsc::Sender<CamCmd>,
 }
 
@@ -86,6 +93,8 @@ pub struct CameraHandle {
 struct PlaybackState {
     /// Présent tant qu'une relecture tourne ; le passer à `true` l'arrête.
     cancel: Option<Arc<AtomicBool>>,
+    /// Fichiers de HomeSmart (sinon la carte SD).
+    local: bool,
     start: Option<DateTime<Local>>,
     end: Option<DateTime<Local>>,
     /// Heure de la première image attendue (la position = origine + horloge de lecture).
@@ -116,6 +125,9 @@ struct PlaybackState {
 pub struct PlaybackView {
     /// Une relecture est en cours.
     pub active: bool,
+    /// Elle lit les enregistrements de HomeSmart (sinon la carte SD).
+    #[serde(default)]
+    pub local: bool,
     pub start: Option<DateTime<Local>>,
     pub end: Option<DateTime<Local>>,
     /// Heure de l'image affichée (horodatage d'enregistrement).
@@ -188,6 +200,9 @@ pub struct CameraView {
     pub home_supported: Option<bool>,
     pub onvif_error: Option<String>,
     pub waiting_retry: bool,
+    /// Enregistrement sur le disque de HomeSmart.
+    #[serde(default)]
+    pub rec: RecordView,
 }
 
 /// Modification partielle d'une caméra (`None` = inchangé). Une autre adresse ou un autre port exigent
@@ -306,6 +321,7 @@ impl CameraHandle {
             home_supported: s.home_supported,
             onvif_error: s.onvif_error.clone(),
             waiting_retry: s.waiting_retry,
+            rec: self.rec.view(c.record),
         }
     }
 }
@@ -397,14 +413,17 @@ impl Hub {
             motion_want: AtomicBool::new(false),
             motion_stop: Mutex::default(),
             motion_region: Mutex::default(),
+            rec: record::Recorder::default(),
             tx,
         });
         if let Some(old) = self.cameras.write().unwrap().insert(id, h.clone()) {
             let _ = old.tx.try_send(CamCmd::Shutdown);
+            self.stop_record(&old);
         }
         tokio::spawn(run_camera(self.clone(), h.clone(), rx));
         self.restart_tamper(&h);
         self.restart_motion(&h);
+        self.restart_record(&h);
         h
     }
 
@@ -538,6 +557,7 @@ impl Hub {
             let done = f64::from_bits(p.export_done_secs.load(Ordering::Relaxed));
             PlaybackView {
                 active: p.cancel.is_some(),
+                local: p.local,
                 start: p.start,
                 end: p.end,
                 position,
@@ -591,16 +611,21 @@ impl Hub {
     pub async fn camera_thumbnail(&self, id: &str, at: DateTime<Utc>, width: u32, height: u32) -> Result<Frame> {
         playback::check_thumbnail_size(width, height)?;
         let cfg = self.playback_config(id)?;
-        tokio::task::spawn_blocking(move || playback::thumbnail_blocking(&cfg, at, width, height)).await.map_err(|e| anyhow!("{e}"))?
+        tokio::task::spawn_blocking(move || playback::thumbnail_blocking(&Tape::sd(&cfg), at, width, height)).await.map_err(|e| anyhow!("{e}"))?
     }
 
     /// Démarre la relecture d'une période (heures locales). Remplace une relecture précédente.
     /// `origin` : heure de la première image attendue (début de la période, ou début de la
     /// première séquence si la période commence dans un trou) ; elle cale l'horloge affichée.
     pub fn camera_play_recording(self: &Arc<Self>, id: &str, start: DateTime<Local>, end: DateTime<Local>, origin: DateTime<Local>, source: Source) -> Result<()> {
-        let h = self.camera_handle(id)?;
         let cfg = self.playback_config(id)?;
         playback::ensure_sd_playback_supported(&cfg)?;
+        self.play_tape(id, Tape::sd(&cfg), start, end, origin, source)
+    }
+
+    fn play_tape(self: &Arc<Self>, id: &str, tape: Tape, start: DateTime<Local>, end: DateTime<Local>, origin: DateTime<Local>, source: Source) -> Result<()> {
+        let h = self.camera_handle(id)?;
+        let local = matches!(tape, Tape::Local(..));
         if end <= start {
             bail!("période invalide");
         }
@@ -614,10 +639,10 @@ impl Hub {
             // L'image précédente reste affichée (assombrie) jusqu'à la première de la nouvelle lecture.
             let mut p = h.playback.lock().unwrap();
             let keep = (p.exporting, p.export_cancel.take(), p.export_done_secs.clone(), p.export_total, p.export_range, p.export_done.take(), p.export_error.take());
-            *p = PlaybackState { cancel: Some(cancel.clone()), start: Some(start), end: Some(end), origin: Some(origin), clock: Some(clock.clone()), sound: sound.clone(), ..PlaybackState::default() };
+            *p = PlaybackState { cancel: Some(cancel.clone()), local, start: Some(start), end: Some(end), origin: Some(origin), clock: Some(clock.clone()), sound: sound.clone(), ..PlaybackState::default() };
             (p.exporting, p.export_cancel, p.export_done_secs, p.export_total, p.export_range, p.export_done, p.export_error) = keep;
         }
-        self.log(Level::Info, source, id, format!("Relecture ouverte ({} → {})", origin.format("%Y-%m-%d %H:%M:%S"), end.format("%H:%M")));
+        self.log(Level::Info, source, id, format!("Relecture ouverte ({}, {} → {})", if local { "enregistrements de HomeSmart" } else { "carte SD" }, origin.format("%Y-%m-%d %H:%M:%S"), end.format("%H:%M")));
         self.emit(Event::Cameras);
 
         let (hub, h2, id) = (self.clone(), h.clone(), id.to_string());
@@ -651,7 +676,7 @@ impl Hub {
                 })
             };
             let opts = playback::ReplayOptions { clock: Some(clock), audio: Some(audio), sound: Some(sound) };
-            let r = tokio::task::spawn_blocking(move || playback::decode_blocking(&cfg, su, eu, 1280, 720, cancel2, sink, on_open, opts)).await;
+            let r = tokio::task::spawn_blocking(move || playback::decode_blocking(&tape, su, eu, 1280, 720, cancel2, sink, on_open, opts)).await;
             // Finalisation, sauf si une nouvelle relecture (ou une pause) a déjà pris la place.
             let mut p = h2.playback.lock().unwrap();
             if p.cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) {
@@ -745,10 +770,18 @@ impl Hub {
 
     /// Exporte une période en `.mp4` sur le PC (tâche de fond : la caméra diffuse à vitesse réelle).
     pub fn camera_export_recording(self: &Arc<Self>, id: &str, start: DateTime<Local>, end: DateTime<Local>, source: Source) -> Result<PathBuf> {
-        let h = self.camera_handle(id)?;
         let cfg = self.playback_config(id)?;
+        self.export_tape(id, Tape::sd(&cfg), start, end, source)
+    }
+
+    fn export_tape(self: &Arc<Self>, id: &str, tape: Tape, start: DateTime<Local>, end: DateTime<Local>, source: Source) -> Result<PathBuf> {
+        let h = self.camera_handle(id)?;
         if end <= start {
             bail!("période invalide");
+        }
+        let total = tape.seconds(start.with_timezone(&Utc), end.with_timezone(&Utc));
+        if total <= 0.0 {
+            bail!("aucun enregistrement sur cette période");
         }
         if h.playback.lock().unwrap().exporting {
             bail!("un export est déjà en cours pour cette caméra");
@@ -759,7 +792,7 @@ impl Hub {
         {
             let mut p = h.playback.lock().unwrap();
             (p.exporting, p.export_done, p.export_error) = (true, None, None);
-            (p.export_cancel, p.export_done_secs, p.export_total, p.export_range) = (Some(cancel.clone()), done.clone(), (end - start).num_milliseconds() as f64 / 1000.0, Some((start, end)));
+            (p.export_cancel, p.export_done_secs, p.export_total, p.export_range) = (Some(cancel.clone()), done.clone(), total, Some((start, end)));
         }
         let file = out.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
         self.log(Level::Info, source, id, format!("Export démarré ({} → {}) : {file}", start.format("%Y-%m-%d %H:%M:%S"), end.format("%H:%M:%S")));
@@ -770,7 +803,7 @@ impl Hub {
             let (su, eu, o) = (start.with_timezone(&Utc), end.with_timezone(&Utc), out2.clone());
             let waker = hub.clone();
             let r = tokio::task::spawn_blocking(move || {
-                playback::export_blocking(&cfg, su, eu, &o, cancel, &|secs| {
+                playback::export_blocking(&tape, su, eu, &o, cancel, &|secs| {
                     done.store(secs.to_bits(), Ordering::Relaxed);
                     waker.emit(Event::Cameras);
                 })
@@ -1015,6 +1048,7 @@ impl Hub {
                 (s.error, s.onvif_error, s.notice, s.main_unavailable) = (None, None, None, false);
             }
             let _ = h.tx.try_send(CamCmd::Restart);
+            self.restart_record(&h);
             tokio::spawn(refresh_onvif(self.clone(), h.clone()));
         }
         self.emit(Event::Cameras);
@@ -1031,6 +1065,7 @@ impl Hub {
             if let Some(stop) = h.motion_stop.lock().unwrap().take() {
                 stop.store(true, Ordering::Relaxed);
             }
+            self.stop_record(&h);
         }
         let name = self.camera_name(id).ok_or_else(|| anyhow!("caméra inconnue"))?;
         // Caméra HomeSmart : elle oublie ce HomeSmart (son accès au flux et à l'agent).
@@ -1352,7 +1387,7 @@ impl Hub {
     }
 
     /// Nouvel essai de connexion demandé (après un refus d'identifiants, par exemple).
-    pub fn camera_retry(&self, id: &str, source: Source) -> Result<()> {
+    pub fn camera_retry(self: &Arc<Self>, id: &str, source: Source) -> Result<()> {
         let h = self.camera_handle(id)?;
         {
             let mut s = h.state.write().unwrap();
@@ -1361,6 +1396,10 @@ impl Hub {
         *h.onvif.lock().unwrap() = None;
         self.log(Level::Info, source, id, "Nouvelle tentative de connexion à la caméra");
         let _ = h.tx.try_send(CamCmd::Restart);
+        // Un enregistrement en cours n'est pas interrompu.
+        if h.rec.view(RecordConfig::default()).state == RecordState::Failing {
+            self.restart_record(&h);
+        }
         self.emit(Event::Cameras);
         Ok(())
     }
@@ -1764,12 +1803,18 @@ impl Hub {
             stop.store(true, Ordering::Relaxed);
         }
         *h.motion_region.lock().unwrap() = None;
-        let m = h.cfg.read().unwrap().motion;
-        let was = h.motion_want.swap(m.any(), Ordering::Relaxed);
-        if m.any() != was {
+        h.rec.gate.hold(false);
+        let (m, record) = {
+            let c = h.cfg.read().unwrap();
+            (c.motion, c.record.mode == RecordMode::Event)
+        };
+        // L'enregistrement sur événement a besoin du mouvement, même si rien d'autre ne l'utilise.
+        let wanted = m.any() || record;
+        let was = h.motion_want.swap(wanted, Ordering::Relaxed);
+        if wanted != was {
             let _ = h.tx.try_send(CamCmd::Restart);
         }
-        if !m.any() {
+        if !wanted {
             return;
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -1985,6 +2030,7 @@ impl Hub {
                 }
                 _ => {}
             }
+            self.record_problem_tick(&h, &id, offline.is_some(), after);
         }
     }
 }
@@ -2085,6 +2131,7 @@ async fn motion_monitor(hub: Arc<Hub>, h: Arc<CameraHandle>, stop: Arc<AtomicBoo
         last_frame = Some(frame.clone());
         let events = d.update(now, &frame);
         *h.motion_region.lock().unwrap() = d.region.map(|b| (b, Instant::now()));
+        h.rec.gate.hold(d.active());
         for e in events {
             if !m.detect {
                 continue;

@@ -55,6 +55,11 @@ pub(super) enum Do {
     Install,
     Restart,
     RemoveModule,
+    CheckUpdate,
+    /// Installe cette version ; `force` : même si des intégrations ne marchent plus.
+    Update { version: String, force: bool },
+    /// Revient à la version d'avant la dernière mise à jour.
+    Rollback,
     /// Un réseau natif (Zigbee…).
     Net(Protocol, NetDo),
     /// Retire un appareil de son réseau natif.
@@ -305,7 +310,7 @@ pub(super) fn measure(ui: &mut Ui, label: &str, text: &str, faded: bool) -> egui
 }
 
 /// Encadré coloré : un problème, et ce qu'on peut faire.
-fn callout(ui: &mut Ui, color: Color32, title: &str, text: &str, add: impl FnOnce(&mut Ui)) {
+pub(super) fn callout(ui: &mut Ui, color: Color32, title: &str, text: &str, add: impl FnOnce(&mut Ui)) {
     egui::Frame::new().fill(theme::alpha(color, 0.12)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(12)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(RichText::new(title).strong().color(color));
@@ -334,7 +339,15 @@ impl App {
 
     /// Relit le module et ses appareils, et traite les réponses arrivées.
     pub(super) fn ha_tick(&mut self) {
-        self.ha.view = self.hub.ha().unwrap_or_default();
+        let view = self.hub.ha().unwrap_or_default();
+        if view.version != self.ha.view.version {
+            // Une autre version a un autre catalogue.
+            self.ha.catalog = None;
+            if let Some(a) = &mut self.ha.add {
+                a.asked = false;
+            }
+        }
+        self.ha.view = view;
         self.ha.devices = self.hub.ha_devices();
         self.ha.nets = self.hub.native();
         let devices = &self.ha.devices;
@@ -462,6 +475,9 @@ impl App {
                 Do::Install => hub.ha_install().await.map(|_| None),
                 Do::Restart => hub.ha_restart().await.map(|_| None),
                 Do::RemoveModule => hub.ha_remove_module().await.map(|_| None),
+                Do::CheckUpdate => hub.ha_check_update().await.map(|_| None),
+                Do::Update { version, force } => hub.ha_update(version, *force).await.map(|_| None),
+                Do::Rollback => hub.ha_rollback().await.map(|_| None),
                 Do::Forget { id, force } => hub.native_forget(id, *force).await.map(|_| None),
                 Do::Net(p, what) => match what {
                     NetDo::Start(setup) => hub.native_start(*p, setup).await,
@@ -523,6 +539,17 @@ impl App {
             title: "Retirer le module des intégrations ?".into(),
             text: format!("{gone} L'espace disque est libéré. Le reste de HomeSmart ne change pas."),
             go: "Retirer",
+            danger: true,
+        });
+    }
+
+    pub(super) fn ha_ask_rollback(&mut self, version: &str) {
+        let since = self.ha.view.update.since.as_deref().map(ha::when).unwrap_or_default();
+        self.ha.ask = Some(Ask {
+            what: Do::Rollback,
+            title: format!("Revenir à la version {version} ?"),
+            text: format!("Tes intégrations redeviennent comme elles étaient le {since}. Celles ajoutées ou changées depuis seront à refaire."),
+            go: "Revenir",
             danger: true,
         });
     }
@@ -1302,7 +1329,14 @@ impl App {
     /// Captures automatiques : « Nom » ou « Nom#page ».
     pub(super) fn ha_shot(&mut self, sel: &str) -> bool {
         if let Some(what) = sel.strip_prefix("+ha") {
-            // « +ha » : la fenêtre ; « +ha:hue » : une recherche ; « +ha!hue » : le formulaire d'ajout.
+            // « +ha » : la fenêtre ; « +ha:hue » : une recherche ; « +ha!hue » : le formulaire d'ajout ;
+            // « +ha@maj » : une mise à jour lancée.
+            if what == "@maj" {
+                let Some(version) = self.ha.view.update.version.clone().filter(|_| self.ha.view.state == HaState::Ready) else { return false };
+                self.ha.add = Some(HaAdd::default());
+                self.ha_do(Do::Update { version, force: false }, false);
+                return true;
+            }
             self.ha.add = Some(HaAdd::search(what.strip_prefix(':').unwrap_or_default()));
             if let Some(domain) = what.strip_prefix('!') {
                 self.ha_open_form(HaOpen::Add { domain: domain.into() });

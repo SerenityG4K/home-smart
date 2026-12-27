@@ -1275,7 +1275,7 @@ async fn replay(path: &Path, c: &CameraConfig, start: &str, end: &str, secs: Opt
     let sound = Arc::new(std::sync::atomic::AtomicU8::new(playback::SOUND_UNKNOWN));
     let opts = playback::ReplayOptions { clock: Some(clock.clone()), audio: Some(audio), sound: Some(sound.clone()) };
     let t0 = Instant::now();
-    let r = blocking(move || playback::decode_blocking(&cfg, s.with_timezone(&Utc), e.with_timezone(&Utc), 1280, 720, cancel2, sink, || {}, opts)).await;
+    let r = blocking(move || playback::decode_blocking(&playback::Tape::sd(&cfg), s.with_timezone(&Utc), e.with_timezone(&Utc), 1280, 720, cancel2, sink, || {}, opts)).await;
     let n = count.load(Ordering::Relaxed);
     let dur = t0.elapsed().as_secs_f64();
     match &r {
@@ -1313,7 +1313,7 @@ async fn export(path: &Path, c: &CameraConfig, start: &str, end: &str, output: O
     let total = (e - s).num_seconds().max(1) as f64;
     let r = blocking(move || {
         let shown = std::sync::Mutex::new(-1i64);
-        playback::export_blocking(&cfg, s.with_timezone(&Utc), e.with_timezone(&Utc), &out2, Arc::new(AtomicBool::new(false)), &|secs| {
+        playback::export_blocking(&playback::Tape::sd(&cfg), s.with_timezone(&Utc), e.with_timezone(&Utc), &out2, Arc::new(AtomicBool::new(false)), &|secs| {
             let pct = ((secs / total) * 100.0).clamp(0.0, 100.0) as i64;
             let mut last = shown.lock().unwrap();
             if pct / 10 != *last / 10 {

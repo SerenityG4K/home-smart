@@ -52,7 +52,7 @@ fn when(p: &Problem) -> String {
 
 fn icon_of(k: ProblemKind) -> Icon {
     match k {
-        ProblemKind::CameraOffline | ProblemKind::StreamLost => Icon::Camera,
+        ProblemKind::CameraOffline | ProblemKind::StreamLost | ProblemKind::RecordStopped => Icon::Camera,
         ProblemKind::VisionStopped => Icon::Person,
         ProblemKind::ListenStopped => Icon::Speaker,
         ProblemKind::Voltage | ProblemKind::LowPower => Icon::Bolt,

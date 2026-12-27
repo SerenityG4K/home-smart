@@ -35,7 +35,7 @@ const READS: &[&str] = &[
     "camera_playback", "camera_tamper", "camera_vision", "cameras", "config_of", "discovered", "ffmpeg_status", "house", "is_vacuum", "journal_len",
     "journal_path", "journal_sync", "known_faces", "list", "prefs", "presence_day", "problems", "recent_problems", "scenarios", "schedules", "vacuum",
     "vacuum_config", "vacuums", "view", "vision_armed", "vision_events", "vision_settings", "vision_status", "energy_store", "session", "cloud_state",
-    "freebox", "freebox_paired", "freebox_devices", "freebox_calls", "ha", "ha_devices", "native",
+    "freebox", "freebox_paired", "freebox_devices", "freebox_calls", "ha", "ha_devices", "native", "recording",
 ];
 
 /// Droit exigé par une méthode (`None` : méthode inconnue).
@@ -46,24 +46,30 @@ fn perm_of(method: &str) -> Option<Perm> {
     Some(match method {
         // Lectures lentes (caméra interrogée) : appels, mais « Voir ».
         "camera_agent" | "camera_alarm" | "camera_auto_track" | "camera_encoders" | "camera_imaging" | "camera_recording_days" | "camera_tapo_sd" | "camera_thumbnail"
-        | "camera_scan_day" | "download" | "change_credentials" | "sessions" | "revoke_session" | "logout_others" | "ha_catalog" | "ha_actions" => Perm::View,
+        | "camera_scan_day" | "rec_days" | "rec_day" | "rec_thumbnail" | "download" | "change_credentials" | "sessions" | "revoke_session" | "logout_others" | "ha_catalog" | "ha_actions" => Perm::View,
         "power" | "set_dps" | "set_countdown" | "refresh" | "vacuum_command" | "dismiss_problem" | "log" | "freebox_calls_read" | "ha_set" | "ha_power" | "ha_refresh"
         | "ha_run" => Perm::Control,
         "camera_want" | "camera_move" | "camera_home" | "camera_goto_preset" | "camera_save_preset" | "camera_remove_preset" | "camera_snapshot" | "camera_stop" | "camera_retry"
         | "camera_play_recording" | "camera_pause_playback" | "camera_stop_playback" | "camera_export_recording" | "camera_cancel_export" | "camera_clear_export"
-        | "camera_trigger_alarm" | "camera_set_auto_track" | "listen" | "set_vision_armed" | "enroll_face" | "enroll_face_photo" | "rename_face" | "remove_face" => Perm::Cameras,
+        | "rec_play" | "rec_export" | "camera_trigger_alarm" | "camera_set_auto_track" | "listen" | "set_vision_armed" | "enroll_face" | "enroll_face_photo" | "rename_face" | "remove_face" => Perm::Cameras,
         "add" | "update" | "remove" | "set_safety" | "save_schedule" | "delete_schedule" | "trigger_scan" | "set_house" | "set_prefs" | "add_scenario" | "remove_scenario"
         | "set_scenario_enabled" | "add_camera" | "update_camera" | "remove_camera" | "test_camera" | "scan_cameras" | "pair_camera" | "set_camera_vision"
-        | "set_camera_motion" | "set_camera_tamper" | "set_camera_tapo_password" | "set_camera_agent_settings" | "camera_set_alarm" | "camera_set_encoder"
+        | "set_camera_motion" | "set_camera_record" | "set_recording" | "rec_delete" | "set_camera_tamper" | "set_camera_tapo_password" | "set_camera_agent_settings" | "camera_set_alarm" | "camera_set_encoder"
         | "camera_set_imaging" | "install_ffmpeg" | "refresh_ffmpeg" | "install_vision_models" | "install_listen_models" | "set_vision_accel" | "set_vision_person_model"
         | "add_vacuum" | "update_vacuum" | "remove_vacuum" | "test_vacuum_link" | "vacuum_scan" | "cloud_start" | "cloud_cancel" | "cloud_import" | "demo_action"
         | "freebox_pair" | "freebox_pair_cancel" | "freebox_remove" | "freebox_wifi" | "freebox_reboot" | "ha_install" | "ha_restart" | "ha_remove_module"
+        | "ha_check_update" | "ha_update" | "ha_rollback"
         | "ha_open" | "ha_next" | "ha_abort" | "ha_show" | "ha_prefs" | "ha_remove_entry" | "ha_reload_entry" | "native_ports"
         | "native_start" | "native_remove" | "native_pair" | "native_free" | "native_answer" | "native_forget" | "native_reset" | "native_region"
         | "native_access" => Perm::Settings,
         "security_info" | "connections" | "restart_server" => Perm::Security,
         _ => return None,
     })
+}
+
+async fn thumbnail(frame: crate::camera::Frame) -> Result<Value> {
+    let (jpeg, w, h) = tokio::task::spawn_blocking(move || media::encode_jpeg(&frame, 0)).await??;
+    ok(json!({ "width": w, "height": h, "jpeg": B64.encode(jpeg) }))
 }
 
 fn args<T: DeserializeOwned>(a: Value) -> Result<T> {
@@ -597,9 +603,41 @@ async fn dispatch(server: &Arc<Server>, conn: &Arc<Conn>, call_id: u64, method: 
         }
         "camera_thumbnail" => {
             let (id, at, w, h): (String, DateTime<Utc>, u32, u32) = args(a)?;
-            let frame = hub.camera_thumbnail(&id, at, w, h).await?;
-            let (jpeg, w, h) = tokio::task::spawn_blocking(move || media::encode_jpeg(&frame, 0)).await??;
-            ok(json!({ "width": w, "height": h, "jpeg": B64.encode(jpeg) }))
+            thumbnail(hub.camera_thumbnail(&id, at, w, h).await?).await
+        }
+        // Enregistrements gardés par HomeSmart sur son disque.
+        "recording" => ok(hub.recording().await),
+        "set_recording" => {
+            let (s,): (crate::camera::footage::RecordingSettings,) = args(a)?;
+            ok(hub.set_recording(s, U).await?)
+        }
+        "set_camera_record" => {
+            let (id, c): (String, crate::camera::footage::RecordConfig) = args(a)?;
+            ok(hub.set_camera_record(&id, c, U)?)
+        }
+        "rec_days" => {
+            let (id, dates): (String, Vec<NaiveDate>) = args(a)?;
+            ok(hub.footage_days(&id, dates).await?)
+        }
+        "rec_day" => {
+            let (id, date): (String, NaiveDate) = args(a)?;
+            ok(hub.footage_day(&id, date).await?)
+        }
+        "rec_thumbnail" => {
+            let (id, at, w, h): (String, DateTime<Utc>, u32, u32) = args(a)?;
+            thumbnail(hub.footage_thumbnail(&id, at, w, h).await?).await
+        }
+        "rec_play" => {
+            let (id, start, end): (String, DateTime<Local>, DateTime<Local>) = args(a)?;
+            ok(hub.play_footage(&id, start, end, U).await?)
+        }
+        "rec_export" => {
+            let (id, start, end): (String, DateTime<Local>, DateTime<Local>) = args(a)?;
+            ok(hub.export_footage(&id, start, end, U).await?)
+        }
+        "rec_delete" => {
+            let (folder, day): (String, Option<NaiveDate>) = args(a)?;
+            ok(hub.delete_footage(&folder, day, U).await?)
         }
         "camera_playback" => {
             let (id,): (String,) = args(a)?;
@@ -826,6 +864,12 @@ async fn dispatch(server: &Arc<Server>, conn: &Arc<Conn>, call_id: u64, method: 
         "ha_install" => ok(hub.ha_install(U)?),
         "ha_restart" => ok(hub.ha_restart(U).await?),
         "ha_remove_module" => ok(hub.ha_remove_module(U).await?),
+        "ha_check_update" => ok(hub.ha_check_update(U).await?),
+        "ha_update" => {
+            let (version, force): (String, bool) = args(a)?;
+            ok(hub.ha_update(&version, force, U)?)
+        }
+        "ha_rollback" => ok(hub.ha_rollback(U)?),
         "ha_set" => {
             let (id, entity, key, value, confirmed): (String, String, String, Value, bool) = args(a)?;
             ok(hub.ha_set(&id, &entity, &key, value, confirmed, U).await?)

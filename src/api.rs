@@ -168,6 +168,64 @@ pub struct ServerInfo {
     /// Démonstration (appareils simulés).
     #[serde(default)]
     pub demo: bool,
+    /// Fuseau du serveur, que suivent les programmes (absent : serveur plus ancien).
+    #[serde(default)]
+    pub zone: Option<[i32; 2]>,
+}
+
+/// Fuseau de cette machine : écart à UTC, en minutes, au 1er janvier et au 1er juillet. Les deux,
+/// pour qu'un changement d'heure en cours de connexion ne passe pas pour un autre fuseau.
+pub fn local_zone() -> [i32; 2] {
+    use chrono::{Datelike, TimeZone};
+    let now = chrono::Local::now();
+    [1, 7].map(|month| {
+        let day = chrono::NaiveDate::from_ymd_opt(now.year(), month, 1).unwrap_or_default().and_time(chrono::NaiveTime::MIN);
+        chrono::Local.offset_from_utc_datetime(&day).local_minus_utc() / 60
+    })
+}
+
+/// Nom du fuseau que suit ce programme (« Europe/Paris »). Sous Linux, le service peut avoir le sien
+/// (`TZ`, réglé à l'installation), différent de celui de la machine.
+pub fn zone_name() -> Option<String> {
+    let own = std::env::var("TZ").ok().filter(|z| cfg!(not(windows)) && is_zone_name(z));
+    own.or_else(|| iana_time_zone::get_timezone().ok())
+}
+
+/// Un nom de fuseau, et pas une règle POSIX (« CET-1CEST,M3.5.0… ») ni un chemin.
+fn is_zone_name(z: &str) -> bool {
+    z == "UTC" || (z.contains('/') && z.starts_with(|c: char| c.is_ascii_alphabetic()) && z.chars().all(|c| c.is_ascii_alphanumeric() || "/_+-".contains(c)))
+}
+
+/// Le serveur et cette machine ne sont pas au même fuseau : lesquels (« UTC », « UTC+1 »).
+pub fn zone_gap(server: [i32; 2], here: [i32; 2]) -> Option<(String, String)> {
+    let name = |m: i32| match (m, m.abs() / 60, m.abs() % 60) {
+        (0, ..) => "UTC".to_string(),
+        (_, h, 0) => format!("UTC{}{h}", if m < 0 { '-' } else { '+' }),
+        (_, h, min) => format!("UTC{}{h}:{min:02}", if m < 0 { '-' } else { '+' }),
+    };
+    // Celle des deux saisons qui les distingue, l'hiver de préférence.
+    let i = (0..2).find(|&i| server[i] != here[i])?;
+    Some((name(server[i]), name(here[i])))
+}
+
+#[cfg(test)]
+mod zone_tests {
+    use super::*;
+
+    #[test]
+    fn different_time_zones_are_told() {
+        let (paris, utc, london, delhi) = ([60, 120], [0, 0], [0, 60], [330, 330]);
+        let gap = |a, b| zone_gap(a, b).map(|(a, b)| format!("{a} / {b}"));
+        assert_eq!(gap(paris, paris), None);
+        assert_eq!(gap(utc, paris).as_deref(), Some("UTC / UTC+1"));
+        assert_eq!(gap(utc, london).as_deref(), Some("UTC / UTC+1"));
+        assert_eq!(gap([-300, -240], delhi).as_deref(), Some("UTC-5 / UTC+5:30"));
+        assert_eq!(zone_gap(local_zone(), local_zone()), None);
+        assert!(is_zone_name("Europe/Paris") && is_zone_name("UTC") && is_zone_name("America/Port-au-Prince"));
+        assert!(!is_zone_name("CET-1CEST,M3.5.0,M10.5.0/3") && !is_zone_name("/etc/localtime") && !is_zone_name(":Europe/Paris") && !is_zone_name(""));
+        // Un serveur plus ancien ne dit rien de son fuseau.
+        assert_eq!(serde_json::from_str::<ServerInfo>(r#"{"version":"0.1.0","protocol":1,"host":"x"}"#).unwrap().zone, None);
+    }
 }
 
 /// Types des messages binaires (premier octet).

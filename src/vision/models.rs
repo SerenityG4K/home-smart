@@ -8,6 +8,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Un modèle du catalogue.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,7 +22,8 @@ pub struct ModelSpec {
     pub sha256: &'static str,
     /// Taille du fichier téléchargé, en octets.
     pub size: u64,
-    /// Modèle livré dans une archive .zip : nom du fichier à en extraire, et sa taille.
+    /// Livré dans une archive (.zip ou .tgz) : nom du fichier à en extraire, et sa taille (0 : pas
+    /// connue d'avance ; l'archive entière est vérifiée de toute façon).
     pub member: Option<(&'static str, u64)>,
     pub license: &'static str,
     /// Page d'origine (crédits).
@@ -181,6 +183,67 @@ pub const SOUNDS: [ModelSpec; 2] = [CED_MINI, CED_LABELS];
 /// Ce qu'il faut pour transcrire la parole.
 pub const SPEECH: [ModelSpec; 4] = [SILERO_VAD, WHISPER_ENCODER, WHISPER_DECODER, WHISPER_TOKENIZER];
 
+// ---- Bibliothèque de calcul --------------------------------------------------------------------
+
+/// Bibliothèque ONNX Runtime déjà sur la machine (autre processeur, machine sans Internet).
+pub const RUNTIME_VAR: &str = "HOMESMART_ONNXRUNTIME";
+
+const fn microsoft(url: &'static str, sha256: &'static str, size: u64) -> ModelSpec {
+    ModelSpec {
+        id: "libonnxruntime-1.31.0.so",
+        role: "Moteur de calcul",
+        url,
+        sha256,
+        size,
+        member: Some(("libonnxruntime.so.1.31.0", 0)),
+        license: "MIT",
+        source: "https://github.com/microsoft/onnxruntime",
+    }
+}
+
+const RUNTIME_X64: ModelSpec = microsoft(
+    "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-x64-1.31.0.tgz",
+    "cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57",
+    11_408_003,
+);
+const RUNTIME_ARM64: ModelSpec = microsoft(
+    "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-linux-aarch64-1.31.0.tgz",
+    "c5b8b3cca31f3d643a3b313b8f42e2d0f16a4fcefd02cda343d97bd5306afaab",
+    10_331_104,
+);
+
+fn runtime_for(os: &str, arch: &str) -> Option<ModelSpec> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some(RUNTIME_X64),
+        ("linux", "aarch64") => Some(RUNTIME_ARM64),
+        _ => None,
+    }
+}
+
+/// Bibliothèque de calcul à télécharger : celle de Microsoft, qui choisit ses calculs selon le
+/// processeur (AVX2 ou non). Rien sous Windows, où elle est dans le programme, ni si
+/// `HOMESMART_ONNXRUNTIME` en désigne une.
+pub fn runtime() -> Option<ModelSpec> {
+    if std::env::var_os(RUNTIME_VAR).is_some_and(|p| !p.is_empty()) {
+        return None;
+    }
+    runtime_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Fichier de la bibliothèque de calcul, téléchargé s'il manque. Bloquant.
+pub fn runtime_library() -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os(RUNTIME_VAR).filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(p));
+    }
+    let spec = runtime().ok_or_else(|| anyhow!("pas de version toute faite d'ONNX Runtime pour {} {} : installe-la, puis donne son fichier dans {RUNTIME_VAR}", std::env::consts::OS, std::env::consts::ARCH))?;
+    ensure(&spec, &|_, _| {})
+}
+
+/// Ce qui manque pour se servir de `list` : la bibliothèque de calcul d'abord, puis les modèles.
+pub fn missing(list: &[ModelSpec]) -> Vec<ModelSpec> {
+    runtime().into_iter().chain(list.iter().copied()).filter(|m| !m.is_installed()).collect()
+}
+
 /// Dossier des modèles : `HOMESMART_MODELS`, sinon le dossier de données de l'utilisateur
 /// (`%LOCALAPPDATA%\HomeSmart\models` sous Windows, `~/.local/share/homesmart/models` sous Linux).
 pub fn models_dir() -> PathBuf {
@@ -215,7 +278,8 @@ impl ModelSpec {
 
     /// Présent sur le disque avec la bonne taille (l'empreinte a été vérifiée au téléchargement).
     pub fn is_installed(&self) -> bool {
-        std::fs::metadata(self.path()).is_ok_and(|m| m.len() == self.installed_size())
+        let size = self.installed_size();
+        std::fs::metadata(self.path()).is_ok_and(|m| m.len() == size || (size == 0 && m.len() > 0))
     }
 }
 
@@ -271,7 +335,7 @@ pub fn install_from(mut reader: impl Read, spec: &ModelSpec, dest: &Path, progre
         None => std::fs::rename(&part, dest).with_context(|| format!("installation de {}", dest.display()))?,
         Some((name, size)) => {
             // Archive vérifiée : on n'en garde que le modèle.
-            let r = extract_member(&part, name, size, dest);
+            let r = if spec.url.ends_with(".tgz") { extract_tar_member(&part, name, dest) } else { extract_member(&part, name, size, dest) };
             let _ = std::fs::remove_file(&part);
             r?;
         }
@@ -299,9 +363,54 @@ fn extract_member(zip_path: &Path, name: &str, size: u64, dest: &Path) -> Result
     Ok(())
 }
 
+/// Extrait le fichier `name` d'une archive .tgz vers `dest`, par le `tar` du système : où qu'il soit
+/// dans l'archive, mais un vrai fichier (les bibliothèques y sont aussi sous forme de liens).
+fn extract_tar_member(archive: &Path, name: &str, dest: &Path) -> Result<()> {
+    let dir = dest.with_extension("extract");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).with_context(|| format!("création de {}", dir.display()))?;
+    let r = (|| {
+        // Chemins relatifs : le `tar` de Git pour Windows prend « C: » pour le nom d'une machine.
+        let parent = archive.parent().context("dossier de l'archive")?;
+        let st = std::process::Command::new("tar")
+            .current_dir(parent)
+            .arg("-xzf")
+            .arg(archive.file_name().context("nom de l'archive")?)
+            .arg("-C")
+            .arg(dir.file_name().context("dossier d'extraction")?)
+            .arg("--no-same-owner")
+            .status()
+            .context("tar introuvable")?;
+        if !st.success() {
+            bail!("extraction de {} impossible (tar)", archive.display());
+        }
+        let mut todo = vec![dir.clone()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d)? {
+                let e = e?;
+                let kind = e.file_type()?;
+                if kind.is_dir() {
+                    todo.push(e.path());
+                } else if kind.is_file() && e.file_name() == name {
+                    return std::fs::rename(e.path(), dest).with_context(|| format!("installation de {}", dest.display()));
+                }
+            }
+        }
+        bail!("« {name} » absent de l'archive")
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    r
+}
+
 /// Télécharge et vérifie un modèle s'il n'est pas déjà là. Bloquant.
 pub fn ensure(spec: &ModelSpec, progress: &dyn Fn(u64, u64)) -> Result<PathBuf> {
     let dest = spec.path();
+    if spec.is_installed() {
+        return Ok(dest);
+    }
+    // Un à la fois : l'installation demandée et une caméra qui démarre peuvent vouloir le même.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
     if spec.is_installed() {
         return Ok(dest);
     }
@@ -352,5 +461,38 @@ mod tests {
         assert_eq!(std::fs::read(&dest3).unwrap(), data);
         assert!(!dest3.with_extension("onnx.part").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn library_comes_out_of_its_archive() {
+        let dir = std::env::temp_dir().join(format!("homesmart-runtime-{}", std::process::id()));
+        let lib = dir.join("onnxruntime-linux-x64-1.31.0").join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("libonnxruntime_providers_shared.so"), b"autre").unwrap();
+        std::fs::write(lib.join("libonnxruntime.so.1.31.0"), b"la bonne").unwrap();
+        let st = std::process::Command::new("tar").current_dir(&dir).args(["-czf", "paquet.tgz", "onnxruntime-linux-x64-1.31.0"]).status().unwrap();
+        assert!(st.success());
+        let bytes = std::fs::read(dir.join("paquet.tgz")).unwrap();
+        let sha: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let spec = ModelSpec { sha256: Box::leak(sha.into_boxed_str()), size: bytes.len() as u64, ..RUNTIME_X64 };
+        let dest = dir.join(spec.id);
+        install_from(&bytes[..], &spec, &dest, &|_, _| {}).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"la bonne");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.contains("part") || n.contains("extract")).collect();
+        assert!(left.is_empty(), "{left:?}");
+        // Une archive sans elle : rien d'installé.
+        let none = ModelSpec { member: Some(("libautre.so", 0)), ..spec };
+        let dest2 = dir.join("rien.so");
+        assert!(install_from(&bytes[..], &none, &dest2, &|_, _| {}).is_err() && !dest2.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn library_only_where_the_program_lacks_it() {
+        assert!(runtime_for("windows", "x86_64").is_none() && runtime_for("linux", "riscv64").is_none());
+        for arch in ["x86_64", "aarch64"] {
+            let r = runtime_for("linux", arch).unwrap();
+            assert!(r.url.ends_with(".tgz") && r.sha256.len() == 64 && r.path().file_name().unwrap() == r.id);
+        }
     }
 }

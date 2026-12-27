@@ -128,7 +128,7 @@ fn list_models(install: bool) -> Result<()> {
         println!("  {:<28} {:<32} {:>6.1} Mo  {:<10} {state}", m.id, m.role, m.size as f64 / 1e6, m.license);
     }
     if install {
-        for m in all.iter().filter(|m| !m.is_installed()) {
+        for m in &models::missing(&all) {
             println!("Téléchargement de {} depuis {}", m.id, m.url);
             models::ensure(m, &|_, _| {})?;
             println!("  vérifié (SHA-256) et installé");

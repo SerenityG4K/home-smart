@@ -53,10 +53,11 @@ pub enum ProblemKind {
     ListenStopped,
     VacuumError,
     CameraTampered,
+    RecordStopped,
 }
 
 impl ProblemKind {
-    pub const ALL: [ProblemKind; 14] = [
+    pub const ALL: [ProblemKind; 15] = [
         ProblemKind::UnexpectedOff,
         ProblemKind::UnexpectedOn,
         ProblemKind::Offline,
@@ -71,6 +72,7 @@ impl ProblemKind {
         ProblemKind::ListenStopped,
         ProblemKind::VacuumError,
         ProblemKind::CameraTampered,
+        ProblemKind::RecordStopped,
     ];
 
     /// Nom court dans les clés du journal.
@@ -90,6 +92,7 @@ impl ProblemKind {
             ProblemKind::ListenStopped => "ecoute",
             ProblemKind::VacuumError => "aspirateur",
             ProblemKind::CameraTampered => "sabotage",
+            ProblemKind::RecordStopped => "enregistrement",
         }
     }
 
@@ -113,6 +116,7 @@ impl ProblemKind {
             ProblemKind::ListenStopped => "Écoute arrêtée",
             ProblemKind::VacuumError => "Aspirateur en difficulté",
             ProblemKind::CameraTampered => "Sabotage d'une caméra",
+            ProblemKind::RecordStopped => "Enregistrement vidéo arrêté",
         }
     }
 
@@ -571,6 +575,11 @@ pub fn camera_offline(host: &str, port: u16, for_: Duration) -> (Level, String) 
 pub fn stream_lost(error: &str, for_: Duration, waiting_retry: bool) -> (Level, String) {
     let wait = if waiting_retry { " — HomeSmart attend « Réessayer » dans les réglages de la caméra" } else { "" };
     (Level::Warning, format!("pas d'image depuis {} : {error}{wait}", secs(for_)))
+}
+
+/// Une caméra qui doit être enregistrée ne l'est plus.
+pub fn record_stopped(error: &str, for_: Duration) -> (Level, String) {
+    (Level::Warning, format!("plus rien n'est enregistré depuis {} : {error}", secs(for_)))
 }
 
 /// L'analyse d'une caméra est en erreur ; `watching` : ce qu'elle surveillait (chutes…).

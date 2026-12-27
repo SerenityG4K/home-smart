@@ -80,13 +80,17 @@ SECRET = re.compile(
 # Mot de passe écrit dans une adresse : « rtsp://moi:secret@192.168.1.20/ », « …/image.cgi?user=moi&pwd=secret ».
 IN_URL = re.compile(r"(://[^/@\s:]*:)[^/\s]+(?=@)|([?&][^=&\s]*(?:pass|pwd|psw|token|secret|key|auth)[^=&\s]*=)[^&\s]+", re.I)
 # Ce qui dit où part un secret, et comment ; un champ de texte libre en fait partie, sauf ces noms.
-WHERE = re.compile(r"host|ur[il]|addr|server|broker|endpoint|gateway|proxy|(?<![a-z])(ip|port)(?![a-z])|transport|ssl|tls|cert|verif(?!ication)|secure|protocol|scheme", re.I)
+WHERE = re.compile(r"host|ur[il](?![fnt])|addr|server|broker|endpoint|gateway|proxy|(?<![a-z])(ip|port)(?![a-z])|transport|ssl|tls|cert|verif(?!ication)|secure|protocol|scheme|^device$|resource", re.I)
+# Une réponse qui ressemble à une adresse, quel que soit le nom de son champ.
+ADDRESS = re.compile(r"://|(?<![\d.])\d{1,3}(\.\d{1,3}){3}(?![\d.])|[0-9a-f]*::[0-9a-f]|([0-9a-f]{1,4}:){7}[0-9a-f]|^\s*[\w-]+(\.[\w-]+)*\.[a-z]{2,}(:\d+)?\s*$", re.I)
 HARMLESS = {"name", "title", "label", "description", "language", "prompt", "device_name", "friendly_name"}
 # Déjà pris en charge par HomeSmart sans ce module.
 NATIVE = {"tuya": "Smart Life et Tuya", "freebox": "Freebox", "zha": "Zigbee", "zwave_js": "Z-Wave", "matter": "Matter", "mqtt": "MQTT"}
 # Montré à la place d'un secret déjà enregistré ; renvoyé tel quel, il veut dire « inchangé ».
 MASK = "••••••••"
 RETYPE = "L'adresse ou le compte a changé : retape ce champ, l'ancien secret n'est pas envoyé ailleurs."
+RESTART = "L'adresse a changé, mais le secret enregistré n'a pas été retapé : ferme ce formulaire, rouvre-le, et retape-le à l'étape où il est demandé."
+REMAKE = "L'adresse a changé, et le secret enregistré ne peut pas être retapé ici : retire cette intégration, puis ajoute-la avec la nouvelle adresse."
 UNMASK = "Remplace les points par les vrais secrets : en modifiant ce champ, il faut les retaper."
 
 
@@ -105,6 +109,35 @@ def holds(v, secret):
     """`secret` est-il dans `v` ?"""
     inside = v.values() if hasattr(v, "values") else v if isinstance(v, (list, tuple)) else ()
     return v == secret or any(holds(x, secret) for x in inside)
+
+
+def secrets(v, path=(), secret=False):
+    """Les secrets rangés dans `v`, même au fond d'un objet, avec les noms qui y mènent. Pas ceux écrits
+    dans une adresse : ils ne partent que vers elle."""
+    if hasattr(v, "items"):
+        for k, x in v.items():
+            yield from secrets(x, (*path, str(k)), secret or bool(SECRET.search(str(k))))
+    elif isinstance(v, (list, tuple)):
+        for x in v:
+            yield from secrets(x, path, secret)
+    elif secret and not isinstance(v, bool) and not empty(v):
+        yield path, v
+
+
+def empty(v):
+    """Rien, ou autant dire rien : une intégration le remplace souvent par ce qu'elle a enregistré."""
+    return v is None or (not v.strip() if isinstance(v, str) else isinstance(v, (dict, list, tuple)) and not v)
+
+
+def places(entry):
+    """Où cette intégration envoie ses secrets."""
+    return {k: v for d in (entry.data, entry.options) for k, v in d.items() if WHERE.search(k)} if entry else {}
+
+
+def heard(**more):
+    """Ce qu'un formulaire a appris jusqu'ici. `moved` : une réponse a pu changer la destination ;
+    `away` : elle l'a changée à coup sûr ; `kept` : secrets non retapés ; `given` : champs remplis."""
+    return {"moved": False, "away": False, "typed": [], "steps": {}, "places": {}, "now": {}, "kept": [], "given": set(), "errors": {}, **more}
 
 
 def humanize(key):
@@ -473,7 +506,7 @@ class Host:
         self.init = init
         self.hass = None
         self.flows = {}  # identifiant du formulaire → (gestionnaire, domaine, catégorie, champs, résultat)
-        self.said = {}  # identifiant du formulaire → (destination changée ?, secrets tapés)
+        self.said = {}  # identifiant du formulaire → ce qu'il a appris (`heard`)
         self.found = {}  # appareils vus sur le réseau, pas encore ajoutés
         self.sent = {}  # dernière version envoyée de chaque appareil
         self.dirty = set()
@@ -573,6 +606,11 @@ class Host:
             if not await async_setup_component(hass, base, {}):
                 raise RuntimeError(f"le composant {base} n'a pas démarré")
         await self.patch_http()
+        if self.init.get("trial"):
+            # Comme pour une intégration qui en a besoin : la page web ne doit pas s'ouvrir au démarrage.
+            self.web_before = await self.web_open()
+            if not await async_setup_component(hass, "http", {}):
+                raise RuntimeError("le composant http n'a pas démarré")
         if self.init.get("discovery", True):
             await self.start_discovery(async_setup_component)
 
@@ -1077,16 +1115,16 @@ class Host:
                 return await self.flow_view(kind, domain, last, sub)
         given = m.get("input")
         if given is not None and last["type"].value != "menu":
-            moved, typed = self.said.get(flow_id, (False, []))
-            seen = {"moved": moved, "typed": list(typed), "kept": [], "errors": {}}
+            said = self.said.get(flow_id) or heard()
+            entry = self.entry_behind(flow_id, kind)
+            seen = heard(**{k: said[k] for k in ("moved", "away", "places")}, typed=list(said["typed"]), now={**entry.data, **entry.options} if entry else {})
             given = self.answers(fields, given, seen)
-            # Un secret enregistré ne vaut que là où il servait : sinon, changer l'adresse suffirait à
-            # l'envoyer ailleurs, sans jamais l'avoir connu.
-            if seen["moved"]:
-                seen["errors"].update({k: RETYPE for k, v in seen["kept"] if str(v) not in seen["typed"] and self.stored(flow_id, kind, v)})
-            if seen["errors"]:
-                return await self.flow_view(kind, domain, {**last, "errors": seen["errors"]}, sub)
-            self.said[flow_id] = (seen["moved"], seen["typed"])
+            seen["steps"] = {**said["steps"], last.get("step_id"): {"kept": seen["kept"], "given": seen["given"], "asked": self.asked(fields)}}
+            strays = self.strays(flow_id, kind, entry, seen, last.get("step_id"))
+            if strays or seen["errors"]:
+                view = await self.flow_view(kind, domain, {**last, "errors": {**seen["errors"], **strays}}, sub)
+                return {**view, "refused": bool(strays)}
+            self.said[flow_id] = seen
         try:
             result = await self.manager(kind).async_configure(flow_id, given)
         except InvalidData as e:
@@ -1101,6 +1139,36 @@ class Host:
         self.said.pop(flow_id, None)
         return self.flows.pop(flow_id, None)
 
+    def entry_behind(self, flow_id, kind):
+        """L'intégration déjà ajoutée que ce formulaire modifie."""
+        flow = next((f for f in self.manager(kind).async_progress() if f["flow_id"] == flow_id), None)
+        who = flow and (flow["context"].get("entry_id") if kind == "config" else flow["handler"])
+        return self.hass.config_entries.async_get_entry(who[0] if isinstance(who, tuple) else who) if who else None
+
+    def asked(self, fields):
+        """Les champs où l'on peut taper une réponse, sections comprises."""
+        return set().union(*(self.asked(f["fields"]) if f["kind"] == "section" else {f["key"]} for f in fields if f["kind"] not in ("constant", "qr", "unsupported")))
+
+    def strays(self, flow_id, kind, entry, seen, step):
+        """Un secret enregistré ne vaut que là où il servait : sinon, changer l'adresse suffirait à
+        l'envoyer ailleurs, sans jamais l'avoir connu. Ceux qui partiraient ainsi, et quoi en dire."""
+        steps, here = seen["steps"], seen["steps"][step]["asked"]
+        unknown = lambda v: str(v) not in seen["typed"]  # noqa: E731
+        # Un autre formulaire a pu changer l'adresse pendant que celui-ci restait ouvert.
+        shifted = entry is not None and places(entry) != seen["places"]
+        left = {k for name, s in steps.items() if shifted or seen["moved" if name == step else "away"]
+                for k, v in s["kept"] if unknown(v) and self.stored(flow_id, kind, v)}
+        # L'intégration complète souvent les réponses par ce qu'elle a enregistré : un champ laissé vide,
+        # ou un secret que le formulaire ne montre pas, partirait donc aussi.
+        if entry is not None and seen["away"]:
+            given = set().union(*(s["given"] for s in steps.values()))
+            for d in (entry.data, entry.options, *(s.data for s in entry.subentries.values())):
+                left |= {next((k for k in path if k in here), path[-1]) for path, v in secrets(d) if unknown(v) and not given & set(path)}
+        errors = {k: RETYPE for k in left & here}
+        if left - here:
+            errors["base"] = RESTART if left - here <= set().union(*(s["asked"] for s in steps.values())) else REMAKE
+        return errors
+
     def stored(self, flow_id, kind, secret):
         """Ce secret vient-il d'une intégration déjà ajoutée, et non d'une valeur proposée d'office ?"""
         if kind != "config" or self.source_of(flow_id) in ("reconfigure", "reauth"):
@@ -1109,10 +1177,12 @@ class Host:
         return any(holds(d, secret) for e in entries for d in (e.data, e.options, *(s.data for s in e.subentries.values())))
 
     async def cmd_flow_abort(self, m):
-        kind, _, _, _, _ = self.over(m["flow"]) or ("config", None, None, None, {})
+        kind, _, _, _, _ = self.flows.pop(m["flow"], None) or ("config", None, None, None, {})
         # Un appareil trouvé ou une reconnexion restent proposés : seul un formulaire ouvert ici se ferme.
+        # Rouverts, ils reprennent où ils en étaient : ce qu'ils ont appris (`said`) reste donc aussi.
         try:
             if kind != "config" or self.source_of(m["flow"]) in ("user", "reconfigure", None):
+                self.over(m["flow"])
                 self.manager(kind).async_abort(m["flow"])
         except Exception:
             pass
@@ -1187,6 +1257,8 @@ class Host:
         elif t == "external":
             view["url"] = r.get("url")
         self.flows[r["flow_id"]] = (kind, domain, sub, fields, r)
+        if r["flow_id"] not in self.said:
+            self.said[r["flow_id"]] = heard(places=places(self.entry_behind(r["flow_id"], kind)))
         return view
 
     def field(self, f, texts, base, domain, ph=None, section=None):
@@ -1321,7 +1393,7 @@ class Host:
 
     def answers(self, fields, given, seen):
         """Réponses du client, converties comme l'intégration les attend ; les champs vides sont omis.
-        `seen` relève les destinations changées, et les secrets tapés ou laissés tels quels."""
+        `seen` (voir `heard`) relève les destinations changées, et les secrets tapés ou non."""
         out = {}
         for f in fields:
             k, kind = f["key"], f["kind"]
@@ -1331,6 +1403,8 @@ class Host:
             if kind == "constant":
                 if k in given or f["required"]:
                     out[k] = f.get("was", f.get("value"))
+                    if "was" in f:
+                        seen["kept"].append((k, f["was"]))
                 continue
             if kind in ("qr", "unsupported"):
                 continue
@@ -1343,10 +1417,15 @@ class Host:
                 seen["errors"][k] = UNMASK
                 continue
             v = self.convert(f, v)
-            if v is not None and (f.get("secret") or hide(v, bool(SECRET.search(k))) != v):
-                seen["typed"].append(str(v))
-            if not f.get("secret") and self.leads(f, v):
+            if not empty(v):
+                seen["given"].add(k)
+                if f.get("secret") or hide(v, bool(SECRET.search(k))) != v:
+                    seen["typed"].append(str(v))
+            elif "was" in f:
+                seen["kept"].append((k, f["was"]))
+            if not f.get("secret") and self.leads(f, v) and (empty(v) or seen["now"].get(k) != v):
                 seen["moved"] = True
+                seen["away"] |= bool(WHERE.search(k) or ADDRESS.search(f"{v}") or ADDRESS.search(f"{f.get('value')}"))
             if v is not None:
                 out[k] = v
         return out
@@ -1506,7 +1585,7 @@ class Host:
         action = next((a for a in await self.actions(m) if a["service"] == m["service"]), None)
         if action is None:
             raise ValueError("cette action n'existe plus")
-        seen = {"moved": False, "typed": [], "kept": [], "errors": {}}
+        seen = heard()
         data = self.answers(action["fields"], m.get("data") or {}, seen)
         if seen["errors"]:
             raise ValueError(next(iter(seen["errors"].values())))
@@ -1522,6 +1601,69 @@ class Host:
 
     async def cmd_status(self, _m):
         return await self.status()
+
+    # --- Essai d'une nouvelle version -------------------------------------------------------------
+
+    async def cmd_trial(self, m):
+        """Essai à vide, avant de confier quoi que ce soit à cette version. Avec une intégration : `None`
+        si elle se charge, sinon pourquoi. Sans : une erreur si cette version ne convient pas."""
+        return await (self.try_domain(m["domain"]) if m.get("domain") else self.try_core())
+
+    async def try_core(self):
+        from homeassistant.helpers.storage import Store
+
+        # Un secret enregistré doit partir au serveur, et ne laisser aucune trace ici.
+        key, witness = "homesmart.trial", "temoin-de-l-essai"
+        store = Store(self.hass, 1, key)
+        await store.async_save({"password": witness})
+        if witness not in (STORE.get(key) or "") or (await Store(self.hass, 1, key).async_load() or {}).get("password") != witness:
+            raise ValueError("elle n'enregistre plus ses données comme HomeSmart l'attend : elles ne seraient pas chiffrées")
+
+        def written():
+            for root, _dirs, files in os.walk(self.init["conf"]):
+                for name in files:
+                    with open(os.path.join(root, name), "rb") as f:
+                        if witness.encode() in f.read():
+                            return True
+            return False
+
+        if await self.hass.async_add_executor_job(written):
+            raise ValueError("elle écrit des mots de passe en clair sur le disque")
+        await store.async_remove()
+        if key in STORE:
+            raise ValueError("elle n'efface plus ses données comme HomeSmart l'attend")
+        # Sa page web ne doit écouter nulle part (si un autre programme occupait déjà le port, on n'en sait rien).
+        await self.hass.async_block_till_done()
+        if not self.web_before and await self.web_open():
+            raise ValueError("elle ouvre sa page web sur le réseau")
+        if len(await self.cmd_catalog({})) < 100:
+            raise ValueError("son catalogue d'intégrations est illisible")
+
+    async def web_open(self):
+        """Quelqu'un répond-il sur le port de la page web de Home Assistant ?"""
+        try:
+            _reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", 8123), 2)
+        except (OSError, asyncio.TimeoutError):
+            return False
+        writer.close()
+        return True
+
+    async def try_domain(self, domain):
+        from homeassistant import loader
+        from homeassistant.requirements import RequirementsNotFound, async_get_integration_with_requirements
+
+        try:
+            it = await async_get_integration_with_requirements(self.hass, domain)
+            await it.async_get_component()
+            await it.async_get_platforms(it.platforms_exists([*KINDS, "config_flow"]))
+        except loader.IntegrationNotFound as e:
+            return "Home Assistant ne la propose plus" if e.domain == domain else f"il lui manque « {e.domain} »"
+        except RequirementsNotFound as e:
+            return await self.error_text(e)
+        except Exception as e:
+            LOG.exception("essai de %s", domain)
+            return plain(f"elle ne se charge pas ({type(e).__name__} : {e})")[:300]
+        return None
 
     # --- Messages du serveur ---------------------------------------------------------------------------
 

@@ -271,7 +271,7 @@ impl Hub {
 
     pub fn vision_status(&self) -> VisionStatus {
         let pm = self.config.lock().unwrap().vision.person_model;
-        let missing: u64 = models::vision_models(pm).iter().filter(|m| !m.is_installed()).map(|m| m.size).sum();
+        let missing: u64 = models::missing(&models::vision_models(pm)).iter().map(|m| m.size).sum();
         VisionStatus {
             models_ready: models_ready(true, pm),
             person_model: pm,
@@ -495,7 +495,7 @@ impl Hub {
             }
             v.install = ModelInstall { running: true, step: "Préparation…".into(), error: None };
         }
-        let missing: Vec<models::ModelSpec> = list.iter().filter(|m| !m.is_installed()).copied().collect();
+        let missing = models::missing(&list);
         let mb: f64 = missing.iter().map(|m| m.size as f64 / 1e6).sum();
         self.log(Level::Info, source, "", format!("Installation des modèles {what} ({:.0} Mo, sources officielles, empreintes vérifiées)", mb));
         self.emit(Event::Cameras);
@@ -659,6 +659,7 @@ impl Hub {
 
     /// Événement d'analyse → journal. `photo` : nom de la photo prise à cet instant, s'il y en a une.
     fn vision_event(&self, camera: &str, e: &VisionEvent, names: &mut HashMap<u32, String>, photo: Option<&str>) {
+        self.record_event(camera);
         let who = |track: u32| names.get(&track).cloned().unwrap_or_else(|| "une personne".to_string());
         let (level, key, msg) = match e {
             VisionEvent::Violence(v) => {

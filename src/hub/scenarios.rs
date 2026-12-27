@@ -143,6 +143,7 @@ impl Hub {
 
     /// Un événement de l'analyse (arrivée, chute, appel à l'aide, son) : scénarios concernés.
     pub(super) fn scene_trigger(self: &Arc<Self>, camera: &str, trigger: Trigger) {
+        self.record_event(camera);
         let now_local = Local::now().time();
         let due: Vec<Scenario> = {
             let list = self.config.lock().unwrap().scenarios.clone();

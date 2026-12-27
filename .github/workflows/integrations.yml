@@ -1,13 +1,13 @@
 # Module des intégrations Home Assistant : installé pour de vrai sous Linux (x86-64 et ARM), puis
 # essayé de l'ajout au retrait avec une fausse lampe. Seulement quand ce module change : il
-# télécharge Python et Home Assistant (environ 300 Mo).
+# télécharge Python et Home Assistant (trois fois environ 300 Mo avec la mise à jour).
 name: Intégrations Home Assistant
 
 on:
   push:
-    paths: ['src/ha/**', 'src/hub/ha.rs', '.github/workflows/integrations.yml']
+    paths: ['src/ha/**', 'src/hub/ha.rs', 'src/hub/ha/**', 'deploy/linux/homesmart.service', '.github/workflows/integrations.yml']
   pull_request:
-    paths: ['src/ha/**', 'src/hub/ha.rs', '.github/workflows/integrations.yml']
+    paths: ['src/ha/**', 'src/hub/ha.rs', 'src/hub/ha/**', 'deploy/linux/homesmart.service', '.github/workflows/integrations.yml']
   workflow_dispatch:
 
 permissions:
@@ -40,3 +40,20 @@ jobs:
         run: |
           cargo test --no-default-features --features server --lib real_install -- --ignored --nocapture
           cargo test --no-default-features --features server --lib real_module -- --ignored --nocapture
+      # Le service installé n'a presque aucun droit : le module doit marcher là aussi. Mêmes réglages que
+      # l'unité, sauf ProtectHome (le programme d'essai est dans /home sur cette machine).
+      - name: Le même essai, sous les protections du service
+        env:
+          HOMESMART_INTEGRATIONS: ${{ runner.temp }}/homeassistant
+        run: |
+          exe="$(cargo test --no-default-features --features server --lib --no-run --message-format=json | jq -r 'select(.profile.test == true and .executable != null) | .executable' | tail -1)"
+          props=()
+          while IFS= read -r line; do props+=(-p "$line"); done < <(sed -n '/^NoNewPrivileges=/,/^LimitNOFILE=/p' deploy/linux/homesmart.service | grep -E '^[A-Za-z]+=' | grep -v '^ProtectHome=')
+          [ "${#props[@]}" -gt 40 ]
+          sudo systemd-run --wait --pipe --collect --uid="$(id -u)" --gid="$(id -g)" --working-directory="$PWD" \
+            "${props[@]}" -p UMask=0077 -p ReadWritePaths="$RUNNER_TEMP" -E HOME="$HOME" -E HOMESMART_INTEGRATIONS="$HOMESMART_INTEGRATIONS" \
+            "$exe" real_module --ignored --nocapture --test-threads 1
+      - name: Mise à jour depuis une version plus ancienne, puis retour
+        env:
+          HOMESMART_INTEGRATIONS: ${{ runner.temp }}/homeassistant-maj
+        run: cargo test --no-default-features --features server --lib real_update -- --ignored --nocapture

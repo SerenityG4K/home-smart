@@ -13,7 +13,7 @@ use eframe::egui::{
 use homesmart::camera::discover::Found;
 use homesmart::camera::{Brand, CameraConfig, Frame, Quality};
 use homesmart::camera::onvif::{ImagingOptions, ImagingSettings};
-use homesmart::hub::{CameraPatch, CameraView, EncoderConfig, EncoderOptions, Source, TestReport};
+use homesmart::hub::{CameraPatch, CameraView, EncoderConfig, EncoderOptions, RecordState, Source, TestReport};
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::path::PathBuf;
@@ -23,10 +23,13 @@ use tokio::sync::mpsc;
 
 mod agent_ui;
 mod protect_ui;
+mod record_ui;
 mod recordings;
 mod vision_ui;
 mod zones_ui;
 pub(super) mod zoom;
+
+pub(super) use recordings::Origin;
 
 /// En dessous de cette largeur, les commandes d'une caméra passent sous la vidéo.
 const STACK_WIDTH: f32 = 820.0;
@@ -108,7 +111,7 @@ pub(super) struct CamUi {
     /// « Qualité vidéo » / « Image » ouvertes d'office (captures d'écran).
     pub open_quality: bool,
     pub open_image: bool,
-    /// Vue « Enregistrements » (carte SD) au lieu du direct.
+    /// Vue « Enregistrements » au lieu du direct.
     pub rec_mode: bool,
     /// Défilement jusqu'aux scénarios (captures d'écran).
     pub open_scenarios: bool,
@@ -121,12 +124,14 @@ pub(super) struct CamUi {
     ptz: HashMap<String, mpsc::UnboundedSender<PtzCmd>>,
     last_capture: Arc<Mutex<Option<PathBuf>>>,
     confirm_delete: bool,
-    /// Relecture des enregistrements de la carte SD (lecture seule).
+    /// Relecture des enregistrements (disque de HomeSmart, ou carte SD en lecture seule).
     pub rec: recordings::RecUi,
     /// Vision par IA (réglages, enregistrement des visages).
     pub vision: vision_ui::VisionUi,
     /// Sabotage et réglages Tapo (alarme, suivi, carte SD).
     pub protect: protect_ui::ProtectUi,
+    /// Enregistrement sur le disque de HomeSmart.
+    pub record: record_ui::RecordUi,
     /// Zones de la vision IA (liste, dessin sur la vidéo).
     pub zones: zones_ui::ZonesUi,
     /// Mesure de l'orientation (HOMESMART_PTZ_LOG = fichier) : commandes envoyées, horodatées.
@@ -638,6 +643,7 @@ impl App {
                 p.galley(pos2(rect.right() - 14.0 - g.size().x, y - 8.0 - g.size().y / 2.0), g, ink);
             }
         }
+        rec_badge(&p, rect, c);
         if hovered {
             p.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(2.0, theme::alpha(theme::accent(), 0.8)), StrokeKind::Inside);
         }
@@ -901,7 +907,7 @@ impl App {
         if let Some(rec) = mode.filter(|m| *m != self.cams.rec_mode) {
             self.cams.rec_mode = rec;
             if rec {
-                // Le direct (et son micro) s'arrête : la caméra garde ses connexions pour la carte SD.
+                // Le direct (et son micro) s'arrête : la caméra garde ses connexions pour la relecture.
                 self.stop_audio(Source::User);
             } else {
                 let _ = self.hub.camera_stop_playback(&c.id, Source::User);
@@ -1208,6 +1214,7 @@ impl App {
         widgets::section_title(ui, "Son", None);
         self.enhance_toggle(ui);
         ui.add_space(12.0);
+        self.record_section(ui, c);
         // Mouvement (sans IA), détection de sabotage (toutes les caméras) et réglages Tapo.
         self.motion_section(ui, c);
         self.protect_section(ui, c);
@@ -2198,6 +2205,21 @@ impl App {
             self.cams.add = Some(f);
         }
     }
+}
+
+/// « REC » en haut à droite de l'image pendant l'enregistrement ; « REC arrêté » s'il ne marche plus.
+fn rec_badge(p: &egui::Painter, rect: Rect, c: &CameraView) {
+    let (text, color) = match c.rec.state {
+        RecordState::Recording => ("REC", theme::crit()),
+        RecordState::Failing => ("REC arrêté", theme::warn()),
+        _ => return,
+    };
+    let g = p.layout_no_wrap(text.to_string(), theme::bold(11.5), Color32::WHITE);
+    let size = g.size() + vec2(26.0, 9.0);
+    let pill = Rect::from_min_size(pos2(rect.right() - 12.0 - size.x, rect.top() + 12.0), size);
+    p.rect_filled(pill, CornerRadius::same(11), Color32::from_black_alpha(150));
+    p.circle_filled(pill.left_center() + vec2(11.0, 0.0), 4.0, color);
+    p.galley(pill.left_top() + vec2(20.0, 4.5), g, Color32::WHITE);
 }
 
 /// Ouvre le dossier des captures (en sélectionnant la dernière, sous Windows).

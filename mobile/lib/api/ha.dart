@@ -210,9 +210,55 @@ class HaFound {
   final String integration;
 }
 
+/// Mise à jour du module : ce qui est proposé, en cours, ou qui n'a pas abouti.
+class HaUpdate {
+  const HaUpdate({this.version, this.page, this.refused = false, this.later, this.step, this.error, this.broken = const [], this.previous, this.since, this.checked});
+
+  /// Version plus récente, qu'on peut installer, et sa page de nouveautés.
+  final String? version;
+  final String? page;
+
+  /// Déjà essayée sur ce serveur, puis annulée.
+  final bool refused;
+
+  /// Plus récente encore, mais elle demande un HomeSmart plus récent.
+  final String? later;
+  final String? step;
+  final String? error;
+
+  /// Intégrations qui ne marcheraient plus avec elle : nom et raison.
+  final List<(String, String)> broken;
+
+  /// Version d'avant, à laquelle on peut revenir, et l'heure de ses données.
+  final String? previous;
+  final DateTime? since;
+  final DateTime? checked;
+
+  bool get running => step != null;
+
+  /// À proposer d'emblée : pas une version qui a déjà échoué ici.
+  bool get offered => version != null && !refused && !running;
+
+  factory HaUpdate.fromJson(Object? value) {
+    final j = _map(value);
+    return HaUpdate(
+      version: _strOr(j['version']),
+      page: _strOr(j['page']),
+      refused: _bool(j['refused']),
+      later: _strOr(j['later']),
+      step: _strOr(j['step']),
+      error: _strOr(j['error']),
+      broken: [for (final b in _maps(j['broken'])) (_str(b['name']), _str(b['why']))],
+      previous: _strOr(j['previous']),
+      since: DateTime.tryParse(_str(j['since']))?.toLocal(),
+      checked: DateTime.tryParse(_str(j['checked']))?.toLocal(),
+    );
+  }
+}
+
 /// État du module sur le serveur.
 class HaView {
-  const HaView({this.state = 'absent', this.step, this.error, this.version, this.entries = const [], this.found = const []});
+  const HaView({this.state = 'absent', this.step, this.error, this.version, this.entries = const [], this.found = const [], this.update = const HaUpdate()});
 
   /// absent | installing | starting | ready | failed
   final String state;
@@ -221,6 +267,7 @@ class HaView {
   final String? version;
   final List<HaEntry> entries;
   final List<HaFound> found;
+  final HaUpdate update;
 
   HaEntry? entry(String id) => entries.where((e) => e.id == id).firstOrNull;
 
@@ -233,6 +280,7 @@ class HaView {
       version: _strOr(j['version']),
       entries: [for (final e in _maps(j['entries'])) HaEntry.fromJson(e)],
       found: [for (final f in _maps(j['found'])) HaFound(key: _str(f['key']), name: _str(f['name']), host: _str(f['host']), integration: _str(f['integration']))],
+      update: HaUpdate.fromJson(j['update']),
     );
   }
 }

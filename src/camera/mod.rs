@@ -12,9 +12,12 @@ pub mod audio;
 pub mod discover;
 pub mod enhance;
 pub mod ffmpeg;
+pub mod footage;
 pub mod host_wifi;
+pub mod mp4;
 pub mod onvif;
 pub mod playback;
+pub mod record;
 pub mod sim;
 pub mod stream;
 mod xml;
@@ -246,6 +249,9 @@ pub struct CameraConfig {
     /// Détection et suivi du mouvement, sans IA (`vision::motion`).
     #[serde(default, skip_serializing_if = "MotionConfig::is_default")]
     pub motion: MotionConfig,
+    /// Enregistrement vidéo sur le disque de HomeSmart (`footage`).
+    #[serde(default, skip_serializing_if = "footage::RecordConfig::is_default")]
+    pub record: footage::RecordConfig,
 }
 
 /// Mouvement dans l'image, sans IA : détecté par HomeSmart sur le flux fluide.
@@ -371,6 +377,7 @@ impl CameraConfig {
             tapo: None,
             tamper: TamperConfig::default(),
             motion: MotionConfig::default(),
+            record: footage::RecordConfig::default(),
         }
     }
 

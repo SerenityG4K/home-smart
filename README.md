@@ -65,18 +65,20 @@ Apache), Let's Encrypt, fail2ban, moving your data from the PC, security model:
 
 ### Server (Linux)
 
-On the machine that stays on (Ubuntu 24.04, Debian 13, Raspberry Pi OS on Debian 13, Fedora 40,
-RHEL 10, Arch or newer; a PC or a 64-bit ARM board such as a Raspberry Pi 4 / 5; older systems:
-build it from the sources):
+On the machine that stays on (Ubuntu 22.04, Debian 12, Raspberry Pi OS on Debian 12, Fedora 36,
+RHEL 10, Arch or newer; any 64-bit PC, even an old Celeron, or a 64-bit ARM board such as a Raspberry
+Pi 4 / 5; older systems: build it from the sources):
 
 ```bash
 curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh | sudo sh
 ```
 
 The script downloads the server, checks its checksum, then asks its questions (home network only
-or Internet through nginx / Apache, FFmpeg, fail2ban…). At the end it prints the address of the
-administration page (`https://<server>:8130/admin`) and the certificate fingerprint: sign in with
-admin / admin, the page guides you (your password, two-factor authentication, Internet access).
+or Internet through nginx / Apache, FFmpeg, fail2ban, the house's time zone if the machine is in
+UTC…). At the end it checks that the server really answers (if not, it says why), then prints the
+address of the administration page (`https://<server>:8130/admin`) and the certificate fingerprint:
+sign in with admin / admin, the page guides you (your password, two-factor authentication, Internet
+access).
 
 **Updates**: administration page, **Serveur** (Server) section (« Installer », or « Installer la
 nuit » (install at night) to have them done on their own), or `sudo homesmart-admin update`. Every
@@ -97,6 +99,13 @@ On first start, give the server's address and compare the fingerprint shown with
 the installer. When a new version is out, a banner offers to install it: the client checks it
 (signature, checksum), replaces its programs, restarts the server of this PC if it has one, then
 starts again.
+
+### Android app
+
+On the phone (Android 7 or newer), open the same
+[releases](https://github.com/SerenityG4K/home-smart/releases/latest) page, download
+`homesmart-android.apk` and open it; Android asks once to allow this source. The app does not announce
+new versions: install the new file over the old one, the account stays.
 
 ### From the sources
 
@@ -144,7 +153,8 @@ KeePassXC with its Secret Service integration).
 ### Firewall
 
 - **Windows**: on first launch, allow HomeSmart on **private** networks (otherwise discovery sees nothing).
-- **Linux**: open inbound UDP ports **6666, 6667 and 7000** (device broadcasts).
+- **Linux**: open inbound UDP ports **6666, 6667 and 7000** (device broadcasts). The server's installer
+  offers to do it when ufw or firewalld is active ([details](docs/SERVER.md#firewall)).
 - Control goes through the devices' TCP port **6668** (outbound, nothing to open).
 - **Matter**: open inbound UDP port **5353** (mDNS announcements) and keep IPv6 enabled on the network.
 - **MQTT**, with HomeSmart's own server: open inbound TCP port **1883**.
@@ -431,8 +441,26 @@ on the spot (OpenH264); pan/tilt and preset positions go through ONVIF. No accou
   and backlight compensation **if the camera offers them over ONVIF**. The Ranger 2C only exposes
   the first four: its WDR cannot be adjusted locally.
 - **Snapshot**: PNG in `Images\HomeSmart` (« Dossier » (Folder) button to open it).
+- **Local recording** (« Régler » (Set up) in the camera's settings, or the empty « Enregistrements »
+  view): HomeSmart keeps the video itself, on its own disk, from any camera, without an SD card.
+  Off by default, camera by camera.
+  - **Continuously**, or **on events** only (AI vision, sound listening, tampering), with a few
+    seconds before (0 to 30) and after (5 to 300) the event. HD or light stream, with or without sound.
+  - **You choose the space**: one size in GB for all the cameras. When it is full, the oldest video is
+    erased first; the settings say how many days that lasts. Optionally, a maximum number of days.
+    HomeSmart always leaves 2 GB free on the disk, and never erases its history because another
+    program is filling it.
+  - The camera's stream is copied as is (H.264 or H.265, no re-encoding, hardly any CPU). Expect
+    10 to 40 GB a day per camera in continuous HD, about ten times less with the light stream.
+  - Files are plain `.mp4`, by camera and day, in `Vidéos\HomeSmart\Caméras` (server on Linux:
+    `/var/lib/homesmart/footage`), readable by any player; **they are not encrypted**. Another folder
+    or disk can be chosen. A power cut loses a few seconds at most. If the disk is missing, HomeSmart
+    says so and records nothing rather than filling the system's disk.
+  - Playback, sound, timeline and export: same view as the SD card, below (« Disque / Carte SD »
+    (Disk / SD card) switch when there are both), and in the phone app. FFmpeg is needed to play them
+    back, not to record.
 - **Recordings** (« Direct / Enregistrements » (Live / Recordings) toggle at the top of the detailed
-  view): playback of the camera's SD card, read-only.
+  view): playback of HomeSmart's own recordings, or of the camera's SD card (read-only).
   - Strip of the last 7 days (blue dot = there is video), summary of the day (number of recordings,
     total video duration).
   - **Timeline** of the day: each recording in its place, to the second; scroll wheel to zoom (down
@@ -632,9 +660,14 @@ on the PC: no image leaves it.
 | SFace (2021dec) | face embeddings | Apache-2.0 | [OpenCV Zoo](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface) |
 | YOLOX-s | animals + vehicles (COCO) | Apache-2.0 | [Megvii YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) |
 
-Engine: [ONNX Runtime](https://onnxruntime.ai) (MIT) via the [`ort`](https://ort.pyke.io) crate. The
-prebuilt binaries require an x86-64 CPU with AVX2 (2013 and later). On Windows, `DirectML.dll` ships
-next to the executable; without it, Windows 11 provides its own.
+Engine: [ONNX Runtime](https://onnxruntime.ai) (MIT) via the [`ort`](https://ort.pyke.io) crate.
+
+- **Linux**: the library is not part of the program, which therefore starts on any 64-bit CPU. It is
+  downloaded the first time the AI is used (11 MB, [Microsoft](https://github.com/microsoft/onnxruntime/releases)'s
+  official build, checksum verified), along with the models; it adapts to the CPU, with or without AVX2.
+  To use a library already on the machine: `HOMESMART_ONNXRUNTIME=/path/libonnxruntime.so` (1.31 or newer).
+- **Windows**: it is part of the program and needs a CPU with AVX2 (2013 and later). `DirectML.dll`
+  ships next to the executable; without it, Windows 11 provides its own.
 
 **Face embedding protection** (`faces.json`, all of its contents: names and face embeddings):
 
@@ -852,6 +885,14 @@ port, and shows their devices like its own.
 - **Installing**: Maison › « + » › « Autres marques : intégrations Home Assistant » (Other brands). The
   module is downloaded at that point, once (about 700 MB of disk, 200 MB of memory while it runs).
   Without it, nothing is downloaded or started.
+- **Updating**: once a day the server looks at pypi.org for a newer Home Assistant and tells you in
+  the log and in the integrations window; you decide. The new version is installed next to the current
+  one and tried on its own first, without your devices or passwords. HomeSmart then switches over, and
+  puts the previous version and its data back if it does not start or if one of your integrations stops
+  working. « Revenir à la version … » (Go back) undoes an update later: integrations added or changed
+  since then have to be redone. After an update of HomeSmart itself that expects a newer version, the
+  same update runs by itself. The previous version stays on disk until the next update: allow up to
+  twice the space.
 - **Adding**: devices found on the network are offered first; otherwise search for the brand, then
   fill in the integration's form (address, account, pairing code…).
 - **Home screen**: one tile per device, in its room, with its state and its switch.
@@ -1056,6 +1097,9 @@ your account can decrypt it just as HomeSmart does.
 - Secrets first, configuration second: a shutdown between the two loses none of them.
 - An unreadable secrets file (damaged, or coming from another account or another PC) is never
   overwritten: HomeSmart refuses to start and tells you what to do (rename it, then re-enter the keys).
+- A version from before December 2026, opened by mistake, cannot read the current configuration: it
+  sets it aside as `homesmart.json.illisible` and starts without devices. The next launch of an
+  up-to-date HomeSmart puts it back by itself, and the log says so.
 - The secrets file can only be read back on the PC and account that wrote it: on another PC,
   fetch the keys again (`import-cloud`) and re-enter the camera passwords.
 - `homesmart-cli secrets status` tells you where it is and how it is protected.
@@ -1094,10 +1138,11 @@ values.
 | `src/protect.rs` | at-rest encryption of sensitive data (DPAPI on Windows, Secret Service keyring on Linux) |
 | `src/config.rs` | the configuration; its secrets stored separately and encrypted (`homesmart.secrets.json`) |
 | `src/house.rs` | house plan (rooms, device positions) |
-| `src/camera/` | cameras: RTSP stream + decoding (`stream.rs`), ONVIF (`onvif.rs`), discovery (`discover.rs`), simulated camera (`sim.rs`), HomeSmart cameras (`agent.rs`) |
+| `src/camera/` | cameras: RTSP stream + decoding (`stream.rs`), ONVIF (`onvif.rs`), discovery (`discover.rs`), simulated camera (`sim.rs`), HomeSmart cameras (`agent.rs`), local recording (`record.rs`: what is kept, `mp4.rs`: the files, `footage.rs`: the allocated space and the index) |
 | `cam/proto/` | HomeSmart camera protocol: settings, SPAKE2 pairing, signed requests |
 | `cam/agent/` | `homesmart-cam`, the agent that runs on the camera (RTSP server, encoding, API, mDNS) and its installation (`deploy/`) |
 | `src/hub/cameras.rs` | one task per camera: stream opened on demand, presence, log |
+| `src/hub/cameras/record.rs` | the cameras' recorders, space settings, clean-up, playback and export |
 | `src/vacuum/` | robot vacuums: common model (state, commands, errors), Tuya "sd" (`tuya.rs`), Valetudo (`valetudo.rs`), miIO Roborock and MIoT (`miio.rs`), discovery (`scan.rs`), simulated robots (`sim.rs`) |
 | `src/hub/vacuums.rs` | one actor per non-Tuya robot; common view, logged commands, end of cleaning, errors → problems |
 | `src/freebox/` | Freebox: local API client (pairing, session, reads, commands), Free's root certificates (`racines.pem`), fake Freebox for the demo and tests (`sim.rs`) |
@@ -1105,8 +1150,9 @@ values.
 | `src/native/` | protocols spoken directly: Zigbee (`zigbee/`: Silicon Labs and Texas Instruments sticks, the ZCL language), Z-Wave (`zwave/`), Matter (`matter/`), MQTT (`mqtt/`: built-in server, announcements); a simulated house in each `sim.rs` |
 | `src/hub/native.rs` | their networks: starting, adding, removing, log; encrypted keys, one file per protocol |
 | `src/hub/things.rs` | tiles, commands and safeguards shared by these protocols and the integrations |
-| `src/ha/` | Home Assistant integrations: installing the module (`install.rs`), process and messages (`link.rs`), Python host (`host.py`), simulated integrations (`sim.rs`) |
+| `src/ha/` | Home Assistant integrations: installing the module (`install.rs`), published versions (`versions.rs`), trying a new one on its own (`trial.rs`), process and messages (`link.rs`), Python host (`host.py`), simulated integrations (`sim.rs`) |
 | `src/hub/ha.rs` | their devices, commands, safeguards and forms, written to the log; saved credentials encrypted |
+| `src/hub/ha/update.rs` | updating the module: switching over, checking, going back |
 | `src/gui/` | the egui interface (`three.rs`: small software 3D engine, `fx.rs`: effects and animations) |
 | `src/sim.rs` | simulated devices (demo and tests) |
 | `src/bin/cli.rs` | the command line |

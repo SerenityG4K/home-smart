@@ -188,7 +188,7 @@ async fn audit(path: &Path, camera: &str, date: Option<String>, until: Option<St
         let cfg = c.clone();
         let (s, e) = (clip.start, clip.end);
         let opts = playback::ReplayOptions { audio: Some(asink), ..playback::ReplayOptions::default() };
-        let decoder = std::thread::spawn(move || playback::decode_blocking(&cfg, s, e, 1280, 720, Arc::new(AtomicBool::new(false)), sink, || {}, opts));
+        let decoder = std::thread::spawn(move || playback::decode_blocking(&playback::Tape::sd(&cfg), s, e, 1280, 720, Arc::new(AtomicBool::new(false)), sink, || {}, opts));
         // Horloge de l'analyse : celle de la vidéo (une image sur n pour la cadence demandée).
         let src_fps = 25.0f64;
         let every = (src_fps / fps.max(0.5) as f64).round().max(1.0) as u64;
@@ -362,7 +362,7 @@ async fn replay(path: &Path, camera: &str, start: &str, end: &str, fps: f32, cpu
     });
     let cfg = c.clone();
     let (su, eu) = (s.with_timezone(&chrono::Utc), e.with_timezone(&chrono::Utc));
-    let decoder = std::thread::spawn(move || playback::decode_blocking(&cfg, su, eu, 2304, 1296, Arc::new(AtomicBool::new(false)), sink, || {}, playback::ReplayOptions::default()));
+    let decoder = std::thread::spawn(move || playback::decode_blocking(&playback::Tape::sd(&cfg), su, eu, 2304, 1296, Arc::new(AtomicBool::new(false)), sink, || {}, playback::ReplayOptions::default()));
 
     let mut tracker = Tracker::default();
     let mut embeddings: HashMap<u32, Vec<Vec<f32>>> = HashMap::new();
@@ -468,9 +468,8 @@ async fn list_models(install: bool) -> Result<()> {
         }
         return Ok(());
     }
-    for m in models::ALL.iter().filter(|m| !m.is_installed()) {
-        println!("Téléchargement de {} depuis {}", m.id, m.url);
-        let spec = *m;
+    for spec in models::missing(&models::ALL) {
+        println!("Téléchargement de {} depuis {}", spec.id, spec.url);
         let t0 = Instant::now();
         tokio::task::spawn_blocking(move || {
             let shown = std::sync::Mutex::new(0u64);

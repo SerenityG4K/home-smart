@@ -427,6 +427,21 @@ pub fn fr(x: f64, decimals: usize) -> String {
     format!("{x:.decimals$}").replace('.', ",")
 }
 
+/// Taille de fichier : « 850 Ko », « 12 Mo », « 3,4 Go », « 1,2 To ».
+pub fn fmt_bytes(b: u64) -> String {
+    match b as f64 {
+        x if x >= 1e12 => format!("{} To", fr(x / 1e12, 2)),
+        x if x >= 1e9 => format!("{} Go", fr(x / 1e9, if x >= 1e11 { 0 } else { 1 })),
+        x if x >= 1e6 => format!("{} Mo", fr(x / 1e6, 0)),
+        x => format!("{} Ko", fr(x / 1e3, 0)),
+    }
+}
+
+/// « 1 jour », « 6 jours ».
+pub fn plural_days(n: i64) -> String {
+    format!("{n} jour{}", if n > 1 { "s" } else { "" })
+}
+
 /// Durée lisible : « 45 s », « 30 min », « 2 h 05 ».
 pub fn fmt_secs(secs: u64) -> String {
     match (secs / 3600, (secs % 3600) / 60, secs % 60) {

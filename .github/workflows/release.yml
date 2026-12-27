@@ -1,5 +1,5 @@
 # Releases de HomeSmart : serveur Linux (x86_64, ARM 64 bits), client Windows (avec le serveur
-# local et la CLI) et client Linux, plus le script d'installation en une commande.
+# local et la CLI), client Linux et app Android, plus le script d'installation en une commande.
 #
 # Chaque release porte un manifeste (versions, tailles, SHA-256) signé par la clé des releases
 # (secret HOMESMART_RELEASE_KEY) : les programmes installés vérifient cette signature avec la clé
@@ -8,8 +8,11 @@
 # Sécurité de la chaîne : aucune action tierce (Rust vient de rustup, déjà sur les machines de
 # GitHub), actions de GitHub figées par empreinte de commit, aucun cache de compilation. La clé ne
 # va qu'à l'étape de signature, faite par l'openssl du système : jamais à un programme compilé ici.
+# De même pour la clé de l'app Android (HOMESMART_ANDROID_KEYSTORE et HOMESMART_ANDROID_PASSWORD,
+# mobile/android/signing-key.ps1) : seul le travail `android-sign` la reçoit, et il ne construit rien.
 #
-# - Tag vX.Y.Z (même version que Cargo.toml) : construit, teste, signe et publie la release.
+# - Tag vX.Y.Z (même version que Cargo.toml) : construit, teste, installe le serveur pour de vrai
+#   avec le script d'une ligne (job `install`), signe et publie la release.
 # - Lancé à la main (Actions › Release › Run workflow) : construit et teste seulement ; les
 #   archives (manifeste non signé) sont téléchargeables dans l'exécution, rien n'est publié.
 name: Release
@@ -24,6 +27,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # La même que dans mobile.yml, où l'app est essayée.
+  FLUTTER_VERSION: 3.50.3
 
 jobs:
   check:
@@ -41,6 +46,14 @@ jobs:
             echo "::error::le tag $GITHUB_REF_NAME ne correspond pas à la version de Cargo.toml ($v)"
             exit 1
           fi
+          # L'app du téléphone porte la même version ; Android compare le nombre après le « + » et
+          # refuse d'installer un plus petit : 0.2.0 → 200, 1.4.12 → 10412.
+          IFS=. read -r a b c <<< "$v"
+          app="version: $v+$((a * 10000 + b * 100 + c))"
+          if ! grep -qxF "$app" mobile/pubspec.yaml; then
+            echo "::error::mobile/pubspec.yaml doit porter « $app » (et non « $(grep -m1 '^version' mobile/pubspec.yaml) »)"
+            exit 1
+          fi
 
   server:
     name: Serveur Linux ${{ matrix.arch }}
@@ -51,9 +64,9 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-24.04
+            runner: ubuntu-22.04
           - arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -64,10 +77,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config
       - name: Tests du serveur
         run: cargo test --release --no-default-features --features server --lib
-      # Ubuntu 24.04 : ONNX Runtime (vision par IA, livré compilé) exige une bibliothèque C 2.38 et
-      # une bibliothèque C++ récentes. Le serveur tourne donc sur Ubuntu 24.04, Debian 13, Fedora 40,
-      # RHEL 10, Arch ou plus récents ; ailleurs, il se compile depuis les sources.
-      - name: "Compilation (Ubuntu 24.04, Debian 13, RHEL 10 et plus récents)"
+      # Hors de Windows, ONNX Runtime (la bibliothèque de calcul de l'IA) n'est pas dans le programme :
+      # il la prend chez Microsoft au premier usage. Ici, en vrai : téléchargée, vérifiée, chargée, un
+      # petit modèle calculé.
+      - name: "L'IA calcule"
+        run: |
+          cargo test --release --no-default-features --features server --lib -- --ignored --exact vision::engine::tests::engine_runs_a_model | tee ia.txt
+          grep -q '1 passed' ia.txt
+      # Ubuntu 22.04 : le serveur tourne sur Ubuntu 22.04, Debian 12, Fedora 36, RHEL 10, Arch ou plus
+      # récents ; ailleurs, il se compile depuis les sources.
+      - name: "Compilation (Ubuntu 22.04, Debian 12, RHEL 10 et plus récents)"
         run: cargo build --release --no-default-features --features server --bin homesmart-server --bin homesmart-cli
       - name: Archive
         run: |
@@ -80,15 +99,27 @@ jobs:
           cp docs/SERVER.md LICENSE "$d/"
           chmod 0755 "$d/install.sh" "$d/homesmart-server" "$d/homesmart-cli"
           "$d/homesmart-server" --version
-          # Bibliothèque C exigée : 2.39 au plus (Ubuntu 24.04, RHEL 10), comme le disent la doc et le
-          # script d'installation.
+          # Bibliothèque C exigée : 2.35 au plus (Ubuntu 22.04), comme le disent la doc et le script
+          # d'installation.
           need="$(objdump -T "$d/homesmart-server" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
           echo "glibc exigée : $need ; libstdc++ : $(objdump -T "$d/homesmart-server" | grep -o 'GLIBCXX_[0-9.]*' | sort -uV | tail -1)"
-          if [ "$(printf '%s\n' GLIBC_2.39 "$need" | sort -V | tail -1)" != GLIBC_2.39 ]; then
-            echo "::error::le serveur exige $need (plus que 2.39) : Ubuntu 24.04 ne pourrait pas le lancer"
+          if [ "$(printf '%s\n' GLIBC_2.35 "$need" | sort -V | tail -1)" != GLIBC_2.35 ]; then
+            echo "::error::le serveur exige $need (plus que 2.35) : Ubuntu 22.04 ne pourrait pas le lancer"
             exit 1
           fi
           tar -czf "$d.tar.gz" --owner=0 --group=0 "$d"
+      # Celeron, Pentium, serveurs d'avant 2011 : pas d'AVX. Un programme compilé avec s'arrête dès le
+      # démarrage (« instruction illégale »). Processeur simulé : Westmere, 2010.
+      - name: "Sur un processeur sans AVX (simulé)"
+        if: matrix.arch == 'x86_64'
+        run: |
+          sudo apt-get install -y qemu-user
+          sans_avx() { timeout 600 qemu-x86_64 -cpu Westmere "$@"; }
+          sans_avx homesmart-server-linux-x86_64/homesmart-server --version
+          sans_avx homesmart-server-linux-x86_64/homesmart-cli --help >/dev/null
+          essais="$(cargo test --release --no-default-features --features server --lib --no-run 2>&1 | sed -n 's/.*Executable.*(\(.*\)).*/\1/p')"
+          sans_avx "$essais" --ignored --exact vision::engine::tests::engine_runs_a_model | tee sans-avx.txt
+          grep -q '1 passed' sans-avx.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: server-${{ matrix.arch }}
@@ -146,9 +177,60 @@ jobs:
           path: homesmart-client-linux-x86_64.tar.gz
           if-no-files-found: error
 
+  android:
+    name: App Android (sans la clé)
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Flutter ${{ env.FLUTTER_VERSION }}
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$HOME/flutter"
+          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+          "$HOME/flutter/bin/flutter" --disable-analytics
+      - name: APK
+        working-directory: mobile
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter build apk --release
+          cp build/app/outputs/flutter-apk/app-release.apk ../a-signer.apk
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-a-signer
+          path: a-signer.apk
+          if-no-files-found: error
+
+  # Android n'installe une mise à jour que si elle porte la signature de l'app déjà là : toujours la même
+  # clé, celle dont l'empreinte est dans mobile/android/signing-cert.sha256. Ce travail ne lance que les
+  # outils Android de la machine. Lancé à la main (pas de tag), il signe avec une clé jetable, pour
+  # essayer la même suite d'étapes.
+  android-sign:
+    name: Signature de l'app Android
+    needs: [check, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: ${{ github.ref_type == 'tag' && 'release' || '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: android-a-signer
+      - name: Signature
+        env:
+          KEYSTORE: ${{ secrets.HOMESMART_ANDROID_KEYSTORE }}
+          KEY_PASSWORD: ${{ secrets.HOMESMART_ANDROID_PASSWORD }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: bash mobile/android/sign-apk.sh a-signer.apk homesmart-android.apk
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android
+          path: homesmart-android.apk
+          if-no-files-found: error
+
   manifest:
     name: Manifeste (sans la clé)
-    needs: [check, server, windows, client-linux]
+    needs: [check, server, windows, client-linux, android-sign]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -161,10 +243,11 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           cp deploy/linux/get.sh dist/install-server.sh
+          rm -f dist/a-signer.apk
           mkdir tools
           tar -xzf dist/homesmart-server-linux-x86_64.tar.gz -C tools
           cd dist
-          files="$(ls *.tar.gz *.zip install-server.sh)"
+          files="$(ls *.tar.gz *.zip homesmart-android.apk install-server.sh)"
           sha256sum $files > SHA256SUMS
           ../tools/homesmart-server-linux-x86_64/homesmart-cli release manifest --version "v$VERSION" --out manifest.json $files
           cat manifest.json
@@ -179,9 +262,145 @@ jobs:
           path: dist/manifest.json
           if-no-files-found: error
 
+  # Le script d'une ligne, avec les fichiers de cette release, sur une machine neuve : service, pare-feu,
+  # fail2ban, nginx et Apache (certificat d'essai à la place de Let's Encrypt), puis mise à jour
+  # par-dessus. Rien n'est signé ni publié si ça échoue.
+  install:
+    name: Installation réelle ${{ matrix.arch }} (${{ matrix.runner }})
+    needs: [check, manifest]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+          # Le plus ancien système annoncé.
+          - arch: x86_64
+            runner: ubuntu-22.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      BASE: http://127.0.0.1:8099
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-files
+          path: dist
+      - name: Outils de l'essai
+        run: |
+          cat > essai.sh <<'EOF'
+          set -euo pipefail
+          installe() { curl -fsS "$BASE/install-server.sh" | sudo env HOMESMART_RELEASE_BASE="$BASE" HOMESMART_INSTALL_TEST_CERT=1 sh -s -- --yes --lang fr "$@" 2>&1 | tee install.log; }
+          rate() { echo "::error::$1"; sudo systemctl --no-pager status homesmart || true; sudo journalctl -u homesmart --no-pager | tail -60; exit 1; }
+          # La page répond-elle à cette adresse ? (certificat propre au serveur : -k, son empreinte est comparée à part)
+          page() {
+            for _ in $(seq 1 30); do
+              if curl -fsSk "$@" 2>/dev/null | grep -i homesmart >/dev/null; then return 0; fi
+              sleep 1
+            done
+            rate "la page ne répond pas : $*"
+          }
+          empreinte() { openssl s_client -connect 127.0.0.1:8130 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 | cut -d= -f2; }
+          EOF
+          (cd dist && nohup python3 -m http.server 8099 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          curl -fsS --retry 10 --retry-connrefused -o /dev/null "$BASE/SHA256SUMS"
+          sudo apt-get update
+          sudo ufw allow 22/tcp && sudo ufw --force enable
+      - name: Première installation, réseau de la maison
+        run: |
+          . ./essai.sh
+          installe --open-firewall --with-fail2ban
+          page https://127.0.0.1:8130/admin
+          homesmart-server --version | grep -F "$VERSION" || rate "ce n'est pas la version $VERSION"
+          systemctl is-active homesmart homesmart-update.path fail2ban || rate "un service ne tourne pas"
+          grep -F "$(empreinte)" install.log || rate "l'empreinte affichée n'est pas celle du certificat"
+          if curl -fsS http://127.0.0.1:8130/ 2>/dev/null; then rate "HTTP en clair accepté"; fi
+          sudo ufw status | tee ufw.txt
+          grep -E '^8130/tcp' ufw.txt && grep -E '6667.*192\.168\.0\.0/16' ufw.txt || rate "pare-feu mal réglé"
+          sudo fail2ban-client status homesmart
+          # Chaque protection de l'unité est comprise par ce systemd.
+          if sudo journalctl -b --no-pager | grep -E 'homesmart(-update)?\.(service|path):[0-9]+:'; then rate "réglage de l'unité refusé par systemd"; fi
+          systemd-analyze security homesmart --no-pager | tail -1
+          empreinte > avant.txt
+          grep -F 'Serveur HomeSmart installé et démarré' install.log || rate "le démarrage n'est pas annoncé"
+          # Les machines de GitHub sont en UTC, comme bien des serveurs : c'est dit, avec le remède.
+          grep -F 'homesmart-admin timezone' install.log || rate "l'heure UTC n'est pas signalée"
+      - name: Mise à jour par-dessus, tout est gardé
+        run: |
+          . ./essai.sh
+          installe
+          page https://127.0.0.1:8130/admin
+          [ "$(empreinte)" = "$(cat avant.txt)" ] || rate "le certificat a changé"
+          if grep 'ne seront pas trouvés' install.log; then rate "le pare-feu ouvert n'est pas reconnu"; fi
+      - name: Fuseau de la maison ; règle fail2ban refusée, et qui le reste
+        run: |
+          . ./essai.sh
+          fuseau() { systemctl show homesmart -p Environment --value | tr ' ' '\n' | sed -n 's/^TZ=//p'; }
+          installe --timezone Europe/Paris --no-fail2ban
+          [ "$(fuseau)" = Europe/Paris ] || rate "fuseau non réglé"
+          installe
+          [ "$(fuseau)" = Europe/Paris ] || rate "fuseau perdu à la mise à jour"
+          if sudo test -e /etc/fail2ban/jail.d/homesmart.local; then rate "règle fail2ban remise malgré le refus"; fi
+          grep -F 'sans règle HomeSmart' install.log || rate "le refus n'est pas rappelé"
+          if installe --timezone Mars/Olympus; then rate "fuseau inconnu accepté"; fi
+          sudo homesmart-admin timezone system
+          [ -z "$(fuseau)" ] || rate "le fuseau est resté"
+          page https://127.0.0.1:8130/admin
+      - name: "Un programme qui ne démarre pas : rien n'est annoncé à tort"
+        run: |
+          . ./essai.sh
+          tar -xzf dist/homesmart-server-linux-${{ matrix.arch }}.tar.gz
+          d=homesmart-server-linux-${{ matrix.arch }}
+          # Ne tourne pas du tout ici : refusé avant de toucher à quoi que ce soit.
+          printf '#!/bin/sh\nkill -ILL $$\n' > jamais && chmod +x jamais
+          if sudo "$d/install.sh" ./jamais "$d/homesmart-cli" --yes --lang fr >refus.log 2>&1; then cat refus.log; rate "programme inutilisable accepté"; fi
+          cat refus.log
+          grep -F "Rien n'a été modifié" refus.log && grep -F 'instruction illégale' refus.log || rate "refus mal expliqué"
+          page https://127.0.0.1:8130/admin
+          # Répond à --version, puis plante au démarrage.
+          printf '#!/bin/sh\n[ "$1" = --version ] && { echo essai; exit 0; }\nkill -ILL $$\n' > plante && chmod +x plante
+          if sudo "$d/install.sh" ./plante "$d/homesmart-cli" --yes --lang fr >plante.log 2>&1; then cat plante.log; rate "le plantage passe pour une réussite"; fi
+          cat plante.log
+          grep -F 'installé mais ne démarre pas' plante.log && grep -F 'instruction illégale' plante.log || rate "plantage mal expliqué"
+          if grep -F 'installé et démarré' plante.log; then rate "« démarré » annoncé à tort"; fi
+          installe
+          page https://127.0.0.1:8130/admin
+      - name: Dans un vrai terminal, la jauge ; enregistrements sur un autre disque
+        run: |
+          . ./essai.sh
+          sudo install -d /mnt/videos
+          if grep -E '[0-9]+ %' install.log; then rate "la jauge s'affiche hors d'un terminal"; fi
+          export BASE TERM=xterm-256color LC_ALL=C.UTF-8
+          script -qec 'curl -fsS "$BASE/install-server.sh" | sudo env HOMESMART_RELEASE_BASE="$BASE" TERM="$TERM" LC_ALL="$LC_ALL" sh -s -- --yes --lang fr --with-ffmpeg --recordings /mnt/videos' jauge.log
+          tr '\r' '\n' < jauge.log | sed 's/\x1b\[[0-9;]*[mK]//g' | grep -E '[0-9]+ %' | uniq | tail -30
+          tr '\r' '\n' < jauge.log | grep -q '100 %' || rate "la jauge ne finit pas à 100 %"
+          grep -q '█' jauge.log || rate "pas de barre"
+          sudo test -s /var/log/homesmart-install.log || rate "pas de journal d'installation"
+          page https://127.0.0.1:8130/admin
+          systemctl show homesmart -p Environment | grep -F HOMESMART_FOOTAGE=/mnt/videos/homesmart || rate "dossier des enregistrements ignoré"
+          [ "$(sudo stat -c '%U %a' /mnt/videos/homesmart)" = "homesmart 700" ] || rate "droits du dossier des enregistrements"
+          sudo nsenter -t "$(systemctl show homesmart -p MainPID --value)" -m setpriv --reuid=homesmart --regid=homesmart --clear-groups touch /mnt/videos/homesmart/essai || rate "le service ne peut pas y écrire"
+          installe --recordings default
+          if systemctl show homesmart -p Environment | grep HOMESMART_FOOTAGE; then rate "l'ancien dossier est resté"; fi
+      - name: Derrière nginx, puis Apache, puis retour au réseau de la maison
+        run: |
+          . ./essai.sh
+          public=(--resolve maison.example.com:443:127.0.0.1 https://maison.example.com/admin)
+          installe --reconfigure --access nginx --domain maison.example.com --agree-tos --no-lan
+          page "${public[@]}"
+          sudo systemctl disable --now nginx
+          installe --reconfigure --access apache --domain maison.example.com --agree-tos --no-lan
+          page "${public[@]}"
+          installe --reconfigure --access lan
+          page https://127.0.0.1:8130/admin
+          if curl -fsSk --max-time 5 "${public[@]}" 2>/dev/null | grep -i homesmart; then rate "l'ancien accès par Apache est resté ouvert"; fi
+
   sign:
     name: Signature (tags seulement)
-    needs: manifest
+    needs: [manifest, install]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     # La clé est un secret de l'environnement « release », réservé aux tags v* (règle posée par
@@ -260,6 +479,8 @@ jobs:
           Ensuite, https://<serveur>:8130/admin (admin / admin la première fois, la page guide). Les mises à jour suivantes se font depuis la page (section Serveur).
 
           **Client de bureau** : \`homesmart-windows-x86_64.zip\` (Windows, avec le serveur local) ou \`homesmart-client-linux-x86_64.tar.gz\`. Il signale lui-même les versions suivantes.
+
+          **App Android** (Android 7 ou plus récent) : ouvre cette page sur le téléphone, télécharge \`homesmart-android.apk\` et ouvre-le ; Android demande une fois d'autoriser cette source. Les versions suivantes s'installent par-dessus, sans rien perdre.
 
           Chaque fichier est listé dans \`manifest.json\`, signé (\`manifest.json.sig\`) : les programmes installés refusent une mise à jour dont la signature n'est pas celle de HomeSmart.
           EOF

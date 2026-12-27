@@ -20,7 +20,7 @@ account is refused from the Internet), and the Internet access.
 
 | Need | Debian / Ubuntu | RHEL / Rocky / Alma / Fedora | Arch |
 |---|---|---|---|
-| systemd ≥ 250 (for `systemd-creds`; older works with a root-only key file) | built in (Debian 12, Ubuntu 22.04+) | built in (RHEL 9, Fedora) | built in |
+| systemd ≥ 250 (for `systemd-creds`; older works with a root-only key file) | built in (Debian 12, Ubuntu 24.04; 22.04 has 249) | built in (RHEL 9, Fedora) | built in |
 | CA certificates | `ca-certificates` | `ca-certificates` | `ca-certificates` |
 | H.265 cameras, recordings export (optional) | `ffmpeg` | `ffmpeg` (RPM Fusion; RHEL: EPEL + RPM Fusion) | `ffmpeg` |
 | Firewall ban after repeated failed logins (optional) | `fail2ban` | `fail2ban` (EPEL on RHEL) | `fail2ban` |
@@ -31,11 +31,23 @@ account is refused from the Internet), and the Internet access.
 `install.sh` installs what your answers need: `ca-certificates` always; `ffmpeg`, `fail2ban`, and
 nginx or Apache with `certbot` and `openssl` when you choose them.
 
+**Local AI** (optional, turned on camera by camera from a client): nothing to install by hand. The first
+time, the server downloads its models and ONNX Runtime, the library that runs them (11 MB, from
+Microsoft's releases on github.com), each checked against its SHA-256, into `/var/lib/homesmart`. Any
+64-bit processor will do, with or without AVX2; it is slower without. No Internet on the machine, or
+another processor: put `libonnxruntime.so` (1.31 or newer) somewhere the service can read and set
+`HOMESMART_ONNXRUNTIME=/path/libonnxruntime.so` in the service (`sudo systemctl edit homesmart`).
+
 **Home Assistant integrations** (optional, installed from a client: Maison › « + »): nothing to
 install by hand. The server downloads its own Python and Home Assistant's core from github.com and
 pypi.org into `/var/lib/homesmart/homeassistant` (about 700 MB; 200 MB of memory while it runs), then
 each integration's library when you add it. It runs as a child of the service, with the same
-hardening: no open port, no Bluetooth, no USB stick (`PrivateDevices`, `RestrictAddressFamilies`).
+hardening: no web page of its own, no Bluetooth (`RestrictAddressFamilies`), no other hardware than the
+USB radio sticks the service itself may open.
+Its updates are separate from the server's: checked once a day on pypi.org, installed only when you ask
+from a client (or after a server update that expects a newer version), without root. The previous version
+stays on disk until the next update so you can go back to it (up to twice the space), along with an
+encrypted copy of its data (`homesmart.integrations-before.json`).
 
 ## Installation procedure, in short
 
@@ -46,10 +58,10 @@ hardening: no open port, no Bluetooth, no USB stick (`PrivateDevices`, `Restrict
    ```
 
    It downloads the server of the latest release for this machine (x86_64 or 64-bit ARM), checks it
-   against the release's `SHA256SUMS`, makes sure it runs here (C library 2.39 or newer: Ubuntu 24.04,
-   Debian 13, Fedora 40, RHEL 10, Arch…), then runs its `install.sh`, which asks its questions
-   (access, domain, FFmpeg, fail2ban…) and prints the address of the web administration page and
-   the certificate fingerprint. Without questions: `… | sudo sh -s -- --yes [options]` (the options
+   against the release's `SHA256SUMS`, makes sure it runs here (C library 2.35 or newer: Ubuntu 22.04,
+   Debian 12, Fedora 36, RHEL 10, Arch…), then runs its `install.sh`, which asks its questions
+   (access, domain, FFmpeg, fail2ban, time zone…), checks that the server answers, and prints the
+   address of the web administration page and the certificate fingerprint. Without questions: `… | sudo sh -s -- --yes [options]` (the options
    of `install.sh`, below). Elsewhere (other processors, older systems), build the programs from the
    sources (next section) and run `sudo deploy/linux/install.sh target/release/homesmart-server
    target/release/homesmart-cli`.
@@ -95,10 +107,29 @@ keeps the proposed answer):
    ports 80 and 443 to this machine), an optional e-mail for expiry notices, **your acceptance of the
    Let's Encrypt terms**, and whether the server stays reachable directly on the home network
    (port 8130, handy when the box cannot loop back to its own public address).
-4. FFmpeg, fail2ban (proposed with Internet access), opening the ports in ufw / firewalld when one is
-   active (never without `--open-firewall` when there are no questions), and an optional **export
-   file to import** (e.g. from your Windows PC, see below).
-5. A summary, then a confirmation.
+4. FFmpeg, fail2ban (proposed with Internet access), the firewall when ufw or firewalld is active (two
+   questions: the web page's ports, then the ports where the **devices of the house** announce
+   themselves; never opened without `--open-firewall` when there are no questions, see "Firewall"
+   below), and an optional **export file to import** (e.g. from your Windows PC, see below).
+5. Optionally, a **folder for the cameras' recordings**, on another disk for instance (see "Camera
+   recordings" below).
+6. The **time zone of the house**, only when the machine is on UTC time, as servers often are: the
+   programmes would run an hour or two off (see "Time zone" below).
+7. A summary, then a confirmation.
+
+Before the first question, the script runs the server once (`--version`): on a machine where it cannot
+run (missing processor instructions, C library too old), it says so and stops there, nothing changed.
+If **fail2ban is already on the machine**, it asks before adding the HomeSmart rule to it, and the summary
+says so; refused (or `--no-fail2ban`), the rule is not put back by later updates.
+
+In a terminal, a **progress gauge** then stays at the bottom of the window: percentage, current step,
+time spent. The full output of the commands goes to `/var/log/homesmart-install.log` meanwhile; if one of
+them fails, its last lines are shown. `--plain` turns the gauge off and shows everything as it comes, as
+happens by itself in a script, a pipe or a package.
+
+"Installed and started" is printed only once the server has stayed up and answered on its port for a few
+seconds. If it stops instead, the script shows its last messages, says why when systemd knows it, and
+ends with an error (an update from the web page then puts the previous version back).
 
 With nginx / Apache it installs the web server and certbot, writes the virtual host (HTTP on port 80
 for the Let's Encrypt challenge and a redirection, HTTPS on 443 to `https://127.0.0.1:8130` with the
@@ -118,8 +149,8 @@ sudo deploy/linux/install.sh ./homesmart-server --yes --access nginx --domain ma
 ```
 
 Options: `--access lan|nginx|apache|proxy`, `--domain`, `--email`, `--agree-tos`, `--lan-too` /
-`--no-lan`, `--listen ADDR`, `--with-ffmpeg`, `--with-fail2ban`, `--open-firewall`, `--import FILE`,
-`--reconfigure`, `--lang fr|en`, `--yes`, `--package` (`--help` lists them).
+`--no-lan`, `--listen ADDR`, `--with-ffmpeg`, `--with-fail2ban` / `--no-fail2ban`, `--open-firewall`,
+`--import FILE`, `--recordings DIR`, `--timezone ZONE`, `--reconfigure`, `--lang fr|en`, `--yes`, `--plain`, `--package` (`--help` lists them).
 
 It creates:
 
@@ -131,16 +162,82 @@ It creates:
   to the machine key, readable by root only) and handed to the service only;
 - the hardened unit `homesmart.service` (no privileges, read-only system, nothing but its folders);
 - `homesmart-admin` (see below);
-- the fail2ban filter and jail, if fail2ban is installed.
+- the fail2ban filter and jail, if fail2ban is installed and you did not refuse them.
 
 A Zigbee or Z-Wave USB stick needs nothing more: plug it in, then Maison › « + » › Zigbee or Z-Wave in
-a client. Two protocols need a port of their own, which the script does not open: TCP **1883** if your
-devices use HomeSmart's MQTT server, UDP **5353** (mDNS) for Matter (`ufw allow 1883/tcp`,
-`ufw allow 5353/udp`, or `firewall-cmd --permanent --add-port=1883/tcp --add-service=mdns`).
+a client.
 
 It starts the service and prints the address of the **web administration page** and the
 **certificate fingerprint**. It opens the firewall only when you say so; otherwise it prints the
 command (`ufw allow 8130/tcp` or `firewall-cmd …`).
+
+#### Firewall
+
+Only when ufw or firewalld is active (`sudo ufw status`, `sudo firewall-cmd --state`; Fedora and RHEL
+turn firewalld on by themselves, Ubuntu and Debian leave ufw off):
+
+| Port | For | Opened by the script |
+|---|---|---|
+| TCP 8130 (80 and 443 with nginx / Apache) | the web page and the clients | yes, if you agree |
+| UDP 6666, 6667, 7000 | Tuya devices announcing themselves; closed, they are never found | yes, if you agree, from the home network only |
+| UDP 5353 (mDNS) | Matter devices, and many brands through the Home Assistant integrations | same |
+| TCP 1883 | HomeSmart's own MQTT server, if you turn it on | no |
+
+On a server already installed, run the one-line installer again: it asks the question if the devices are
+not heard yet (without questions: `… | sudo sh -s -- --yes --open-firewall`). By hand, for a home network
+in 192.168.x.x:
+
+```bash
+# ufw
+sudo ufw allow proto udp from 192.168.0.0/16 to any port 5353,6666,6667,7000
+sudo ufw allow proto tcp from 192.168.0.0/16 to any port 1883      # MQTT server only
+# firewalld (one line per port)
+sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.0.0/16" port port="6667" protocol="udp" accept'
+sudo firewall-cmd --reload
+```
+
+Cameras, TP-Link devices and vacuums are found by a request the server broadcasts, whose answers a strict
+firewall may drop: if one is missing from the list, add it by its address.
+
+#### Time zone
+
+The programmes (a heater at 6:30, a lamp at 22:00) follow the clock of the **server**, not the
+phone's or the PC's. On a machine in UTC, give the service the time zone of the house; the clock of the
+machine itself is left alone:
+
+```bash
+sudo homesmart-admin timezone                  # the one it follows now
+sudo homesmart-admin timezone Europe/Paris     # restarts the service, a few seconds
+sudo homesmart-admin timezone system           # back to the machine's
+```
+
+The installer does the same with its question or `--timezone Europe/Paris`
+(`/etc/systemd/system/homesmart.service.d/timezone.conf`), and keeps it afterwards, as well as a `TZ` you
+set yourself in another file. The desktop client warns, on its Programmes page, when the server and the PC
+are not in the same time zone.
+
+#### Camera recordings
+
+Off by default. From a client (a camera's settings), you turn recording on camera by camera, continuously
+or on events, and set the **space reserved** for all of them, in GB: the oldest video is erased when it
+is full. The server always leaves 2 GB free on the disk.
+
+They go to `/var/lib/homesmart/footage` (0700, plain `.mp4` files, not encrypted). The service can write
+in its own folders only, so **another disk** has to be opened to it by the installer, not from a client:
+
+```bash
+sudo deploy/linux/install.sh ./homesmart-server --yes --recordings /mnt/videos   # → /mnt/videos/homesmart
+curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh | sudo sh -s -- --yes --recordings /mnt/videos
+```
+
+- The disk must be mounted (under `/mnt`, `/srv`, `/media`…; `/home` is hidden from the service). Only the
+  subfolder `homesmart` is created and given to the service; the rest of the disk is left alone.
+- What was already recorded stays in the old folder: move it yourself if you want to keep it.
+- If the disk is missing at startup, nothing is recorded and the clients say so. Once it is mounted
+  again: `sudo systemctl restart homesmart`.
+- `--recordings default` goes back to `/var/lib/homesmart/footage`; updates keep your choice
+  (`/etc/systemd/system/homesmart.service.d/recordings.conf`).
+- `ffmpeg` is needed to play recordings back in the clients and to export them, not to record.
 
 ### With a package
 
@@ -223,6 +320,7 @@ sudo homesmart-admin reset-admin       # lost password: back to admin / admin, a
 sudo systemctl reload homesmart        # re-read the TLS certificate (renewal)
 sudo homesmart-admin update check      # is there a newer release? (signature checked)
 sudo homesmart-admin update            # install it (see "Updates"; previous version kept)
+sudo homesmart-admin timezone          # time zone the programmes follow (see "Time zone")
 ```
 
 `homesmart-admin` runs `homesmart-server` commands the way the service does (same user, folders and
@@ -506,7 +604,11 @@ keeps its own (admin / admin until changed).
   service's rights, only if you install the module. It talks to the server through a pipe, never a
   port. What it would save in clear (passwords, tokens) goes to the server and is encrypted with the
   other secrets (`homesmart.integrations.json`); a few integrations also write a key or a certificate
-  of their own in `/var/lib/homesmart/integrations` (0700). Add only the integrations you use.
+  of their own in `/var/lib/homesmart/integrations` (0700). Add only the integrations you use. Their
+  forms follow the same rule as cameras: a new address or port is refused, and logged, until every
+  saved secret has been typed again; when the form has no field for it, remove the integration and add
+  it again. An integration may still follow a device that shows up elsewhere with the same identifier,
+  as Home Assistant does.
 - **At rest**: secrets, accounts, TLS private key and face gallery are encrypted (AES-256-GCM with the
   service key from `systemd-creds`; DPAPI when the server runs on Windows).
 - **Permissions**: every call requires one of five rights (view, control devices, cameras, settings,
@@ -575,12 +677,25 @@ On 2026-12-16, same machine, with a local copy of a release signed by a test key
 0.1.0 → 0.1.1 with the server it starts next to it (files swapped, server restarted by itself on the
 new program, client relaunched and signed in again with the same certificate).
 
+On 2026-12-27, a first install on a real house server (a Celeron without AVX2, clock in UTC, fail2ban
+already there), built from the sources: the server stopped at startup because of the AI library linked into
+it, and the script still announced it as started. Since then the library is loaded only when the AI is used,
+and the script tries the program first, checks that it answers, asks for the time zone and says what it adds
+to fail2ban. These changes were checked with stand-ins for systemd's tools; `.github/workflows/release.yml`
+runs them for real (Ubuntu 22.04 and 24.04, x86-64 and ARM, plus a simulated CPU without AVX) before any
+release.
+
 The Home Assistant module has been installed and run on Windows only (2026-12-26, with a simulated
-lamp); `.github/workflows/integrations.yml` does the same on Linux, x86-64 and ARM, at the first push.
+lamp), and updated there from Home Assistant 2026.11.3 to 2026.12.3 and back (2026-12-27);
+`.github/workflows/integrations.yml` does the same on Linux, x86-64 and ARM, at the first push.
 
 Zigbee, Z-Wave, Matter and MQTT have been tested on Windows only (2026-12-26): simulated sticks and
 devices, and for Matter a virtual device added, driven, found again after a restart and removed over
 the real protocol. The unit's access to USB serial ports has not been tried on a Linux machine.
+
+From 0.2.0 on, the release workflow installs each release for real before publishing it, on Ubuntu 24.04
+(x86-64 and ARM): the one-line installer with ufw and fail2ban active, the same again over it, then
+behind nginx and Apache (test certificate), then back to the home network.
 
 Not tested yet: the release workflow on GitHub with the real key, RHEL / Rocky / Fedora and Arch (`dnf` / `pacman` paths, nginx / Apache layouts
 there, `.rpm`, `PKGBUILD`), a TPM2 chip, Let's Encrypt itself (needs a public domain), a real

@@ -215,6 +215,21 @@ void main() {
     await tester.tap(find.descendant(of: find.byKey(const Key('cameras-grid')), matching: find.byType(InkWell)).first);
     await wait(const Duration(seconds: 5));
     await shot('5-camera');
+    // Enregistrements gardés par HomeSmart : la journée, la relecture, les réglages.
+    await tester.tap(find.byKey(const Key('recordings')));
+    await waitFor(find.byIcon(Icons.ios_share_rounded));
+    await tester.tap(find.byKey(const Key('play')));
+    await waitFor(find.byIcon(Icons.pause_rounded));
+    await wait(const Duration(seconds: 2));
+    await shot('5-enregistrements');
+    await tester.tap(find.byKey(const Key('record-settings')));
+    await waitFor(find.byKey(const Key('limit')));
+    await wait(const Duration(milliseconds: 800));
+    await shot('5-enregistrements-reglages');
+    await tester.tapAt(const Offset(20, 60));
+    await wait(const Duration(milliseconds: 800));
+    await tester.pageBack();
+    await tester.pump(const Duration(milliseconds: 600));
     await tester.pageBack();
     await wait(const Duration(seconds: 1));
 

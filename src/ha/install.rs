@@ -4,8 +4,12 @@
 //! `uv` (Astral, MIT / Apache-2.0) est téléchargé à une version fixée ici et vérifié par son
 //! empreinte SHA-256 ; il télécharge ensuite Python (python-build-standalone, empreintes qu'il
 //! contient) et les paquets depuis PyPI, aux versions que fixe Home Assistant.
+//!
+//! Une nouvelle version s'installe toujours à côté de celle qui sert : trois emplacements (celle qui
+//! sert, celle d'avant, celle qu'on prépare), et `installed.json` dit lequel est lequel. Une
+//! installation ratée ou coupée ne touche donc jamais à ce qui marche.
 
-use super::HA_VERSION;
+use super::versions;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,7 +19,7 @@ use std::process::{Command, Stdio};
 
 const UV_VERSION: &str = "0.13.1";
 /// Version exacte de Python : un numéro court (« 3.14 ») passerait par un lien qui peut disparaître.
-const PYTHON_VERSION: &str = "3.14.8";
+pub(super) const PYTHON_VERSION: &str = "3.14.8";
 /// Au-delà, ce n'est pas l'installateur attendu.
 const UV_MAX: u64 = 80 << 20;
 
@@ -49,16 +53,74 @@ pub fn module_dir() -> PathBuf {
     crate::vision::models::models_dir().with_file_name("homeassistant")
 }
 
-/// Ce qui est installé, écrit à la fin : une installation interrompue n'en a pas.
-#[derive(Serialize, Deserialize, PartialEq, Debug)]
-struct Installed {
-    homeassistant: String,
-    python: String,
+/// Emplacements possibles. Noms courts : Windows n'ouvre pas un chemin trop long.
+const SLOTS: [&str; 3] = ["venv", "venv2", "venv3"];
+/// Dossier de l'essai à vide d'une nouvelle version.
+pub(crate) const TRIAL: &str = "essai";
+
+fn first_slot() -> String {
+    SLOTS[0].into()
+}
+
+/// Une version installée, et son emplacement.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Env {
+    pub homeassistant: String,
+    pub python: String,
+    #[serde(default = "first_slot")]
+    slot: String,
+}
+
+impl Env {
+    pub fn new(version: &str, slot: &str) -> Env {
+        Env { homeassistant: version.into(), python: PYTHON_VERSION.into(), slot: slot.into() }
+    }
+
+    /// Python de cette version.
+    pub fn program(&self, dir: &Path) -> PathBuf {
+        let env = dir.join(&self.slot);
+        if cfg!(windows) { env.join("Scripts").join("python.exe") } else { env.join("bin").join("python") }
+    }
+
+    /// Faite avec le Python que veut ce HomeSmart ?
+    pub fn python_is_current(&self) -> bool {
+        self.python == PYTHON_VERSION
+    }
+}
+
+/// Ce qui est installé, écrit à la fin : une installation interrompue n'y figure pas.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Installed {
+    #[serde(flatten)]
+    pub current: Env,
+    /// La version d'avant, gardée pour pouvoir y revenir.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Env>,
 }
 
 impl Installed {
-    fn wanted() -> Installed {
-        Installed { homeassistant: HA_VERSION.into(), python: PYTHON_VERSION.into() }
+    pub fn new(current: Env) -> Installed {
+        Installed { current, previous: None }
+    }
+
+    /// `env` devient la version qui sert.
+    pub fn adopt(&mut self, env: Env) {
+        self.previous = Some(std::mem::replace(&mut self.current, env));
+    }
+
+    /// Revient à la version d'avant ; l'autre est oubliée.
+    pub fn back(&mut self) -> Result<()> {
+        self.current = self.previous.take().ok_or_else(|| anyhow!("la version d'avant n'est plus là"))?;
+        Ok(())
+    }
+
+    fn keeps(&self, slot: &str) -> bool {
+        self.current.slot == slot || self.previous.as_ref().is_some_and(|p| p.slot == slot)
+    }
+
+    /// Un emplacement libre.
+    pub fn free(&self) -> &'static str {
+        SLOTS.into_iter().find(|s| !self.keeps(s)).unwrap_or(SLOTS[2])
     }
 }
 
@@ -66,53 +128,109 @@ fn marker(dir: &Path) -> PathBuf {
     dir.join("installed.json")
 }
 
-/// Le module est-il installé, à la version que veut ce HomeSmart ?
-pub fn is_installed(dir: &Path) -> bool {
-    let read = std::fs::read(marker(dir)).ok().and_then(|b| serde_json::from_slice::<Installed>(&b).ok());
-    read == Some(Installed::wanted()) && python(dir).exists()
+/// Ce qui est installé, s'il y a quelque chose qui peut servir.
+pub fn installed(dir: &Path) -> Option<Installed> {
+    let mut i: Installed = serde_json::from_slice(&std::fs::read(marker(dir)).ok()?).ok()?;
+    let there = |e: &Env| SLOTS.contains(&e.slot.as_str()) && e.program(dir).exists();
+    if !there(&i.current) {
+        return None;
+    }
+    i.previous = i.previous.filter(|p| there(p) && p.slot != i.current.slot);
+    Some(i)
 }
 
-/// Python du module.
-pub fn python(dir: &Path) -> PathBuf {
-    if cfg!(windows) {
-        dir.join("venv").join("Scripts").join("python.exe")
-    } else {
-        dir.join("venv").join("bin").join("python")
-    }
+/// D'un seul coup : une coupure laisse l'ancien contenu ou le nouveau, jamais la moitié.
+pub fn save(dir: &Path, i: &Installed) -> Result<()> {
+    let tmp = dir.join("installed.json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(i)?).and_then(|()| std::fs::rename(&tmp, marker(dir))).with_context(|| format!("écriture de {}", marker(dir).display()))
+}
+
+pub fn is_installed(dir: &Path) -> bool {
+    installed(dir).is_some()
 }
 
 fn uv(dir: &Path) -> PathBuf {
     dir.join("uv").join(if cfg!(windows) { "uv.exe" } else { "uv" })
 }
 
-/// Installe le module (bloquant, quelques minutes la première fois). `progress` reçoit l'étape.
-/// Relancé, il reprend ce qui manque ; après une mise à jour de HomeSmart, il change de version.
-pub fn install(dir: &Path, progress: &dyn Fn(String)) -> Result<()> {
+/// Première installation (bloquant, quelques minutes). `progress` reçoit l'étape. Relancée, elle
+/// reprend ce qui est déjà téléchargé.
+pub fn install(dir: &Path, version: &str, progress: &dyn Fn(String)) -> Result<()> {
+    let env = prepare(dir, version, &|n, what| progress(format!("{n} sur 3 : {what}")))?;
+    save(dir, &Installed::new(env))
+}
+
+/// Installe `version` dans un emplacement libre, sans rien changer à celle qui sert (bloquant).
+/// `progress` reçoit le numéro de l'étape, sur 3, et son nom.
+pub fn prepare(dir: &Path, version: &str, progress: &dyn Fn(u8, &str)) -> Result<Env> {
+    if !versions::is_stable(version) {
+        bail!("version de Home Assistant inconnue : {version}");
+    }
     let tool = tool().ok_or_else(|| anyhow!("les intégrations Home Assistant ne s'installent pas sur ce système ({} {})", std::env::consts::OS, std::env::consts::ARCH))?;
     std::fs::create_dir_all(dir).with_context(|| format!("création de {}", dir.display()))?;
-    let _ = std::fs::remove_file(marker(dir));
-    progress("1 sur 3 : l'installateur".into());
+    progress(1, "l'installateur");
     if !uv_ready(dir) {
         fetch_uv(dir, &tool)?;
     }
-    progress("2 sur 3 : Python".into());
+    progress(2, "Python");
     run(dir, "Python", &["python", "install", "--no-bin", PYTHON_VERSION])?;
     let base = base_python(dir)?;
+    let env = Env::new(version, installed(dir).map_or(SLOTS[0], |i| i.free()));
     // --clear : jamais un reste d'une autre version. Les paquets déjà téléchargés sont dans le cache.
-    run(dir, "Python", &["venv", "--clear", "--python", &base.to_string_lossy(), &dir.join("venv").to_string_lossy()])?;
-    progress("3 sur 3 : le cœur de Home Assistant".into());
-    let package = format!("homeassistant=={HA_VERSION}");
-    let py = python(dir);
+    run(dir, "Python", &["venv", "--clear", "--python", &base.to_string_lossy(), &dir.join(&env.slot).to_string_lossy()])?;
+    progress(3, "le cœur de Home Assistant");
+    let package = format!("homeassistant=={version}");
+    let py = env.program(dir);
     // Paquets tout prêts seulement (aucun compilateur demandé), sauf pyric, en pur Python.
     run(dir, "Home Assistant", &["pip", "install", "--python", &py.to_string_lossy(), "--only-binary", ":all:", "--no-binary", "pyric", &package])?;
-    let done = serde_json::to_vec(&Installed::wanted())?;
-    std::fs::write(marker(dir), done).with_context(|| format!("écriture de {}", marker(dir).display()))
+    Ok(env)
+}
+
+/// Reste-t-il quelque chose à ranger ?
+pub fn untidy(dir: &Path) -> bool {
+    installed(dir).is_some_and(|i| SLOTS.into_iter().filter(|s| !i.keeps(s)).chain([TRIAL]).any(|s| dir.join(s).exists()))
+}
+
+/// Rend la place prise par ce qui ne sert plus : versions ni en service ni gardées, leur Python,
+/// l'essai à vide. Ce qui résiste (fichier encore ouvert sous Windows) partira la fois suivante.
+pub fn tidy(dir: &Path) {
+    let Some(i) = installed(dir) else { return };
+    let mut gone = false;
+    for slot in SLOTS.into_iter().filter(|s| !i.keeps(s)) {
+        let p = dir.join(slot);
+        if p.exists() {
+            match std::fs::remove_dir_all(&p) {
+                Ok(()) => gone = true,
+                Err(e) => tracing::warn!("intégrations : {} reste sur le disque : {e}", p.display()),
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir.join(TRIAL));
+    if !gone {
+        return;
+    }
+    for v in unused_pythons(dir, &i) {
+        let _ = run(dir, "ménage", &["python", "uninstall", &v]);
+    }
+}
+
+/// Oublie les téléchargements du cœur (les bibliothèques restent : elles servent aux deux versions).
+pub fn forget_downloads(dir: &Path) {
+    let _ = run(dir, "ménage", &["cache", "clean", "homeassistant"]);
+}
+
+/// Versions de Python posées par uv dont plus aucune version gardée ne se sert.
+fn unused_pythons(dir: &Path, i: &Installed) -> Vec<String> {
+    let used = |v: &str| v == PYTHON_VERSION || i.current.python == v || i.previous.as_ref().is_some_and(|p| p.python == v);
+    let names = std::fs::read_dir(dir.join("python")).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+    // « cpython-3.14.8-windows-… » ; « cpython-3.14-… » n'est qu'un lien.
+    names.filter_map(|n| n.strip_prefix("cpython-")?.split('-').next().map(str::to_string)).filter(|v| versions::is_stable(v) && !used(v)).collect()
 }
 
 /// Retire le module : seulement ce que `install` et l'hôte y ont mis.
 pub fn uninstall(dir: &Path) -> Result<()> {
     let _ = std::fs::remove_file(marker(dir));
-    for name in ["venv", "python", "cache", "uv"] {
+    for name in SLOTS.into_iter().chain([TRIAL, "python", "cache", "uv"]) {
         let p = dir.join(name);
         if p.exists() {
             std::fs::remove_dir_all(&p).with_context(|| format!("suppression de {}", p.display()))?;
@@ -211,13 +329,45 @@ mod tests {
     #[test]
     fn an_unfinished_install_is_not_installed() {
         let dir = std::env::temp_dir().join(format!("homesmart-ha-{}", std::process::id()));
-        std::fs::create_dir_all(python(&dir).parent().unwrap()).unwrap();
-        std::fs::write(python(&dir), "").unwrap();
+        let put = |slot: &str| {
+            let p = Env::new("0.0.0", slot).program(&dir);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        };
+        put("venv");
         assert!(!is_installed(&dir), "pas de marque de fin");
-        std::fs::write(marker(&dir), r#"{"homeassistant":"2020.1.0","python":"3.8.0"}"#).unwrap();
-        assert!(!is_installed(&dir), "autre version : à réinstaller");
-        std::fs::write(marker(&dir), serde_json::to_vec(&Installed::wanted()).unwrap()).unwrap();
-        assert!(is_installed(&dir));
+        // Écrit avant les mises à jour : sans emplacement.
+        std::fs::write(marker(&dir), r#"{"homeassistant":"2026.12.3","python":"3.14.8"}"#).unwrap();
+        let mut i = installed(&dir).unwrap();
+        assert_eq!((i.current.slot.as_str(), i.free(), &i.previous), ("venv", "venv2", &None));
+        // Une mise à jour, puis une autre : la version d'avant reste, la plus ancienne s'en va.
+        for (v, slot) in [("2027.1.0", "venv2"), ("2027.2.0", "venv3"), ("2027.3.0", "venv")] {
+            assert_eq!(i.free(), slot);
+            put(slot);
+            i.adopt(Env::new(v, slot));
+            save(&dir, &i).unwrap();
+            tidy(&dir);
+            assert_eq!(installed(&dir).as_ref(), Some(&i));
+            assert_eq!(SLOTS.iter().filter(|s| dir.join(s).exists()).count(), 2, "{v}");
+        }
+        assert_eq!(i.previous.as_ref().unwrap().homeassistant, "2027.2.0");
+        // Une préparation interrompue ne compte pas, et le ménage l'emporte.
+        assert!(!untidy(&dir));
+        put("venv2");
+        assert!(untidy(&dir));
+        assert_eq!(installed(&dir).unwrap().current.homeassistant, "2027.3.0");
+        i.back().unwrap();
+        save(&dir, &i).unwrap();
+        tidy(&dir);
+        assert_eq!((installed(&dir).unwrap().current.homeassistant.as_str(), dir.join("venv").exists(), dir.join("venv2").exists()), ("2027.2.0", false, false));
+        assert!(i.back().is_err(), "rien avant");
+        // Un emplacement venu d'ailleurs n'est ni lancé ni effacé.
+        std::fs::write(marker(&dir), r#"{"homeassistant":"2027.2.0","python":"3.14.8","slot":"../ailleurs"}"#).unwrap();
+        assert!(!is_installed(&dir));
+        save(&dir, &i).unwrap();
+        let old = |v: &str| std::fs::create_dir_all(dir.join("python").join(format!("cpython-{v}-linux-x86_64-gnu"))).unwrap();
+        ["3.13.1", PYTHON_VERSION, "3.14"].into_iter().for_each(old);
+        assert_eq!(unused_pythons(&dir, &i), ["3.13.1"]);
         // Un fichier que le module n'a pas mis reste en place.
         std::fs::write(dir.join("a-moi.txt"), "x").unwrap();
         uninstall(&dir).unwrap();
@@ -237,8 +387,17 @@ mod tests {
     #[ignore = "demande le module installé"]
     fn real_module_keeps_saved_secrets_to_itself() {
         let test = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("ha").join("host_test.py");
-        let out = Command::new(python(&module_dir())).arg("-B").arg(test).env("PYTHONIOENCODING", "utf-8").stdin(Stdio::null()).output().unwrap();
+        let out = Command::new(installed(&module_dir()).unwrap().current.program(&module_dir())).arg("-B").arg(test).env("PYTHONIOENCODING", "utf-8").stdin(Stdio::null()).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// L'essai à part refuse une version qui n'enregistre plus par le serveur, ou qui ouvre sa page web.
+    #[test]
+    #[ignore = "demande le module installé"]
+    fn real_module_trial_refuses_a_dangerous_version() {
+        let test = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("ha").join("trial_test.py");
+        let out = Command::new(installed(&module_dir()).unwrap().current.program(&module_dir())).arg("-B").arg(test).env("PYTHONIOENCODING", "utf-8").stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     }
 
     /// Vraie installation (plusieurs centaines de Mo) : `cargo test --lib real_install -- --ignored`
@@ -249,7 +408,7 @@ mod tests {
         assert!(std::env::var_os("HOMESMART_INTEGRATIONS").is_some(), "indique un dossier d'essai");
         let dir = module_dir();
         let t = std::time::Instant::now();
-        install(&dir, &|s| println!("[{:5.1} s] {s}", t.elapsed().as_secs_f64())).unwrap();
+        install(&dir, super::super::HA_VERSION, &|s| println!("[{:5.1} s] {s}", t.elapsed().as_secs_f64())).unwrap();
         println!("installé en {:.0} s", t.elapsed().as_secs_f64());
         assert!(is_installed(&dir));
     }

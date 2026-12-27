@@ -17,11 +17,18 @@
 #   --listen ADDR      listening address, overrides --access (e.g. 127.0.0.1:8130)
 #   --with-ffmpeg      install FFmpeg (H.265 cameras, recordings export)
 #   --with-fail2ban    install fail2ban and enable the HomeSmart jail
-#   --open-firewall    open the needed ports in ufw / firewalld
+#   --no-fail2ban      no HomeSmart jail, even if fail2ban is already here (default then: add it)
+#   --open-firewall    open the needed ports in ufw / firewalld: the web page's, and, from the home
+#                      network only, those where the devices announce themselves
 #   --import FILE      data exported from another HomeSmart (homesmart-server export)
+#   --recordings DIR   keep the cameras' recordings in DIR/homesmart, e.g. on another disk
+#                      ("default": back to /var/lib/homesmart/footage); their size is set in the app
+#   --timezone ZONE    time zone of the house, e.g. Europe/Paris: the programmes follow it
+#                      ("system": the one of this machine)
 #   --reconfigure      existing install: ask the access questions again (default: keep the settings)
 #   --lang fr|en       language of the messages (default: the system's)
 #   --yes              no questions
+#   --plain            no progress gauge: the full output of every command, as it comes
 #   --package          binaries already installed by the package manager in /usr/bin
 #
 # What it does: dedicated system user `homesmart` (no shell), folders /etc/homesmart (0750),
@@ -45,10 +52,111 @@ for a in "$@"; do
 done
 
 t() { if [ "$FR" -eq 1 ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
-say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
-note() { printf '    %s\n' "$*"; }
-warn() { printf '\033[33m%s\033[0m %s\n' "$(t "warning:" "attention :")" "$*" >&2; }
-die() { printf '\033[31m%s\033[0m %s\n' "$(t "error:" "erreur :")" "$*" >&2; exit 1; }
+# While the gauge is on (below), the terminal is on 8 and 9: outputs 1 and 2 go to the log.
+OUT=1 ERR=2 GAUGE=0
+say() { gauge_clear; printf '\033[1m==>\033[0m %s\n' "$*" >&"$OUT"; gauge_log "==> $*"; gauge_draw; }
+note() { gauge_clear; printf '    %s\n' "$*" >&"$OUT"; gauge_draw; }
+warn() { gauge_clear; printf '\033[33m%s\033[0m %s\n' "$(t "warning:" "attention :")" "$*" >&"$ERR"; gauge_log "warning: $*"; gauge_draw; }
+die() { gauge_clear; printf '\033[31m%s\033[0m %s\n' "$(t "error:" "erreur :")" "$*" >&"$ERR"; gauge_log "error: $*"; GAUGE=0; exit 1; }
+
+# --- Progress gauge ------------------------------------------------------------------------------
+# One line kept at the bottom of the terminal: percentage, step, time spent. The output of the
+# commands goes to $INSTALL_LOG meanwhile, and its end is shown if one of them fails. Only in a
+# terminal: a package's script, a pipe or a log keep the plain output.
+INSTALL_LOG=/var/log/homesmart-install.log
+G_TOTAL=1 G_DONE=0 G_WEIGHT=0 G_LABEL="" G_KIND="" G_FULL='#' G_EMPTY='-' G_PROG="" G_PID=""
+gauge_log() { if [ "$GAUGE" -eq 1 ]; then printf '%s\n' "$*"; fi; }
+gauge_clear() { if [ "$GAUGE" -eq 1 ]; then printf '\r\033[K' >&8; fi; }
+# gauge_draw [PERCENT OF THE CURRENT STEP] [SPINNER CHARACTER]
+gauge_draw() {
+    [ "$GAUGE" -eq 1 ] || return 0
+    local pct cols width full empty label room
+    pct=$(((G_DONE * 100 + G_WEIGHT * ${1:-0}) / G_TOTAL))
+    if [ "$pct" -gt 100 ]; then pct=100; fi
+    cols="$(stty size <&8 2>/dev/null | cut -d' ' -f2 || true)"
+    [[ "$cols" =~ ^[1-9][0-9]*$ ]] || cols=80
+    width=$((cols / 3)); if [ "$width" -gt 30 ]; then width=30; fi
+    printf -v full '%*s' $((pct * width / 100)) ''
+    printf -v empty '%*s' $((width - pct * width / 100)) ''
+    room=$((cols - width - 19)); if [ "$room" -lt 0 ]; then room=0; fi
+    label="${G_LABEL:0:room}"
+    printf '\r\033[K\033[36m%s\033[2m%s\033[0m %3d %% %s %s \033[2m%d:%02d\033[0m' \
+        "${full// /$G_FULL}" "${empty// /$G_EMPTY}" "$pct" "${2:- }" "$label" $((SECONDS / 60)) $((SECONDS % 60)) >&8
+}
+# What the running command says of its own progress (0-100, nothing if it does not say).
+gauge_inner() {
+    case "$G_KIND" in
+        # apt: "dlstatus:3:41.2:…" while downloading, then "pmstatus:package:63.5:…".
+        apt) LC_ALL=C awk -F: '/^(dl|pm)status:/ { for (i = 3; i <= NF; i++) if ($i ~ /^[0-9]+([.,][0-9]+)?$/) { n = $i + 0; p = $1 == "dlstatus" ? n * 0.4 : 40 + n * 0.6; break } } END { if (p != "") printf "%d", p }' "$G_PROG" ;;
+        # dnf: "(3/12): package" or "[ 3/12] package", then the same count while installing.
+        dnf) LC_ALL=C awk 'match($0, /[0-9]+\/[0-9]+/) { split(substr($0, RSTART, RLENGTH), c, "/"); if (c[2] > 0 && c[1] <= c[2]) { n = c[1] / c[2]; n = /Installing|Upgrading|Running|Verifying|Cleanup|Removing/ ? 40 + n * 60 : n * 40; if (n > p) p = n } } END { if (p != "") printf "%d", p }' "$G_PROG" ;;
+        # pacman: "Packages (12) …", then one line per package.
+        pacman) LC_ALL=C awk '/^Packages \(/ { split($2, c, /[()]/); total = c[2] } / downloading\.\.\./ { d++ } /^(installing|upgrading|reinstalling) / { i++ } END { if (total > 0) { p = i ? 40 + 60 * i / total : 40 * d / total; printf "%d", (p > 100 ? 100 : p) } }' "$G_PROG" ;;
+    esac 2>/dev/null || true
+}
+# busy COMMAND…: runs it in the foreground (Ctrl+C reaches it) while the gauge moves.
+busy() {
+    if [ "$GAUGE" -eq 0 ]; then "$@"; return; fi
+    local rc=0 parent=$$
+    (
+        trap - EXIT
+        marks='|/-\' i=0 best=0
+        while kill -0 "$parent" 2>/dev/null; do
+            now="$(gauge_inner)"
+            if [[ "$now" =~ ^[0-9]+$ ]] && [ "$now" -gt "$best" ]; then best="$now"; fi
+            gauge_draw "$best" "${marks:i++%4:1}"
+            sleep 0.3
+        done
+    ) &
+    G_PID=$!
+    "$@" || rc=$?
+    gauge_still
+    return "$rc"
+}
+gauge_still() {
+    if [ -n "$G_PID" ]; then kill "$G_PID" 2>/dev/null || true; wait "$G_PID" 2>/dev/null || true; G_PID=""; fi
+}
+# step WEIGHT "label": the previous step is done, this one begins.
+step() {
+    G_DONE=$((G_DONE + G_WEIGHT)); G_WEIGHT="$1"; G_LABEL="$2"; G_KIND=""
+    gauge_draw
+}
+# gauge_start TOTAL: sum of the weights of the steps to come.
+gauge_start() {
+    [ "$PLAIN" -eq 0 ] && [ -t 1 ] && [ "${TERM:-dumb}" != dumb ] || return 0
+    # During a package's installation, the terminal is the package manager's.
+    if [ "$PACKAGE" -eq 1 ] && [ "$INTERACTIVE" -eq 0 ]; then return 0; fi
+    case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *[Uu][Tt][Ff]8* | *[Uu][Tt][Ff]-8*) G_FULL='█' G_EMPTY='░' ;; esac
+    G_TOTAL="$1"
+    rm -f "$INSTALL_LOG"
+    install -m 0600 /dev/null "$INSTALL_LOG"
+    G_PROG="$(mktemp)"
+    exec 8>&1 9>&2 >>"$INSTALL_LOG" 2>&1
+    OUT=8 ERR=9 GAUGE=1 SECONDS=0
+    trap gauge_exit EXIT
+}
+gauge_stop() {
+    [ "$GAUGE" -eq 1 ] || return 0
+    G_DONE="$G_TOTAL" G_WEIGHT=0 G_LABEL="$(t "done" "terminé")"
+    gauge_draw
+    printf '\n' >&8
+    exec 1>&8 2>&9 8>&- 9>&-
+    OUT=1 ERR=2 GAUGE=0
+}
+# A command failed (set -e) or Ctrl+C: what it said, and where the rest is.
+gauge_exit() {
+    local rc=$?
+    gauge_still
+    if [ -n "$G_PROG" ]; then rm -f "$G_PROG"; fi
+    if [ "$GAUGE" -eq 1 ] && [ "$rc" -ne 0 ]; then
+        gauge_clear
+        {
+            printf '\033[31m%s\033[0m %s\n' "$(t "error:" "erreur :")" "$(t "stopped during" "arrêt pendant") : $G_LABEL"
+            tail -n 15 "$INSTALL_LOG" | sed 's/^/    /'
+            printf '    %s %s\n' "$(t "Everything the commands said:" "Tout ce que les commandes ont dit :")" "$INSTALL_LOG"
+        } >&9
+    fi
+}
 
 INTERACTIVE=0
 # ask VAR "question" "default": free answer (Enter keeps the default).
@@ -97,7 +205,7 @@ command -v systemctl >/dev/null || die "$(t "systemd is required" "systemd est n
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SERVER_SRC="" CLI_SRC="" PACKAGE=0 YES=0 RECONFIGURE=0
 ACCESS="" DOMAIN="" EMAIL="" AGREE_TOS=0 LAN_TOO="" LISTEN_OPT=""
-WITH_FFMPEG="" WITH_F2B="" OPEN_FW="" IMPORT=""
+WITH_FFMPEG="" WITH_F2B="" OPEN_FW="" IMPORT="" RECORDINGS="" ZONE="" PLAIN=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --access) ACCESS="$2"; shift ;;
@@ -109,14 +217,18 @@ while [ $# -gt 0 ]; do
         --listen) LISTEN_OPT="$2"; shift ;;
         --with-ffmpeg) WITH_FFMPEG=1 ;;
         --with-fail2ban) WITH_F2B=1 ;;
+        --no-fail2ban) WITH_F2B=0 ;;
         --open-firewall) OPEN_FW=1 ;;
         --import) IMPORT="$2"; shift ;;
+        --recordings) RECORDINGS="$2"; shift ;;
+        --timezone) ZONE="$2"; shift ;;
+        --plain) PLAIN=1 ;;
         --reconfigure) RECONFIGURE=1 ;;
         --lang) shift ;;
         --lang=*) ;;
         --yes|-y) YES=1 ;;
         --package) PACKAGE=1 ;;
-        -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,39p' "$0"; exit 0 ;;
         -*) die "$(t "unknown option" "option inconnue") $1" ;;
         *) if [ -z "$SERVER_SRC" ]; then SERVER_SRC="$1"; else CLI_SRC="$1"; fi ;;
     esac
@@ -133,6 +245,30 @@ else
     [ -f "$SERVER_SRC" ] || die "$SERVER_SRC $(t "not found (build it with" "introuvable (compile-le avec") : cargo build --release --no-default-features --features server --bin homesmart-server --bin homesmart-cli)"
     BIN=/usr/local/bin/homesmart-server
 fi
+
+# Does the program run on this machine? Better known before the first question than after the last.
+try_program() {
+    local rc=0
+    (exec "$1" --version) >/dev/null 2>&1 || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        132) t "this processor lacks instructions this program was built with (illegal instruction)" "ce processeur n'a pas des instructions avec lesquelles ce programme a été compilé (instruction illégale)" ;;
+        126) t "it was built for another kind of processor ($(uname -m) here)" "il est fait pour un autre type de processeur ($(uname -m) ici)" ;;
+        *) (exec "$1" --version) 2>&1 | tail -n 2 || true ;;
+    esac
+    return 1
+}
+TRY="$BIN"
+if [ "$PACKAGE" -eq 0 ]; then
+    # A copy, where it will be installed: the folder it comes from may be mounted noexec.
+    install -d /usr/local/bin
+    TRY="$(mktemp /usr/local/bin/.homesmart-try.XXXXXX)"
+    install -m 0755 "$SERVER_SRC" "$TRY"
+fi
+RUNS=1
+why="$(try_program "$TRY" 2>/dev/null)" || RUNS=0
+[ "$PACKAGE" -eq 1 ] || rm -f "$TRY"
+[ "$RUNS" -eq 1 ] || die "${SERVER_SRC:-$BIN} $(t "does not run on this machine" "ne tourne pas sur cette machine") : $why. $(t "Nothing changed. Building it here usually fixes it: docs/SERVER.md, \"Build\"." "Rien n'a été modifié. Le compiler ici règle souvent le problème : docs/SERVER.md, « Build ».")"
 
 if [ "$PACKAGE" -eq 1 ]; then PM=package
 elif command -v apt-get >/dev/null; then PM=apt
@@ -216,13 +352,21 @@ if [ "$CONFIGURE_ACCESS" -eq 1 ]; then
 fi
 
 if [ -z "$WITH_FFMPEG" ]; then ask_yn WITH_FFMPEG "$(t "Install FFmpeg (H.265 cameras, exporting recordings)?" "Installer FFmpeg (caméras H.265, export des enregistrements) ?")" "$([ "$INTERACTIVE" -eq 1 ] && echo y || echo n)"; fi
+F2B_HERE=0
+command -v fail2ban-client >/dev/null && F2B_HERE=1
+if [ -z "$WITH_F2B" ] && [ "$F2B_HERE" -eq 1 ]; then
+    # Already asked: its jail is there. An install without it said no once: not put back by an update.
+    if [ -f /etc/fail2ban/jail.d/homesmart.local ]; then WITH_F2B=1
+    else ask_yn WITH_F2B "$(t "fail2ban is already here: add a HomeSmart rule to it (bans the addresses that keep failing to log in)?" "fail2ban est déjà là : lui ajouter une règle HomeSmart (bannit les adresses qui ratent leurs connexions en série) ?")" "$([ "$EXISTING" -eq 1 ] && echo n || echo y)"; fi
+fi
 if [ -z "$WITH_F2B" ]; then ask_yn WITH_F2B "$(t "Install fail2ban (firewall ban of addresses that keep failing to log in)?" "Installer fail2ban (blocage par le pare-feu des adresses qui ratent leurs connexions en série) ?")" "$([ -n "$PROXY" ] && [ "$INTERACTIVE" -eq 1 ] && echo y || echo n)"; fi
 
 FIREWALL=""
-if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -qiE "active|actif"; then FIREWALL=ufw
+# In English whatever the system's language; "Status: inactive" is not "active".
+if command -v ufw >/dev/null && LC_ALL=C ufw status 2>/dev/null | grep -i '^Status: active' >/dev/null; then FIREWALL=ufw
 elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then FIREWALL=firewalld
 fi
-PORTS=""
+PORTS="" OPEN_FW_OPT="$OPEN_FW" DEVICES_UNHEARD=0
 if [ "$CONFIGURE_ACCESS" -eq 1 ]; then
     [ -n "$PROXY" ] && PORTS="80 443"
     [[ "$LISTEN" != 127.* && "$LISTEN" != "[::1]"* ]] && PORTS="$PORTS ${LISTEN##*:}"
@@ -236,10 +380,108 @@ if [ -z "$OPEN_FW" ]; then
     fi
 fi
 
+# Devices that announce themselves by UDP: Tuya (6666, 6667, 7000), Matter and others (5353, mDNS).
+# Unheard behind a closed firewall, they are never found. Home network addresses only.
+DEVICE_PORTS="5353 6666 6667 7000"
+HOME_V4="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16"
+HOME_V6="fe80::/10 fc00::/7"
+devices_heard() {
+    case "$FIREWALL" in
+        ufw) ufw status 2>/dev/null | grep 6667 >/dev/null ;;
+        firewalld) firewall-cmd --query-port=6667/udp >/dev/null 2>&1 || firewall-cmd --list-rich-rules 2>/dev/null | grep 6667 >/dev/null ;;
+    esac
+}
+OPEN_DEVICES=0
+if [ -n "$FIREWALL" ] && ! devices_heard; then
+    if [ "$OPEN_FW_OPT" = 1 ]; then OPEN_DEVICES=1
+    else ask_yn OPEN_DEVICES "$(t "Let $FIREWALL hear the devices of the house (UDP $DEVICE_PORTS, from the home network only)? Without it, Tuya and Matter devices are not found." "Laisser $FIREWALL entendre les appareils de la maison (UDP $DEVICE_PORTS, depuis le réseau de la maison seulement) ? Sans ça, les appareils Tuya et Matter ne sont pas trouvés.")" "$([ "$INTERACTIVE" -eq 1 ] && echo y || echo n)"
+    fi
+    [ "$OPEN_DEVICES" = 1 ] || DEVICES_UNHEARD=1
+fi
+
 if [ "$INTERACTIVE" -eq 1 ] && [ -z "$IMPORT" ]; then
     ask IMPORT "$(t "File exported from another HomeSmart to import (homesmart-server export; empty: none):" "Fichier exporté d'un autre HomeSmart à importer (homesmart-server export ; vide : aucun) :")" ""
 fi
 [ -z "$IMPORT" ] || [ -f "$IMPORT" ] || die "$IMPORT $(t "not found" "introuvable")"
+
+# Recordings of the cameras: the service writes in its own folders only, so another one has to be
+# opened to it here. Always a subfolder, "homesmart", so as not to touch what the disk already holds;
+# absent (disk unplugged), nothing is recorded rather than filling the system's disk.
+REC_DROPIN=/etc/systemd/system/homesmart.service.d/recordings.conf
+REC_NOW="$(sed -n 's|^Environment=HOMESMART_FOOTAGE=\(.*\)/homesmart$|\1|p' "$REC_DROPIN" 2>/dev/null || true)"
+# Why a folder cannot hold the recordings (nothing: it can).
+recordings_refused() {
+    if ! [[ "$1" =~ ^(/[A-Za-z0-9._@+-]+)+$ ]] || [[ "$1/" == */../* || "$1/" == */./* ]]; then
+        t "a full path is needed, without spaces or accents (e.g. /mnt/videos)" "il faut un chemin complet, sans espace ni accent (ex. /mnt/videos)"; return
+    fi
+    case "$1/" in
+        /home/* | /root/* | /run/* | /tmp/* | /var/tmp/* | /dev/* | /proc/* | /sys/* | /boot/* | /etc/* | /usr/* | /bin/* | /sbin/* | /lib/* | /lib64/*)
+            t "the service has no access there: use a disk mounted under /mnt or /srv" "le service n'y a pas accès : prends un disque monté sous /mnt ou /srv"; return ;;
+    esac
+    [ -d "$1" ] || t "this folder does not exist (is the disk mounted?)" "ce dossier n'existe pas (le disque est-il monté ?)"
+}
+if [ "$INTERACTIVE" -eq 1 ] && [ -z "$RECORDINGS" ] && [ "$CONFIGURE_ACCESS" -eq 1 ]; then
+    while :; do
+        ask RECORDINGS "$(t "Folder for the cameras' recordings, on another disk for instance (Enter: with the server's data):" "Dossier des enregistrements des caméras, par exemple sur un autre disque (Entrée : avec les données du serveur) :")" "$REC_NOW"
+        [ -n "$RECORDINGS" ] && [ "$RECORDINGS" != default ] || break
+        RECORDINGS="${RECORDINGS%/}"
+        why="$(recordings_refused "$RECORDINGS")"
+        [ -n "$why" ] || break
+        warn "$RECORDINGS : $why"
+    done
+fi
+if [ -n "$RECORDINGS" ] && [ "$RECORDINGS" != default ]; then
+    RECORDINGS="${RECORDINGS%/}"
+    why="$(recordings_refused "$RECORDINGS")"
+    [ -z "$why" ] || die "$RECORDINGS : $why"
+fi
+
+# Time zone: the programmes (a heater, a lamp) follow the clock of the service. Rented and headless
+# machines are often in UTC, which would shift them by an hour or two without a word.
+ZONES=/usr/share/zoneinfo
+TZ_DROPIN=/etc/systemd/system/homesmart.service.d/timezone.conf
+system_zone() {
+    local z
+    z="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
+    [ -n "$z" ] || z="$(readlink -f /etc/localtime 2>/dev/null | sed -n 's|.*/zoneinfo/||p')"
+    printf '%s' "${z:-UTC}"
+}
+# The one the service already has, whoever set it (this script or a hand-written drop-in).
+service_zone() { systemctl show homesmart.service -p Environment --value 2>/dev/null | tr ' ' '\n' | sed -n 's/^TZ=//p' | tail -n 1 || true; }
+is_utc() { case "$1" in UTC | Etc/* | UCT | Zulu | Universal | GMT) return 0 ;; esac; return 1; }
+zone_exists() { [[ "$1" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] && { [ ! -d "$ZONES" ] || [ -f "$ZONES/$1" ]; }; }
+# First zone of the country of the system's language (fr_FR → Europe/Paris): a proposal, no more.
+zone_of_language() {
+    local country="${LC_ALL:-${LC_TIME:-${LANG:-}}}"
+    country="${country%%.*}"; country="${country#*_}"
+    [[ "$country" =~ ^[A-Z]{2}$ ]] || return 0
+    awk -v c="$country" '$1 == c { print $3; exit }' "$ZONES/zone.tab" 2>/dev/null || true
+}
+SYSTEM_ZONE="$(system_zone)"
+ZONE_NOW="$(service_zone)"
+ZONE_KNOWN=1 ZONE_CHOSEN=0
+FOLLOW_SYSTEM=0
+if [ "$ZONE" = system ]; then
+    ZONE="$SYSTEM_ZONE"
+    FOLLOW_SYSTEM=1
+elif [ -n "$ZONE" ]; then
+    zone_exists "$ZONE" || die "$(t "unknown time zone (e.g. Europe/Paris; list: timedatectl list-timezones)" "fuseau horaire inconnu (ex. Europe/Paris ; liste : timedatectl list-timezones)") : $ZONE"
+    ZONE_CHOSEN=1
+else
+    ZONE="${ZONE_NOW:-$SYSTEM_ZONE}"
+    if [ -z "$ZONE_NOW" ] && is_utc "$SYSTEM_ZONE"; then
+        ZONE_KNOWN=0
+        if [ "$INTERACTIVE" -eq 1 ]; then
+            guess="$(zone_of_language)"
+            while :; do
+                ask ZONE "$(t "This machine is on $SYSTEM_ZONE time. Time zone of the house, which the programmes follow (e.g. Europe/Paris):" "Cette machine est à l'heure $SYSTEM_ZONE. Fuseau horaire de la maison, que suivent les programmes (ex. Europe/Paris) :")" "${guess:-$SYSTEM_ZONE}"
+                zone_exists "$ZONE" && break
+                warn "$ZONE : $(t "unknown (list: timedatectl list-timezones)" "inconnu (liste : timedatectl list-timezones)")"
+            done
+            ZONE_KNOWN=1 ZONE_CHOSEN=1
+        fi
+    fi
+fi
 
 # --- Summary -------------------------------------------------------------------------------------
 yn() { [ "$1" = 1 ] && t "yes" "oui" || t "no" "non"; }
@@ -253,9 +495,20 @@ else
     note "$(t "Settings" "Réglages") :           $(t "kept" "gardés") (/etc/homesmart/server.json)"
 fi
 note "FFmpeg :             $(yn "$WITH_FFMPEG")"
-note "fail2ban :           $(yn "$WITH_F2B")"
+if [ "$F2B_HERE" -eq 1 ]; then
+    note "fail2ban :           $(t "already here" "déjà là"), $([ "$WITH_F2B" = 1 ] && t "HomeSmart rule: bans the addresses that keep failing to log in" "règle HomeSmart : bannit les adresses qui ratent leurs connexions en série" || t "no HomeSmart rule" "sans règle HomeSmart")"
+else
+    note "fail2ban :           $(yn "$WITH_F2B")"
+fi
+note "$(t "Time zone" "Fuseau horaire") :     $ZONE$([ "$ZONE_KNOWN" -eq 1 ] || t " (is it the house's? see --timezone)" " (est-ce celui de la maison ? voir --timezone)")"
 [ -n "$FIREWALL" ] && [ -n "$PORTS" ] && note "$(t "Firewall" "Pare-feu") ($FIREWALL) : $([ "$OPEN_FW" = 1 ] && echo "$(t "open" "ouvrir") $PORTS" || t "unchanged" "inchangé")"
+[ "$OPEN_DEVICES" = 1 ] && note "$(t "Devices heard" "Appareils entendus") : UDP $DEVICE_PORTS ($(t "home network only" "réseau de la maison seulement"))"
 [ -n "$IMPORT" ] && note "Import :             $IMPORT"
+case "$RECORDINGS" in
+    "") [ -n "$REC_NOW" ] && note "$(t "Recordings" "Enregistrements") :    $REC_NOW/homesmart ($(t "kept" "gardé"))" ;;
+    default) note "$(t "Recordings" "Enregistrements") :    /var/lib/homesmart/footage" ;;
+    *) note "$(t "Recordings" "Enregistrements") :    $RECORDINGS/homesmart" ;;
+esac
 if [ "$INTERACTIVE" -eq 1 ]; then
     ask_yn GO "$(t "Install now?" "Installer maintenant ?")" y
     [ "$GO" -eq 1 ] || die "$(t "nothing changed" "rien n'a été modifié")"
@@ -265,9 +518,15 @@ echo
 # --- Packages ------------------------------------------------------------------------------------
 # Not from a package's scripts: apt / dnf / pacman hold their lock while they run them (the
 # package declares its dependencies itself).
+# Under the gauge, the count of packages is read in the command's own output, kept in English for that.
+counted() {
+    if [ "$GAUGE" -eq 0 ]; then "$@"; return; fi
+    LC_ALL=C "$@" > >(tee -a "$G_PROG") 2>&1
+}
 pkgs=(ca-certificates)
 [ "$WITH_FFMPEG" -eq 1 ] && pkgs+=(ffmpeg)
-[ "$WITH_F2B" -eq 1 ] && pkgs+=(fail2ban)
+[ "$WITH_F2B" -eq 1 ] && [ "$F2B_HERE" -eq 0 ] && pkgs+=(fail2ban)
+[ -d "$ZONES" ] || pkgs+=(tzdata)
 case "$PROXY:$PM" in
     nginx:apt) pkgs+=(nginx certbot openssl) ;;
     nginx:dnf) pkgs+=(nginx certbot openssl) ;;
@@ -276,9 +535,31 @@ case "$PROXY:$PM" in
     apache:dnf) pkgs+=(httpd mod_ssl certbot openssl) ;;
     apache:pacman) pkgs+=(apache certbot openssl) ;;
 esac
+# Weight of each step, roughly the seconds it takes: packages count most when there are any to install.
+W_PKG=6
+[ "$PM" = package ] && W_PKG=1
+[ "${#pkgs[@]}" -gt 1 ] && [ "$PM" != package ] && W_PKG=60
+W_PROXY=0
+[ -n "$PROXY" ] && [ "$CONFIGURE_ACCESS" -eq 1 ] && W_PROXY=20
+W_IMPORT=0
+[ -n "$IMPORT" ] && W_IMPORT=5
+gauge_start $((W_PKG + 4 + 6 + W_IMPORT + 8 + W_PROXY + 3))
+
+step "$W_PKG" "$(t "packages" "paquets") : ${pkgs[*]}"
+G_KIND="$PM"
 case "$PM" in
-    # Waits for the dpkg lock (automatic updates often hold it right after boot).
-    apt) say "apt : ${pkgs[*]}"; DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y "${pkgs[@]}" ;;
+    # Waits for the dpkg lock (automatic updates often hold it right after boot). Configuration files
+    # changed by the administrator are kept: under the gauge, dpkg could not ask.
+    apt)
+        say "apt : ${pkgs[*]}"
+        apt_opts=(-o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+        if [ "$GAUGE" -eq 1 ]; then
+            exec 7>>"$G_PROG"
+            apt_opts+=(-o APT::Status-Fd=7)
+        fi
+        export DEBIAN_FRONTEND=noninteractive
+        busy apt-get "${apt_opts[@]}" install -y "${pkgs[@]}"
+        if [ "$GAUGE" -eq 1 ]; then exec 7>&-; fi ;;
     dnf)
         if [ "$WITH_FFMPEG" -eq 1 ] && ! dnf -q list --available ffmpeg >/dev/null 2>&1; then
             warn "$(t "ffmpeg is not in the enabled repositories: enable RPM Fusion (Fedora) or EPEL + RPM Fusion (RHEL/Rocky/Alma), then rerun" "ffmpeg n'est pas dans les dépôts activés : active RPM Fusion (Fedora) ou EPEL + RPM Fusion (RHEL/Rocky/Alma), puis relance")"
@@ -286,14 +567,15 @@ case "$PM" in
         fi
         if [ -n "$PROXY" ] && ! dnf -q list certbot >/dev/null 2>&1; then
             say "EPEL (certbot)"
-            dnf install -y epel-release || warn "$(t "EPEL could not be enabled: install certbot yourself" "EPEL n'a pas pu être activé : installe certbot toi-même")"
+            busy dnf install -y epel-release || warn "$(t "EPEL could not be enabled: install certbot yourself" "EPEL n'a pas pu être activé : installe certbot toi-même")"
         fi
-        say "dnf : ${pkgs[*]}"; dnf install -y "${pkgs[@]}" ;;
-    pacman) say "pacman : ${pkgs[*]}"; pacman -S --needed --noconfirm "${pkgs[@]}" ;;
+        say "dnf : ${pkgs[*]}"; busy counted dnf install -y "${pkgs[@]}" ;;
+    pacman) say "pacman : ${pkgs[*]}"; busy counted pacman -S --needed --noconfirm "${pkgs[@]}" ;;
     none) warn "$(t "unknown package manager: install these yourself" "gestionnaire de paquets inconnu : installe toi-même") : ${pkgs[*]}" ;;
 esac
 
 # --- User and folders ----------------------------------------------------------------------------
+step 4 "$(t "account, folders, programs" "compte, dossiers, programmes")"
 NOLOGIN="$(command -v nologin || echo /usr/sbin/nologin)"
 if ! id homesmart >/dev/null 2>&1; then
     say "$(t "system user homesmart" "utilisateur système homesmart")"
@@ -332,6 +614,7 @@ if [ "$PACKAGE" -eq 0 ]; then
 fi
 
 # --- Settings ------------------------------------------------------------------------------------
+step 6 "$(t "settings, data key, service" "réglages, clé des données, service")"
 if [ "$CONFIGURE_ACCESS" -eq 1 ] || [ ! -f /etc/homesmart/server.json ]; then
     if [ -f /etc/homesmart/server.json ]; then
         cp -p /etc/homesmart/server.json "/etc/homesmart/server.json.$(date +%Y%m%d-%H%M%S)"
@@ -411,6 +694,28 @@ chmod 0644 /etc/systemd/system/homesmart.service
 sed -e "s|@BIN@|$BIN|g" -e "s|@CREDENTIAL@|$CREDENTIAL|g" "$TEMPLATES/homesmart-admin" > /usr/local/sbin/homesmart-admin
 chmod 0755 /usr/local/sbin/homesmart-admin
 install -D -m 0644 "$TEMPLATES/logrotate/homesmart" /etc/logrotate.d/homesmart
+if [ "$RECORDINGS" = default ]; then
+    if [ -f "$REC_DROPIN" ]; then
+        rm -f "$REC_DROPIN"
+        say "$(t "recordings: back to /var/lib/homesmart/footage (the old ones stay in $REC_NOW/homesmart)" "enregistrements : retour dans /var/lib/homesmart/footage (les anciens restent dans $REC_NOW/homesmart)")"
+    fi
+elif [ -n "$RECORDINGS" ]; then
+    say "$(t "recordings" "enregistrements") : $RECORDINGS/homesmart"
+    install -d -m 0700 -o homesmart -g homesmart "$RECORDINGS/homesmart"
+    install -d -m 0755 "$(dirname "$REC_DROPIN")"
+    printf '# Written by install.sh --recordings\n[Service]\nEnvironment=HOMESMART_FOOTAGE=%s/homesmart\nReadWritePaths=-%s/homesmart\n' "$RECORDINGS" "$RECORDINGS" > "$REC_DROPIN"
+    chmod 0644 "$REC_DROPIN"
+    as_service test -w "$RECORDINGS/homesmart" || warn "$(t "the account homesmart cannot reach $RECORDINGS/homesmart: check the rights of the folders above it" "le compte homesmart n'atteint pas $RECORDINGS/homesmart : vérifie les droits des dossiers au-dessus")"
+fi
+# The time zone, for the service only: the clock of the machine is left alone.
+if [ "$FOLLOW_SYSTEM" -eq 1 ]; then
+    rm -f "$TZ_DROPIN"
+elif [ "$ZONE_CHOSEN" -eq 1 ] && [ "$ZONE" != "$ZONE_NOW" ]; then
+    say "$(t "time zone" "fuseau horaire") : $ZONE"
+    install -d -m 0755 "$(dirname "$TZ_DROPIN")"
+    printf '# Written by install.sh --timezone\n[Service]\nEnvironment=TZ=%s\n' "$ZONE" > "$TZ_DROPIN"
+    chmod 0644 "$TZ_DROPIN"
+fi
 # Updates from the signed releases (installed by this script only: a package updates through apt,
 # dnf or pacman). The service asks by dropping /var/lib/homesmart/update.request; root does the rest.
 UPDATES=0
@@ -421,7 +726,11 @@ if [ "$PACKAGE" -eq 0 ] && [ -f "$TEMPLATES/homesmart-update.service" ]; then
     install -m 0644 "$TEMPLATES/homesmart-update.path" /etc/systemd/system/homesmart-update.path
     chmod 0644 /etc/systemd/system/homesmart-update.service
 fi
-if command -v fail2ban-client >/dev/null; then
+if [ "$WITH_F2B" -eq 0 ] && [ -f /etc/fail2ban/jail.d/homesmart.local ]; then
+    say "fail2ban : $(t "HomeSmart rule removed" "règle HomeSmart retirée")"
+    rm -f /etc/fail2ban/jail.d/homesmart.local /etc/fail2ban/filter.d/homesmart.conf
+    systemctl reload fail2ban 2>/dev/null || true
+elif [ "$WITH_F2B" -eq 1 ] && command -v fail2ban-client >/dev/null; then
     say "fail2ban : $(t "HomeSmart filter and jail" "filtre et prison HomeSmart")"
     install -D -m 0644 "$TEMPLATES/fail2ban/filter.d/homesmart.conf" /etc/fail2ban/filter.d/homesmart.conf
     # The ban covers the server's own port (and 443 for nginx / Apache).
@@ -433,6 +742,8 @@ if command -v fail2ban-client >/dev/null; then
 fi
 
 systemctl daemon-reload
+ZONE_SET="$(service_zone)"
+[ "${ZONE_SET:-$SYSTEM_ZONE}" = "$ZONE" ] || warn "$(t "the service keeps the time zone $ZONE_SET, set by another file: systemctl cat homesmart" "le service garde le fuseau $ZONE_SET, réglé par un autre fichier : systemctl cat homesmart")"
 systemctl enable homesmart.service >/dev/null
 if [ "$UPDATES" -eq 1 ]; then
     systemctl enable --now homesmart-update.path >/dev/null 2>&1 || warn "$(t "homesmart-update.path did not start: updates from the web page unavailable" "homesmart-update.path n'a pas démarré : pas de mise à jour depuis la page")"
@@ -440,18 +751,75 @@ fi
 
 # --- Import --------------------------------------------------------------------------------------
 if [ -n "$IMPORT" ]; then
+    step "$W_IMPORT" "import"
     say "import $IMPORT"
     systemctl stop homesmart.service 2>/dev/null || true
-    /usr/local/sbin/homesmart-admin import "$IMPORT"
+    # It asks for the passphrase in the terminal.
+    gauge_clear
+    /usr/local/sbin/homesmart-admin import "$IMPORT" >&"$OUT" 2>&"$ERR"
 fi
 
-systemctl restart homesmart.service
+step 8 "$(t "starting the server" "démarrage du serveur")"
+# "Started" is said only of a server that stays up and answers on its port, three seconds in a row:
+# systemd calls a service that crashes and restarts in a loop "active" at the wrong moment.
+unit_says() { systemctl show homesmart.service -p "$1" --value 2>/dev/null || true; }
+port_answers() {
+    local host="${LISTEN_NOW%:*}"
+    host="${host#[}"; host="${host%]}"
+    case "$host" in 0.0.0.0) host=127.0.0.1 ;; ::) host=::1 ;; esac
+    (exec 3<>"/dev/tcp/$host/$PORT") 2>/dev/null
+}
+# 0: it answers; 1: it crashed or stopped; 2: it runs, but nothing on its port after a minute.
+wait_server() {
+    local good=0 before
+    before="$(unit_says NRestarts)"
+    for _ in $(seq 1 "${HOMESMART_START_TIMEOUT:-60}"); do
+        # Waiting for its next try, after a crash: systemd still knows how the last one ended.
+        case "$(unit_says ActiveState):$(unit_says SubState)" in failed:* | inactive:* | *:*auto-restart*) return 1 ;; esac
+        [ "$(unit_says NRestarts)" = "$before" ] || return 1
+        if [ "$(unit_says ActiveState)" = active ] && port_answers; then good=$((good + 1)); else good=0; fi
+        [ "$good" -lt 3 ] || return 0
+        sleep 1
+    done
+    return 2
+}
+# What systemd remembers of the end of the program, in plain words.
+why_stopped() {
+    local code status
+    code="$(unit_says ExecMainCode)" status="$(unit_says ExecMainStatus)"
+    # Already started again, those two are the new one's: the journal has the crash
+    # ("Main process exited, code=dumped, status=4/ILL").
+    if [ "${code:-0}" = 0 ]; then
+        code="$(journalctl -u homesmart.service -n 50 --no-pager -o cat 2>/dev/null | sed -n 's/.*code=\([a-z]*\), status=\([0-9]*\).*/\1 \2/p' | tail -n 1 || true)"
+        status="${code#* }"
+        case "$code" in killed* | dumped*) code=2 ;; *) code=1 ;; esac
+    fi
+    case "$code:$status" in
+        [23]:4) t "it was built with instructions this processor lacks (illegal instruction)" "il a été compilé avec des instructions que ce processeur n'a pas (instruction illégale)" ;;
+        [23]:9) t "it was killed, by the system when memory runs out most of the time" "il a été tué, le plus souvent par le système à court de mémoire" ;;
+        [23]:*) t "it crashed (signal $status)" "il a planté (signal $status)" ;;
+        *) t "it stopped with code ${status:-?}" "il s'est arrêté avec le code ${status:-?}" ;;
+    esac
+}
+systemctl restart homesmart.service || true
 say "$(t "waiting for the server…" "attente du serveur…")"
-for _ in $(seq 1 30); do
-    [ -f /var/lib/homesmart/tls/cert.pem ] && break
-    sleep 1
-done
+UP=0
+busy wait_server || UP=$?
+if [ "$UP" -eq 1 ]; then
+    why="$(why_stopped)"
+    last="$(journalctl -u homesmart.service -n 12 --no-pager -o cat 2>/dev/null || true)"
+    # Seen from a package manager, a failure here would leave the package half-installed.
+    if [ "$PACKAGE" -eq 1 ] && [ "$INTERACTIVE" -eq 0 ]; then
+        warn "$(t "HomeSmart is installed but does not start" "HomeSmart est installé mais ne démarre pas") : $why. journalctl -u homesmart -e"
+        exit 0
+    fi
+    printf '%s\n' "$last" | while IFS= read -r line; do note "$line"; done
+    die "$(t "HomeSmart is installed but does not start" "HomeSmart est installé mais ne démarre pas") : $why. $(t "Everything it said:" "Tout ce qu'il a dit :") journalctl -u homesmart -e. $(t "Once fixed, run this script again: what you answered is kept." "Une fois réglé, relance ce script : ce que tu as répondu est gardé.")"
+fi
 systemctl --no-pager --lines=5 status homesmart.service || true
+if [ "$UP" -eq 2 ]; then
+    warn "$(t "the service runs but does not answer on port $PORT yet: journalctl -u homesmart -e" "le service tourne mais ne répond pas encore sur le port $PORT : journalctl -u homesmart -e")"
+fi
 
 # --- nginx / Apache and the Let's Encrypt certificate --------------------------------------------
 ACME=/var/www/homesmart-acme
@@ -648,6 +1016,7 @@ if [ "$CONFIGURE_ACCESS" -eq 1 ]; then
 fi
 
 if [ -n "$PROXY" ] && [ "$CONFIGURE_ACCESS" -eq 1 ]; then
+    step "$W_PROXY" "$PROXY, $(t "certificate" "certificat") $DOMAIN"
     say "$PROXY : https://$DOMAIN → https://127.0.0.1:$PORT"
     install -d -m 0755 "$ACME" "$ACME/.well-known" "$ACME/.well-known/acme-challenge"
     selinux_proxy
@@ -675,7 +1044,7 @@ if [ -n "$PROXY" ] && [ "$CONFIGURE_ACCESS" -eq 1 ]; then
         [ "$PROXY" = apache ] && reload_cmd="systemctl reload $WEB_UNIT"
         mail=(--register-unsafely-without-email)
         [ -n "$EMAIL" ] && mail=(--email "$EMAIL")
-        if ! certbot certonly --webroot -w "$ACME" -d "$DOMAIN" --non-interactive --agree-tos "${mail[@]}" --deploy-hook "$reload_cmd"; then
+        if ! busy certbot certonly --webroot -w "$ACME" -d "$DOMAIN" --non-interactive --agree-tos "${mail[@]}" --deploy-hook "$reload_cmd"; then
             warn "$(t "no certificate yet: check that $DOMAIN points to your box and that ports 80 and 443 are forwarded to this machine, then rerun: sudo $0 --reconfigure" "pas encore de certificat : vérifie que $DOMAIN pointe vers ta box et que les ports 80 et 443 sont redirigés vers cette machine, puis relance : sudo $0 --reconfigure")"
             LE_DIR=""
         fi
@@ -692,6 +1061,7 @@ elif [ -n "$(ls /etc/nginx/homesmart-upstream.pem /etc/apache2/homesmart-upstrea
 fi
 
 # --- Firewall ------------------------------------------------------------------------------------
+step 3 "$(t "firewall, last checks" "pare-feu, dernières vérifications")"
 if [ "$OPEN_FW" = 1 ] && [ -n "$PORTS" ]; then
     case "$FIREWALL" in
         ufw) for p in $PORTS; do ufw allow "$p/tcp" >/dev/null; done; say "ufw : $PORTS/tcp" ;;
@@ -699,11 +1069,33 @@ if [ "$OPEN_FW" = 1 ] && [ -n "$PORTS" ]; then
     esac
 fi
 
+# One rule per range of home addresses (IPv6: mDNS only, and not when ufw leaves IPv6 alone).
+open_devices() {
+    local net p
+    case "$FIREWALL" in
+        ufw)
+            for net in $HOME_V4; do ufw allow proto udp from "$net" to any port "${DEVICE_PORTS// /,}" comment 'HomeSmart devices' >/dev/null || return 1; done
+            for net in $HOME_V6; do ufw allow proto udp from "$net" to any port 5353 comment 'HomeSmart devices' >/dev/null 2>&1 || true; done ;;
+        firewalld)
+            for net in $HOME_V4; do for p in $DEVICE_PORTS; do
+                firewall-cmd --permanent --add-rich-rule="rule family=\"ipv4\" source address=\"$net\" port port=\"$p\" protocol=\"udp\" accept" >/dev/null || return 1
+            done; done
+            for net in $HOME_V6; do firewall-cmd --permanent --add-rich-rule="rule family=\"ipv6\" source address=\"$net\" port port=\"5353\" protocol=\"udp\" accept" >/dev/null || true; done
+            firewall-cmd --reload >/dev/null ;;
+    esac
+}
+if [ "$OPEN_DEVICES" = 1 ]; then
+    if open_devices; then say "$FIREWALL : $DEVICE_PORTS/udp ($(t "home network" "réseau de la maison"))"
+    else warn "$(t "$FIREWALL refused the rule for the devices: see docs/SERVER.md, \"Firewall\"" "$FIREWALL a refusé la règle pour les appareils : voir docs/SERVER.md, « Firewall »")"; fi
+fi
+
 # --- What next -----------------------------------------------------------------------------------
 FP="$(as_service "$BIN" --data /var/lib/homesmart --settings /etc/homesmart/server.json --logs /var/log/homesmart fingerprint 2>/dev/null || true)"
 IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+gauge_stop
 echo
-say "$(t "HomeSmart server installed and started." "Serveur HomeSmart installé et démarré.")"
+if [ "$UP" -eq 0 ]; then say "$(t "HomeSmart server installed and started." "Serveur HomeSmart installé et démarré.")"
+else say "$(t "HomeSmart server installed, but it does not answer yet." "Serveur HomeSmart installé, mais il ne répond pas encore.")"; fi
 if [[ "$LISTEN_NOW" != 127.* && "$LISTEN_NOW" != "[::1]"* ]]; then
     note "$(t "Administration" "Administration") :  https://${IP:-$(hostname)}:$PORT/admin   ($(t "home network" "réseau de la maison"))"
 fi
@@ -722,5 +1114,7 @@ if [ "$OPEN_FW" != 1 ] && [ -n "$PORTS" ]; then
         firewalld) note "$(t "Firewall" "Pare-feu") :        $(for p in $PORTS; do printf 'sudo firewall-cmd --permanent --add-port=%s/tcp  ' "$p"; done)sudo firewall-cmd --reload" ;;
     esac
 fi
+[ "$DEVICES_UNHEARD" = 1 ] && note "$(t "Devices" "Appareils") :           $(t "$FIREWALL does not let them be heard (UDP $DEVICE_PORTS): Tuya and Matter devices will not be found. See docs/SERVER.md, \"Firewall\"." "$FIREWALL ne les laisse pas se faire entendre (UDP $DEVICE_PORTS) : les appareils Tuya et Matter ne seront pas trouvés. Voir docs/SERVER.md, « Firewall ».")"
+[ "$ZONE_KNOWN" -eq 1 ] || note "$(t "Time" "Heure") :              $(t "this machine is on $ZONE time: the programmes would follow it. For the house's: sudo homesmart-admin timezone Europe/Paris" "cette machine est à l'heure $ZONE : les programmes la suivraient. Pour celle de la maison : sudo homesmart-admin timezone Europe/Paris")"
 [ "$PACKAGE" -eq 1 ] && [ "$INTERACTIVE" -eq 0 ] && note "$(t "Access (home network, Internet through nginx or Apache)" "Accès (réseau de la maison, Internet par nginx ou Apache)") : sudo /usr/share/homesmart/install.sh --package --reconfigure"
 true

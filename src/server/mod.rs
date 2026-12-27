@@ -539,7 +539,7 @@ impl Server {
     }
 
     pub fn server_info(&self) -> crate::api::ServerInfo {
-        crate::api::ServerInfo { version: env!("CARGO_PKG_VERSION").into(), protocol: crate::api::PROTOCOL, host: tls::host_name().unwrap_or_default(), demo: self.demo }
+        crate::api::ServerInfo { version: env!("CARGO_PKG_VERSION").into(), protocol: crate::api::PROTOCOL, host: tls::host_name().unwrap_or_default(), demo: self.demo, zone: Some(crate::api::local_zone()) }
     }
 
     /// Écoute sur les adresses réglées (HTTPS) ; ne rend la main qu'en cas d'erreur d'écoute.

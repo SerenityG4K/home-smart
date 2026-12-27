@@ -1,4 +1,5 @@
-//! Vue « Enregistrements » d'une caméra : sa carte SD, jour par jour, en lecture seule.
+//! Vue « Enregistrements » d'une caméra, jour par jour : ceux que HomeSmart garde sur son disque, ou
+//! ceux de sa carte SD, en lecture seule.
 //!
 //! Frise de la journée (molette : zoom, glisser : se déplacer, clic : relire à partir de là),
 //! liste des séquences avec vignettes, relecture continue d'une séquence à l'autre (la caméra
@@ -14,8 +15,10 @@ use eframe::egui::{
     StrokeKind, Ui,
 };
 use homesmart::camera::playback::{self, Clip, DayFootage};
-use homesmart::camera::Frame;
-use homesmart::hub::{CameraView, PlaybackView, Source};
+use homesmart::camera::{Brand, Frame};
+use homesmart::hub::{CameraView, PlaybackView, RecordState, Source};
+use homesmart::camera::footage::RecordMode;
+use homesmart::kinds::fmt_bytes;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,13 +27,26 @@ use std::time::{Duration, Instant};
 const THUMB: (u32, u32) = (192, 108);
 /// La journée en cours est réanalysée au-delà de ce délai.
 const TODAY_STALE: Duration = Duration::from_secs(120);
+/// Idem pour le disque de HomeSmart, que relire ne coûte rien.
+const LOCAL_STALE: Duration = Duration::from_secs(5);
 /// Zoom maximal de la frise : 5 minutes à l'écran.
 const MIN_SPAN: f64 = 300.0;
+
+/// D'où viennent les enregistrements affichés.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::gui) enum Origin {
+    /// Le disque de HomeSmart.
+    Disk,
+    Card,
+}
 
 #[derive(Default)]
 pub(in crate::gui) struct RecUi {
     /// Caméra affichée (tout repart de zéro quand elle change).
     cam: String,
+    /// Disque ou carte SD (`None` : pas encore décidé).
+    pub origin: Option<Origin>,
+    opened_at: Option<Instant>,
     pub date: Option<NaiveDate>,
     days: Arc<Mutex<HashMap<NaiveDate, DayScan>>>,
     presence: Arc<Mutex<Presence>>,
@@ -75,6 +91,23 @@ struct Thumbs {
     wanted: Vec<DateTime<Utc>>,
     /// Début de séquence → image (`None` : échec, on ne réessaie pas).
     frames: HashMap<i64, Option<Arc<Frame>>>,
+}
+
+impl RecUi {
+    /// Vidéos effacées : les journées affichées se relisent.
+    pub(super) fn forget_days(&mut self) {
+        self.days.lock().unwrap().clear();
+        self.presence.lock().unwrap().days.clear();
+        self.current = None;
+    }
+
+    fn on_disk(&self) -> bool {
+        self.origin == Some(Origin::Disk)
+    }
+
+    fn stale(&self) -> Duration {
+        if self.on_disk() { LOCAL_STALE } else { TODAY_STALE }
+    }
 }
 
 fn local(t: DateTime<Utc>) -> DateTime<Local> {
@@ -192,14 +225,16 @@ impl App {
     /// La vue entière : jours, image, commandes de lecture, frise, liste des séquences.
     pub(in crate::gui) fn recordings_view(&mut self, ui: &mut Ui, c: &CameraView) {
         if self.cams.rec.cam != c.id {
-            // Autre caméra : le son de la précédente se coupe avec elle.
-            if self.cams.rec.player.is_some() {
-                let _ = self.hub.set_playback_audio(&self.cams.rec.cam, None, Source::User);
-            }
-            let (date, autoplay, autosound) = (self.cams.rec.date, self.cams.rec.autoplay, self.cams.rec.autosound);
-            self.cams.rec = RecUi { cam: c.id.clone(), date, autoplay, autosound, ..RecUi::default() };
+            self.rec_reset(&c.id, None);
         }
         self.cams.rec.shown_at = Some(Instant::now());
+        if self.cams.rec.origin.is_none() {
+            self.cams.rec.origin = self.rec_origin(c);
+            if self.cams.rec.origin.is_none() {
+                ui.spinner();
+                return;
+            }
+        }
         let today = Local::now().date_naive();
         let date = *self.cams.rec.date.get_or_insert(today);
         self.rec_ensure_day(&c.id, date, today, false);
@@ -207,7 +242,9 @@ impl App {
         let (day, loading, error) = {
             let days = self.cams.rec.days.lock().unwrap();
             let s = days.get(&date);
-            (s.and_then(|s| s.data.clone()), s.is_some_and(|s| s.loading), s.and_then(|s| s.error.clone()))
+            // Le disque se relit sans cesse, et aussitôt : rien ne le montre une fois affiché.
+            let loading = s.is_some_and(|s| s.loading && !(self.cams.rec.on_disk() && s.data.is_some()));
+            (s.and_then(|s| s.data.clone()), loading, s.and_then(|s| s.error.clone()))
         };
         if let Some(d) = day.as_ref().filter(|d| self.cams.rec.autoplay && d.complete && !d.clips.is_empty()) {
             self.cams.rec.autoplay = false;
@@ -276,6 +313,32 @@ impl App {
         self.rec_pump_thumbs(&c.id, loading || (pb.active && !pb.playing));
         if loading || pb.active || pb.exporting {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
+        } else if self.cams.rec.on_disk() && date == today {
+            ui.ctx().request_repaint_after(LOCAL_STALE);
+        }
+    }
+
+    /// Repart de zéro pour cette caméra ; le jour choisi reste.
+    fn rec_reset(&mut self, id: &str, origin: Option<Origin>) {
+        // Le son de la relecture précédente se coupe avec elle.
+        if self.cams.rec.player.is_some() {
+            let _ = self.hub.set_playback_audio(&self.cams.rec.cam, None, Source::User);
+        }
+        let old = std::mem::take(&mut self.cams.rec);
+        self.cams.rec = RecUi { cam: id.to_string(), origin: origin.or(old.origin.filter(|_| old.cam.is_empty())), opened_at: Some(Instant::now()), date: old.date, autoplay: old.autoplay, autosound: old.autosound, ..RecUi::default() };
+    }
+
+    /// Le disque si HomeSmart y a (ou y met) quelque chose de cette caméra, sinon sa carte SD. `None` :
+    /// le serveur n'a pas encore répondu.
+    fn rec_origin(&mut self, c: &CameraView) -> Option<Origin> {
+        if c.rec.config.mode != RecordMode::Off || c.brand == Brand::Tapo {
+            return Some(Origin::Disk);
+        }
+        match self.hub.recording() {
+            Some(v) if v.cameras.iter().any(|u| u.camera.as_deref() == Some(c.id.as_str())) => Some(Origin::Disk),
+            Some(_) => Some(Origin::Card),
+            // Un serveur plus ancien ne répondra pas.
+            None => self.cams.rec.opened_at.is_some_and(|t| t.elapsed() > Duration::from_secs(3)).then_some(Origin::Card),
         }
     }
 
@@ -323,6 +386,7 @@ impl App {
 
     /// Analyse la journée si besoin (première fois, journée en cours périmée, ou `force`).
     fn rec_ensure_day(&mut self, id: &str, date: NaiveDate, today: NaiveDate, force: bool) {
+        let (stale, disk) = (self.cams.rec.stale(), self.cams.rec.on_disk());
         let prev = {
             let mut days = self.cams.rec.days.lock().unwrap();
             let e = days.entry(date).or_default();
@@ -331,7 +395,7 @@ impl App {
             }
             // Une journée passée ne change plus ; celle en cours se réanalyse de temps en temps ;
             // après un échec, on attend un peu avant de réessayer tout seul.
-            let fresh = e.at.is_some_and(|t| date != today || t.elapsed() <= TODAY_STALE);
+            let fresh = e.at.is_some_and(|t| date != today || t.elapsed() <= stale);
             let after_error = e.error.is_some() && e.at.is_some_and(|t| t.elapsed() < Duration::from_secs(30));
             if !force && (after_error || (e.data.is_some() && fresh)) {
                 return;
@@ -353,7 +417,7 @@ impl App {
                     }
                 }
             };
-            let r = hub.camera_scan_day(&id, date, prev, progress).await;
+            let r = if disk { hub.footage_day(&id, date).await } else { hub.camera_scan_day(&id, date, prev, progress).await };
             {
                 let mut days = slot.lock().unwrap();
                 let e = days.entry(date).or_default();
@@ -376,6 +440,7 @@ impl App {
         if busy {
             return;
         }
+        let (stale, disk) = (self.cams.rec.stale(), self.cams.rec.on_disk());
         let dates: Vec<NaiveDate> = {
             let mut p = self.cams.rec.presence.lock().unwrap();
             if p.loading {
@@ -385,7 +450,7 @@ impl App {
                 .into_iter()
                 .filter(|d| match p.days.get(d) {
                     None => true,
-                    Some((_, at)) => *d == today && at.elapsed() > TODAY_STALE,
+                    Some((_, at)) => *d == today && at.elapsed() > stale,
                 })
                 .collect();
             if want.is_empty() {
@@ -396,7 +461,7 @@ impl App {
         };
         let (hub, slot, ctx, id) = (self.hub.clone(), self.cams.rec.presence.clone(), self.ctx.clone(), id.to_string());
         self.rt.spawn(async move {
-            let r = hub.camera_recording_days(&id, dates.clone()).await;
+            let r = if disk { hub.footage_days(&id, dates.clone()).await } else { hub.camera_recording_days(&id, dates.clone()).await };
             let mut p = slot.lock().unwrap();
             p.loading = false;
             let now = Instant::now();
@@ -445,10 +510,11 @@ impl App {
             t.busy = true;
             at
         };
-        let (hub, slot, ctx, id) = (self.hub.clone(), self.cams.rec.thumbs.clone(), self.ctx.clone(), id.to_string());
+        let (hub, slot, ctx, id, disk) = (self.hub.clone(), self.cams.rec.thumbs.clone(), self.ctx.clone(), id.to_string(), self.cams.rec.on_disk());
         self.rt.spawn(async move {
             // Une seconde après le début : la première image est parfois encore un fondu.
-            let r = hub.camera_thumbnail(&id, at + chrono::Duration::seconds(1), THUMB.0, THUMB.1).await;
+            let t = at + chrono::Duration::seconds(1);
+            let r = if disk { hub.footage_thumbnail(&id, t, THUMB.0, THUMB.1).await } else { hub.camera_thumbnail(&id, t, THUMB.0, THUMB.1).await };
             let mut t = slot.lock().unwrap();
             t.busy = false;
             t.frames.insert(at.timestamp(), r.ok().map(Arc::new));
@@ -468,7 +534,12 @@ impl App {
         let end = playback::day_window(date).map_or(clip.end, |(_, e)| e.min(Utc::now())).max(clip.end);
         self.cams.rec.current = Some(clip);
         self.cams.rec.scrolled_to = None;
-        if let Err(e) = self.hub.camera_play_recording(&c.id, local(at), local(end), local(at), Source::User) {
+        let r = if self.cams.rec.on_disk() {
+            self.hub.play_footage(&c.id, local(at), local(end), Source::User)
+        } else {
+            self.hub.camera_play_recording(&c.id, local(at), local(end), local(at), Source::User)
+        };
+        if let Err(e) = r {
             self.toast(format!("Relecture impossible : {e:#}"), true);
         }
     }
@@ -520,7 +591,12 @@ impl App {
 
     fn rec_export(&mut self, c: &CameraView, clip: Clip) {
         let one = chrono::Duration::seconds(1);
-        if let Err(e) = self.hub.camera_export_recording(&c.id, local(clip.start - one), local(clip.end + one), Source::User) {
+        let r = if self.cams.rec.on_disk() {
+            self.hub.export_footage(&c.id, local(clip.start), local(clip.end), Source::User)
+        } else {
+            self.hub.camera_export_recording(&c.id, local(clip.start - one), local(clip.end + one), Source::User)
+        };
+        if let Err(e) = r {
             self.toast(format!("Export impossible : {e:#}"), true);
         }
     }
@@ -540,8 +616,17 @@ impl App {
         let presence: HashMap<NaiveDate, Option<bool>> = self.cams.rec.presence.lock().unwrap().days.iter().map(|(d, (h, _))| (*d, *h)).collect();
         let mut pick = None;
         let mut rescan = false;
+        let mut switch = None;
+        let disk = self.cams.rec.on_disk();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            // La carte SD d'une Tapo ne se relit pas en local.
+            if c.brand != Brand::Tapo {
+                if let Some(i) = widgets::segmented(ui, &["Disque", "Carte SD"], Some(!disk as usize), theme::accent()) {
+                    switch = Some(if i == 0 { Origin::Disk } else { Origin::Card });
+                }
+                ui.add_space(10.0);
+            }
             if ui.add(egui::Button::new("◀").min_size(vec2(30.0, 30.0))).on_hover_text("Semaine précédente").clicked() {
                 pick = date.checked_sub_signed(chrono::Duration::days(7));
             }
@@ -562,6 +647,7 @@ impl App {
             }
             ui.add_space(10.0);
             let summary = match day {
+                None if disk => long_date(date),
                 Some(d) if loading && !d.complete => format!("Analyse de la carte SD… {:.0} %", d.progress * 100.0),
                 None if loading => "Analyse de la carte SD…".to_string(),
                 Some(d) if d.clips.is_empty() => format!("{} · aucune séquence", long_date(date)),
@@ -574,13 +660,24 @@ impl App {
                 ),
                 None => long_date(date),
             };
+            // Pas la place à côté des jours : à la ligne entier, plutôt que coupé en deux.
+            let wide = ui.painter().layout_no_wrap(summary.clone(), egui::FontId::proportional(12.5), theme::muted()).size().x;
+            if ui.available_size_before_wrap().x < wide + 40.0 {
+                ui.end_row();
+            }
             ui.label(RichText::new(summary).size(12.5).color(theme::muted()));
             if loading {
                 ui.spinner();
-            } else if widgets::icon_button(ui, Icon::Refresh, 28.0).on_hover_text("Réanalyser la carte pour ce jour").clicked() {
+            } else if !disk && widgets::icon_button(ui, Icon::Refresh, 28.0).on_hover_text("Réanalyser la carte pour ce jour").clicked() {
                 rescan = true;
             }
         });
+        if let Some(o) = switch.filter(|o| self.cams.rec.origin != Some(*o)) {
+            let _ = self.hub.camera_stop_playback(&c.id, Source::User);
+            self.rec_reset(&c.id, Some(o));
+            self.cams.rec.shown_at = Some(Instant::now());
+            return;
+        }
         if let Some(d) = pick.filter(|d| *d <= today) {
             self.rec_set_date(c, d);
         }
@@ -609,19 +706,30 @@ impl App {
         }
         if !started {
             let ffmpeg = self.hub.ffmpeg_status().path.is_some();
+            let disk = self.cams.rec.on_disk();
             let clips = day.map(|d| d.clips.as_slice()).unwrap_or(&[]);
-            icons::paint(&p, Rect::from_center_size(rect.center() - vec2(0.0, 46.0), vec2(42.0, 42.0)), Icon::Film, theme::faint());
+            icons::paint(&p, Rect::from_center_size(rect.center() - vec2(0.0, 46.0), vec2(42.0, 42.0)), Icon::Film, Color32::from_gray(130));
             let msg = if !ffmpeg {
                 "FFmpeg est nécessaire pour relire les enregistrements (H.265) : installe-le ci-dessous."
             } else if day.is_none_or(|d| !d.complete) && clips.is_empty() {
-                "Lecture de la carte SD…"
+                if disk { "Lecture des enregistrements…" } else { "Lecture de la carte SD…" }
+            } else if clips.is_empty() && disk && c.rec.config.mode == RecordMode::Off {
+                "HomeSmart n'enregistre pas cette caméra pour l'instant."
             } else if clips.is_empty() {
                 "Aucune séquence enregistrée ce jour-là."
             } else {
                 "Choisis une séquence dans la liste, ou clique sur la frise."
             };
-            let g = p.layout(msg.to_string(), FontId::proportional(13.5), theme::muted(), (rect.width() - 60.0).max(120.0));
-            p.galley(pos2(rect.center().x - g.size().x / 2.0, rect.center().y - 10.0), g, theme::muted());
+            // Le fond est noir dans les deux thèmes.
+            let ink = Color32::from_gray(175);
+            let g = p.layout(msg.to_string(), FontId::proportional(13.5), ink, (rect.width() - 60.0).max(120.0));
+            p.galley(pos2(rect.center().x - g.size().x / 2.0, rect.center().y - 10.0), g, ink);
+            if clips.is_empty() && disk && c.rec.config.mode == RecordMode::Off && day.is_some() {
+                let br = Rect::from_center_size(pos2(rect.center().x, rect.center().y + 34.0), vec2(210.0, 36.0));
+                if ui.place(br, widgets::primary_button("Régler l'enregistrement", theme::accent())).clicked() {
+                    self.rec_open_settings();
+                }
+            }
             if let (true, Some(last)) = (ffmpeg, clips.last()) {
                 let label = format!("Relire la dernière séquence ({})", local(last.start).format("%H:%M"));
                 let bw = ui.painter().layout_no_wrap(label.clone(), theme::bold(14.0), theme::bg()).size().x + 32.0;
@@ -640,6 +748,8 @@ impl App {
             Some(format!("Relecture impossible : {e}"))
         } else if pb.active && !pb.playing {
             Some("Chargement de la séquence…".to_string())
+        } else if pb.ended && pb.local && date == Local::now().date_naive() {
+            Some("Fin de ce qui est enregistré pour l'instant".to_string())
         } else if pb.ended {
             Some("Fin des enregistrements de la journée".to_string())
         } else {
@@ -756,7 +866,11 @@ impl App {
                     let text = if room > 250.0 { format!("Export {when} · {:.0} %", pb.export_progress * 100.0) } else { format!("{:.0} %", pb.export_progress * 100.0) };
                     ui.add(egui::ProgressBar::new(pb.export_progress).desired_width((room - 80.0).clamp(60.0, 170.0)).text(text));
                 } else if let Some(i) = idx {
-                    let tip = "Copie la séquence sur le PC en .mp4 (dossier Vidéos\\HomeSmart), sans ré-encodage. La caméra la diffuse à vitesse réelle : compter sa durée.";
+                    let tip = if self.cams.rec.on_disk() {
+                        "Copie la séquence sur ce PC en .mp4 (dossier Vidéos\\HomeSmart), sans ré-encodage."
+                    } else {
+                        "Copie la séquence sur le PC en .mp4 (dossier Vidéos\\HomeSmart), sans ré-encodage. La caméra la diffuse à vitesse réelle : compter sa durée."
+                    };
                     let clicked = if room >= 200.0 {
                         let b = ui.add(egui::Button::new("        Exporter la séquence").min_size(vec2(0.0, 32.0))).on_hover_text(tip);
                         icons::paint(ui.painter(), Rect::from_center_size(b.rect.left_center() + vec2(18.0, 0.0), vec2(15.0, 15.0)), Icon::Download, theme::muted());
@@ -936,7 +1050,7 @@ impl App {
                 }
             }
         }
-        if loading && clips.is_empty() {
+        if loading && clips.is_empty() && !self.cams.rec.on_disk() {
             p.text(rect.center(), Align2::CENTER_CENTER, "Analyse de la carte SD…", FontId::proportional(12.0), theme::muted());
         }
         // Tête de lecture.
@@ -987,7 +1101,8 @@ impl App {
         }
         if let Some(e) = error {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("Carte SD illisible : {e}")).size(12.5).color(theme::warn()));
+                let what = if self.cams.rec.on_disk() { "Enregistrements illisibles" } else { "Carte SD illisible" };
+                ui.label(RichText::new(format!("{what} : {e}")).size(12.5).color(theme::warn()));
                 if ui.small_button("Réessayer").clicked() {
                     self.rec_ensure_day(&c.id, date, today, true);
                 }
@@ -1001,11 +1116,42 @@ impl App {
                 }
             });
         }
+        if self.cams.rec.on_disk() {
+            self.rec_disk_note(ui, c);
+            return;
+        }
         ui.label(
             RichText::new("Lecture seule : formatage, rétention et mode d'enregistrement de la carte ne sont pas accessibles en local sur ce modèle.")
                 .size(12.0)
                 .color(theme::faint()),
         );
+    }
+
+    /// État de l'enregistrement sur le disque, et ce qu'il y reste de place.
+    fn rec_disk_note(&mut self, ui: &mut Ui, c: &CameraView) {
+        let mut open = false;
+        ui.horizontal_wrapped(|ui| {
+            if c.rec.state == RecordState::Failing {
+                let why = c.rec.error.clone().unwrap_or_else(|| "raison inconnue".into());
+                ui.label(RichText::new(format!("L'enregistrement est arrêté : {why}")).size(12.5).color(theme::warn()));
+            } else if let Some(v) = self.hub.recording() {
+                let mut text = format!("{} sur {} Go réservés", fmt_bytes(v.used), v.settings.limit_gb);
+                if let Some(d) = v.days {
+                    text += &format!(", de quoi garder {}", super::record_ui::lasting(d));
+                }
+                ui.label(RichText::new(text + ".").size(12.5).color(theme::faint()));
+            }
+            open = ui.small_button("Régler").on_hover_text("Quand enregistrer, et la place réservée").clicked();
+        });
+        if open {
+            self.rec_open_settings();
+        }
+    }
+
+    /// Retour au direct, sur les réglages d'enregistrement de cette caméra.
+    fn rec_open_settings(&mut self) {
+        let _ = self.hub.camera_stop_playback(&self.cams.rec.cam, Source::User);
+        (self.cams.rec_mode, self.cams.wide, self.cams.side_tab, self.cams.record.open) = (false, false, 2, true);
     }
 
     /// Liste des séquences, de la plus récente à la plus ancienne, regroupées par heure.
@@ -1023,7 +1169,11 @@ impl App {
         });
         ui.add_space(6.0);
         if clips.is_empty() {
-            let msg = if loading { "Recherche des séquences sur la carte…" } else { "Aucune séquence ce jour-là." };
+            let msg = match (loading, self.cams.rec.on_disk()) {
+                (true, false) => "Recherche des séquences sur la carte…",
+                (true, true) => "Lecture des enregistrements…",
+                _ => "Aucune séquence ce jour-là.",
+            };
             ui.label(RichText::new(msg).size(12.5).color(theme::muted()));
             return;
         }

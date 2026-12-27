@@ -7,8 +7,11 @@ import 'package:homesmart_mobile/api/ha.dart';
 import 'package:homesmart_mobile/api/models.dart';
 import 'package:homesmart_mobile/api/native.dart';
 import 'package:homesmart_mobile/api/protocol.dart';
+import 'package:homesmart_mobile/api/recording.dart';
 import 'package:homesmart_mobile/ui/freebox_page.dart';
 import 'package:homesmart_mobile/ui/ha_form.dart';
+import 'package:homesmart_mobile/ui/recordings_page.dart';
+import 'package:homesmart_mobile/ui/theme.dart';
 import 'package:material_ui/material_ui.dart';
 
 Uint8List _camMsg(int kind, String cam, List<int> rest) => Uint8List.fromList([kind, utf8.encode(cam).length, ...utf8.encode(cam), ...rest]);
@@ -164,6 +167,40 @@ void main() {
     expect((z.pairing.left, z.pairing.found.single.done, z.pairing.question), (42, true, 'Code ?'));
     expect((Protocol.of('zb-1'), Protocol.of('ha-1')), (Protocol.zigbee, null));
     expect((Protocol.bridgeOf('mt-51a70003-4'), Protocol.bridgeOf('mt-51a70003'), Protocol.bridgeOf('mq-a-b')), ('mt-51a70003', null, null));
+  });
+
+  test('enregistrements : réglages, place, séquences', () {
+    final rec = RecordInfo.fromJson({
+      'config': {'mode': 'event', 'quality': 'sub', 'audio': false, 'before_s': 5, 'after_s': 15},
+      'state': 'watching',
+    });
+    expect((rec.mode, rec.hd, rec.audio, rec.recording), (RecordMode.event, false, false, false));
+    expect(rec.withValue('quality', 'main'), {'mode': 'event', 'quality': 'main', 'audio': false, 'before_s': 5, 'after_s': 15}, reason: 'le reste ne change pas');
+    // Serveur plus ancien : rien sur l'enregistrement.
+    expect(RecordInfo.fromJson(null).mode, RecordMode.off);
+    final place = RecordingInfo.fromJson({
+      'settings': {'limit_gb': 20}, 'folder': '/var/lib/homesmart/footage', 'used': 12400000000, 'free': 80000000000, 'days': 6.2,
+      'cameras': [{'folder': 'cam-a', 'camera': 'cam-a', 'name': 'Salon', 'bytes': 12400000000}, {'folder': 'vieille', 'camera': null, 'name': 'vieille', 'bytes': 5}],
+    });
+    expect(place.summary, '12,4 Go sur 20 Go, de quoi garder environ 6 jours');
+    expect(place.perCamera, {'cam-a': (12400000000, 'cam-a')});
+    final clips = Clip.listOf({'clips': [{'start': '2026-12-20T10:00:00Z', 'end': '2026-12-20T10:05:00Z'}, {'start': 'illisible'}]});
+    expect((clips.single.secs, clips.single.contains(DateTime.utc(2026, 12, 20, 10, 4))), (300, true));
+    expect((dayLabel(DateTime(2026, 12, 27), DateTime(2026, 12, 27)), dayLabel(DateTime(2026, 12, 26), DateTime(2026, 12, 27)), dayLabel(DateTime(2026, 12, 20), DateTime(2026, 12, 27))), ('Aujourd\'hui', 'Hier', 'dim. 20'));
+  });
+
+  test('une barre de progression se distingue de sa piste', () {
+    final t = buildTheme().progressIndicatorTheme;
+    expect(t.linearTrackColor, isNotNull);
+    expect(t.linearTrackColor, isNot(t.color));
+  });
+
+  testWidgets('la frise d\'une journée relit à l\'heure touchée', (tester) async {
+    DateTime? asked;
+    final day = DateTime(2026, 12, 20);
+    await tester.pumpWidget(MaterialApp(home: Center(child: SizedBox(width: 240, child: DayBar(date: day, clips: [Clip(DateTime(2026, 12, 20, 6), DateTime(2026, 12, 20, 12))], position: DateTime(2026, 12, 20, 7), onSeek: (t) => asked = t)))));
+    await tester.tapAt(tester.getTopLeft(find.byType(DayBar)) + const Offset(100, 10));
+    expect(asked, DateTime(2026, 12, 20, 10));
   });
 
   test('journal (journal_sync)', () {

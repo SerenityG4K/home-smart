@@ -61,12 +61,12 @@ pub(super) fn clean(cmd: &mut std::process::Command, module: &Path) {
 impl Process {
     /// Lance l'hôte et lui donne ses données (`init`). Les événements arrivent par le canal rendu,
     /// qui se ferme quand le processus s'arrête.
-    pub fn start(module: &Path, init: &Value) -> Result<(Process, mpsc::UnboundedReceiver<Value>)> {
+    pub fn start(module: &Path, python: &Path, init: &Value) -> Result<(Process, mpsc::UnboundedReceiver<Value>)> {
         let script = module.join("host.py");
         if std::fs::read_to_string(&script).ok().as_deref() != Some(HOST) {
             std::fs::write(&script, HOST).with_context(|| format!("écriture de {}", script.display()))?;
         }
-        let mut cmd = std::process::Command::new(super::install::python(module));
+        let mut cmd = std::process::Command::new(python);
         clean(&mut cmd, module);
         // -I : ni dossier courant ni variables PYTHON* ; les bibliothèques viennent du module seul.
         cmd.args(["-I", "-X", "utf8"]).arg(&script).env("UV_PYTHON_DOWNLOADS", "never").current_dir(module);
@@ -126,7 +126,7 @@ impl Process {
         Ok((Process { tx, pending, next: AtomicU64::new(1), child: tokio::sync::Mutex::new(child), errors }, heard))
     }
 
-    async fn call(&self, cmd: &str, args: Value, within: Duration) -> Result<Value> {
+    pub async fn call(&self, cmd: &str, args: Value, within: Duration) -> Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let mut m = args;
         m["id"] = json!(id);
@@ -148,8 +148,17 @@ impl Process {
         }
     }
 
+    /// Demande l'arrêt et l'attend ; coupe le processus s'il tarde.
+    pub async fn stop(&self) {
+        let _ = self.tx.send(json!({ "cmd": "stop" }).to_string());
+        let mut child = self.child.lock().await;
+        if tokio::time::timeout(STOP_WITHIN, child.wait()).await.is_err() {
+            let _ = child.kill().await;
+        }
+    }
+
     /// Dernière erreur écrite par l'hôte, pour dire pourquoi il s'est arrêté.
-    fn last_error(&self) -> Option<String> {
+    pub fn last_error(&self) -> Option<String> {
         let k = self.errors.lock().unwrap();
         k.iter().rev().find(|l| !l.trim().is_empty() && !l.starts_with(' ')).cloned()
     }
@@ -171,16 +180,10 @@ impl Link {
         }
     }
 
-    /// Demande l'arrêt et l'attend ; coupe le processus s'il tarde.
     pub async fn stop(&self) {
-        let p = match self {
-            Link::Process(p) => p,
-            Link::Sim(s) => return s.stop(),
-        };
-        let _ = p.tx.send(json!({ "cmd": "stop" }).to_string());
-        let mut child = p.child.lock().await;
-        if tokio::time::timeout(STOP_WITHIN, child.wait()).await.is_err() {
-            let _ = child.kill().await;
+        match self {
+            Link::Process(p) => p.stop().await,
+            Link::Sim(s) => s.stop(),
         }
     }
 }

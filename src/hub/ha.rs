@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+mod update;
+
 /// Le module dans le journal et les événements.
 pub const HA_ID: &str = "integrations";
 
@@ -38,6 +40,7 @@ pub(super) struct HaHub {
     told: HashMap<String, String>,
     /// Formulaires ouverts : ce qu'ils font.
     flows: HashMap<String, HaOpen>,
+    upd: update::Upd,
 }
 
 impl Hub {
@@ -76,6 +79,7 @@ impl Hub {
 
     /// Active le module : il s'installe s'il manque, puis démarre. Relancé après un échec, il réessaie.
     pub fn ha_install(self: &Arc<Self>, source: Source) -> Result<()> {
+        self.ha_busy()?;
         if matches!(self.ha().state, HaState::Installing | HaState::Starting | HaState::Ready) {
             bail!("le module des intégrations est déjà installé, ou en cours d'installation");
         }
@@ -95,6 +99,7 @@ impl Hub {
     }
 
     pub async fn ha_restart(self: &Arc<Self>, source: Source) -> Result<()> {
+        self.ha_busy()?;
         if self.config.lock().unwrap().ha.is_none() {
             bail!("le module des intégrations n'est pas installé");
         }
@@ -109,6 +114,7 @@ impl Hub {
 
     /// Retire le module : intégrations, appareils, mots de passe et programmes compris.
     pub async fn ha_remove_module(self: &Arc<Self>, source: Source) -> Result<()> {
+        self.ha_busy()?;
         if self.ha().state == HaState::Installing {
             bail!("installation en cours : attends la fin");
         }
@@ -130,9 +136,9 @@ impl Hub {
             c.scenarios.retain(|s| !s.device.starts_with(ha::ID_PREFIX));
         }
         self.persist();
-        let (store, work) = (ha::store_path(&self.config_path), ha::work_dir(&self.config_path));
+        let (store, before, work) = (ha::store_path(&self.config_path), ha::before_path(&self.config_path), ha::work_dir(&self.config_path));
         let cleaned = tokio::task::spawn_blocking(move || -> Result<()> {
-            for p in [&store] {
+            for p in [&store, &before] {
                 if p.exists() {
                     std::fs::remove_file(p).with_context(|| format!("suppression de {}", p.display()))?;
                 }
@@ -219,7 +225,7 @@ impl Hub {
         // Quelques intégrations y rangent une clé ou un certificat : fermé aux autres comptes.
         #[cfg(unix)]
         std::fs::set_permissions(&conf, std::os::unix::fs::PermissionsExt::from_mode(0o700)).with_context(|| format!("droits de {}", conf.display()))?;
-        Ok(json!({ "conf": conf, "store": store, "lang": "fr", "tz": iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into()), "discovery": true }))
+        Ok(json!({ "conf": conf, "store": store, "lang": "fr", "tz": crate::api::zone_name().unwrap_or_else(|| "UTC".into()), "discovery": true }))
     }
 
     async fn ha_event(self: &Arc<Self>, run: u64, mut m: Value) {
@@ -241,7 +247,9 @@ impl Hub {
                 }
             }
             "ready" if self.ha_current(run) => {
-                self.ha.lock().unwrap().view.version = m["version"].as_str().map(str::to_string);
+                let version = m["version"].as_str().unwrap_or_default();
+                self.ha.lock().unwrap().view.version = Some(version.to_string());
+                self.ha_started(version);
                 self.ha_state(run, HaState::Ready, None, None);
             }
             "devices" if self.ha_current(run) => {
@@ -352,6 +360,9 @@ impl Hub {
     pub async fn ha_next(&self, flow: &str, input: Option<Value>, source: Source) -> Result<HaForm> {
         let what = self.ha.lock().unwrap().flows.get(flow).cloned().ok_or_else(|| anyhow!("ce formulaire a expiré, recommence"))?;
         let form: HaForm = serde_json::from_value(self.ha_call("flow_next", json!({ "flow": flow, "input": input }), SLOW).await?)?;
+        if form.refused {
+            self.log(Level::Warning, source, HA_ID, format!("Nouvelle adresse refusée : {} (secret enregistré non retapé)", self.ha_what(&what, Some(&form))));
+        }
         self.ha_flow_note(&what, &form, source);
         Ok(form)
     }
@@ -406,6 +417,8 @@ impl Hub {
         r?;
         self.ha.lock().unwrap().told.remove(entry);
         self.forget_things(&ids);
+        self.ha_forget_before(entry).await;
+        self.ha_forget_broken();
         Ok(())
     }
 
@@ -413,6 +426,20 @@ impl Hub {
         let r = self.ha_call("reload", json!({ "entry": entry }), SLOW).await;
         self.ha_note(source, HA_ID, format!("Intégration relancée : {}", self.ha_entry_name(entry)), &r);
         r.map(drop)
+    }
+
+    /// L'hôte simulé, avec les pannes que veulent les essais.
+    fn ha_sim_start(&self, version: &str) -> Result<(Arc<Sim>, mpsc::UnboundedReceiver<Value>)> {
+        let (dead, sick) = {
+            let s = self.ha.lock().unwrap();
+            (s.upd.fake.dead.clone(), s.upd.fake.sick.clone())
+        };
+        anyhow::ensure!(dead.as_deref() != Some(version), "l'hôte simulé ne démarre pas");
+        let (sim, heard) = Sim::start(version);
+        if let Some((_, entry)) = sick.filter(|(v, _)| v == version) {
+            sim.break_entry(&entry);
+        }
+        Ok((sim, heard))
     }
 
     #[cfg(test)]
@@ -442,10 +469,11 @@ async fn supervise(hub: Arc<Hub>, run: u64, sim: bool) {
     loop {
         if !sim && !install::is_installed(&dir) {
             hub.ha_state(run, HaState::Installing, Some("Préparation".into()), None);
-            let (h, d, t0) = (hub.clone(), dir.clone(), Instant::now());
-            let r = tokio::task::spawn_blocking(move || install::install(&d, &|step| h.ha_state(run, HaState::Installing, Some(step), None))).await;
+            let (h, d, v, t0) = (hub.clone(), dir.clone(), hub.ha_wanted(), Instant::now());
+            let version = v.clone();
+            let r = tokio::task::spawn_blocking(move || install::install(&d, &v, &|step| h.ha_state(run, HaState::Installing, Some(step), None))).await;
             match r.map_err(anyhow::Error::from).and_then(|r| r) {
-                Ok(()) => hub.log(Level::Info, Source::System, HA_ID, format!("Module installé (Home Assistant {}), en {}", ha::HA_VERSION, crate::kinds::fmt_secs(t0.elapsed().as_secs()))),
+                Ok(()) => hub.log(Level::Info, Source::System, HA_ID, format!("Module installé (Home Assistant {version}), en {}", crate::kinds::fmt_secs(t0.elapsed().as_secs()))),
                 Err(e) => {
                     hub.log(Level::Warning, Source::System, HA_ID, format!("Échec : installation du module ({e:#})"));
                     // Pas de nouvel essai tout seul : il retéléchargerait sans fin.
@@ -454,13 +482,14 @@ async fn supervise(hub: Arc<Hub>, run: u64, sim: bool) {
             }
         }
         hub.ha_state(run, HaState::Starting, None, None);
+        hub.ha_recall(sim);
         let started = Instant::now();
         let opened: Result<(Link, mpsc::UnboundedReceiver<Value>)> = hub.ha_init().and_then(|init| {
+            let env = hub.ha_installed(sim).ok_or_else(|| anyhow!("le module a disparu du disque"))?.current;
             if sim {
-                let (s, heard) = Sim::start();
-                return Ok((Link::Sim(s), heard));
+                return hub.ha_sim_start(&env.homeassistant).map(|(s, heard)| (Link::Sim(s), heard));
             }
-            Process::start(&dir, &init).map(|(p, heard)| (Link::Process(p), heard))
+            Process::start(&dir, &env.program(&dir), &init).map(|(p, heard)| (Link::Process(p), heard))
         });
         let (link, mut heard) = match opened {
             Ok((l, h)) => (Arc::new(l), h),
@@ -618,6 +647,12 @@ mod tests {
         assert!(hub.ha_next(&form.flow, Some(json!({}))  , Source::User).await.unwrap().errors.contains_key("host"));
         hub.ha_abort(&form.flow).await.unwrap();
         assert!(hub.ha_next(&form.flow, None, Source::User).await.is_err(), "formulaire fermé");
+        // Une autre adresse, sans retaper le secret enregistré : refusée, et notée au journal.
+        let form = hub.ha_open(HaOpen::Reconfigure { entry: "entry-wled".into() }, Source::User).await.unwrap();
+        let bad = hub.ha_next(&form.flow, Some(json!({ "host": "192.168.1.66" })), Source::User).await.unwrap();
+        assert!(bad.refused && bad.errors.contains_key("base") && !bad.over());
+        assert!(logged(&hub, "[User] Intégrations : Nouvelle adresse refusée : nouvelle configuration de WLED (Ruban LED) (secret enregistré non retapé)"));
+        assert_eq!(hub.ha_next(&form.flow, Some(json!({ "host": "192.168.1.40" })), Source::User).await.unwrap().kind, "done");
         // Retrait : l'appareil, ses réglages et ses programmes partent avec.
         hub.ha_prefs(LAMP, HaPrefs { name: Some("Ruban".into()), ..Default::default() }, Source::User).unwrap();
         let s = Schedule { id: 0, device: LAMP.into(), enabled: true, days: [true; 7], start: "20:00".into(), end: None, action: Action::On };
@@ -715,7 +750,8 @@ mod tests {
         println!("{} : {:?}", form.title, form.fields.iter().map(|f| f.label.as_str()).collect::<Vec<_>>());
         let form = hub.ha_next(&form.flow, Some(json!({ "host": "127.0.0.1" })), Source::User).await.unwrap();
         assert_eq!(form.kind, "done", "{form:?}");
-        wait(&hub, "appareil", |h| h.ha_devices().len() == 1).await;
+        // Ses éléments arrivent en plusieurs fois : la lumière peut suivre l'appareil.
+        wait(&hub, "appareil", |h| h.ha_devices().len() == 1 && h.ha_device(&h.ha_devices()[0].id).is_some_and(|d| d.entities.iter().any(|e| e.id.starts_with("light.")))).await;
         let id = hub.ha_devices()[0].id.clone();
         for e in &hub.ha_device(&id).unwrap().entities {
             println!("  {} ({}) : {} {:?}", e.id, e.name, e.state, e.controls.iter().map(|c| c.key.as_str()).collect::<Vec<_>>());
@@ -754,11 +790,196 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Lance une mise à jour et attend sa fin.
+    async fn updated(hub: &Arc<Hub>, force: bool) -> ha::HaUpdate {
+        hub.ha_update("2027.1.0", force, Source::User).unwrap();
+        until(hub, "mise à jour finie", |h| h.ha().update.step.is_none() && h.ha().state == HaState::Ready && h.ha().entries.len() == 3 && h.ha_devices().iter().all(|d| d.online)).await;
+        hub.ha().update
+    }
+
+    fn version(hub: &Hub) -> String {
+        hub.ha().version.unwrap()
+    }
+
+    async fn store(hub: &Arc<Hub>, key: &str, data: &str) {
+        let run = hub.ha.lock().unwrap().run;
+        hub.ha_event(run, json!({ "event": "store", "key": key, "data": data })).await;
+    }
+
+    fn stored(path: &std::path::Path, key: &str) -> Option<String> {
+        let (plain, _) = protect::read_file(&ha::store_path(path), ha::STORE_AS).unwrap()?;
+        serde_json::from_slice::<BTreeMap<String, String>>(&plain).unwrap().get(key).cloned()
+    }
+
+    #[tokio::test]
+    async fn an_update_keeps_everything_and_can_be_undone() {
+        let (hub, path) = hub("update").await;
+        store(&hub, "temoin", "avant").await;
+        let u = hub.ha().update;
+        assert_eq!((u.version.as_deref(), u.previous, u.refused), (Some("2027.1.0"), None, false));
+        assert!(u.page.unwrap().ends_with("/2027.1.0"));
+        assert!(hub.ha_update("2099.1.0", false, Source::User).is_err(), "seulement la version proposée");
+        assert!(hub.ha_rollback(Source::User).is_err(), "rien avant");
+        // Pendant qu'elle se prépare, l'ancienne sert toujours, et rien d'autre ne touche au module.
+        hub.ha_update("2027.1.0", false, Source::User).unwrap();
+        assert_eq!(hub.ha().state, HaState::Ready);
+        assert!(hub.ha_update("2027.1.0", false, Source::User).is_err() && hub.ha_restart(Source::User).await.is_err() && hub.ha_remove_module(Source::User).await.is_err());
+        until(&hub, "à jour", |h| h.ha().update.step.is_none() && h.ha_devices().iter().all(|d| d.online)).await;
+        let u = hub.ha().update;
+        assert_eq!((version(&hub).as_str(), u.version, u.error, u.previous.as_deref()), ("2027.1.0 (simulé)", None, None, Some("2026.12.3")));
+        assert!(logged(&hub, "Mise à jour des intégrations lancée : Home Assistant 2027.1.0 (installée : 2026.12.3)"));
+        assert!(logged(&hub, "Intégrations mises à jour : Home Assistant 2027.1.0, en "));
+        // Les données gardées sont chiffrées comme les autres, et comptées parmi les secrets.
+        let raw = std::fs::read_to_string(ha::before_path(&path)).unwrap();
+        if matches!(protect::read_file(&ha::before_path(&path), ha::STORE_AS).unwrap().unwrap().1, protect::Stored::Sealed(_)) {
+            assert!(!raw.contains("mot-de-passe-de-demo"));
+        }
+        // Une intégration retirée part aussi des données gardées.
+        assert!(ha::read_before(&path).unwrap().unwrap().store["core.config_entries"].contains("mot-de-passe-de-demo-sonos"));
+        hub.ha_remove_entry("entry-sonos", Source::User).await.unwrap();
+        until(&hub, "données écrites", |_| !stored(&path, "core.config_entries").unwrap().contains("sonos")).await;
+        assert!(!ha::stored_secrets(&path).unwrap().iter().any(|(s, _)| s.contains("sonos")) && hub.ha().update.previous.is_some());
+        store(&hub, "temoin", "après").await;
+        // Retour : la version d'avant, et ses données.
+        hub.ha_rollback(Source::User).unwrap();
+        until(&hub, "revenu", |h| h.ha().update.step.is_none() && h.ha().state == HaState::Ready).await;
+        let u = hub.ha().update;
+        assert_eq!((version(&hub).as_str(), u.previous, u.version.as_deref(), u.refused), ("2026.12.3 (simulé)", None, Some("2027.1.0"), true));
+        assert_eq!(stored(&path, "temoin").as_deref(), Some("avant"));
+        assert!(!ha::before_path(&path).exists() && logged(&hub, "Home Assistant 2026.12.3 remis en service"));
+        // Refusée, mais elle peut être redemandée.
+        assert_eq!(updated(&hub, false).await.previous.as_deref(), Some("2026.12.3"));
+        assert_eq!(Config::load(&path).unwrap().ha.unwrap().refused, None);
+    }
+
+    #[tokio::test]
+    async fn a_bad_update_changes_nothing() {
+        let (hub, path) = hub("bad-update").await;
+        store(&hub, "temoin", "avant").await;
+        let lost = || vec![ha::HaBroken { name: "Sonos".into(), why: "Home Assistant ne la propose plus".into() }];
+        type Fault = fn(&mut update::Fake);
+        let faults: [(&str, bool, Fault); 4] = [
+            ("Internet ne répond pas", false, |f| f.offline = true),
+            ("en clair sur le disque", true, |f| f.unfit = true),
+            ("elle ne démarre pas avec tes intégrations", true, |f| f.dead = Some("2027.1.0".into())),
+            ("ferait perdre des intégrations", true, |f| f.sick = Some(("2027.1.0".into(), "entry-tado".into()))),
+        ];
+        for (why, refused, fault) in faults {
+            {
+                let mut s = hub.ha.lock().unwrap();
+                (s.upd.fake.offline, s.upd.fake.unfit, s.upd.fake.dead, s.upd.fake.sick) = (false, false, None, None);
+                fault(&mut s.upd.fake);
+            }
+            let u = updated(&hub, false).await;
+            assert!(u.error.as_deref().is_some_and(|e| e.contains(why)), "{why} : {u:?}");
+            assert_eq!((version(&hub).as_str(), u.refused, u.previous), ("2026.12.3 (simulé)", refused, None), "{why}");
+            assert_eq!(stored(&path, "temoin").as_deref(), Some("avant"), "{why}");
+            assert!(logged(&hub, "annulée, la version 2026.12.3 reste en service"));
+        }
+        // Une intégration tombe avec la nouvelle version : elle est nommée, et on peut l'accepter.
+        let u = hub.ha().update;
+        assert_eq!((u.broken.len(), u.broken[0].why.as_str()), (1, "Version non prise en charge"));
+        assert_eq!(Config::load(&path).unwrap().ha.unwrap().refused.as_deref(), Some("2027.1.0"));
+        let u = updated(&hub, true).await;
+        assert_eq!((version(&hub).as_str(), u.error, u.broken.len(), u.previous.as_deref()), ("2027.1.0 (simulé)", None, 1, Some("2026.12.3")));
+        // L'essai à part le voit d'avance : rien n'a été arrêté.
+        hub.ha_rollback(Source::User).unwrap();
+        until(&hub, "revenu", |h| h.ha().update.step.is_none() && h.ha().state == HaState::Ready && h.ha().entries.len() == 3).await;
+        {
+            let mut s = hub.ha.lock().unwrap();
+            (s.upd.fake.sick, s.upd.fake.broken) = (None, lost());
+        }
+        let run = hub.ha.lock().unwrap().run;
+        let u = updated(&hub, false).await;
+        assert_eq!((u.broken, hub.ha.lock().unwrap().run), (lost(), run));
+        assert_eq!(updated(&hub, true).await.error, None);
+    }
+
+    /// Vraie mise à jour : d'une version plus ancienne à la dernière publiée, avec la fausse lampe déjà
+    /// ajoutée, puis retour. `HOMESMART_INTEGRATIONS` vers un dossier à part (environ 1,5 Go) :
+    /// `cargo test --lib real_update -- --ignored --nocapture`.
+    #[cfg(feature = "server")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "télécharge deux versions de Home Assistant"]
+    async fn real_update_and_back() {
+        const OLD: &str = "2026.11.3";
+        assert!(std::env::var_os("HOMESMART_INTEGRATIONS").is_some(), "indique un dossier d'essai");
+        let module = install::module_dir();
+        let t0 = Instant::now();
+        let say = move |what: &str| println!("[{:5.1} s] {what}", t0.elapsed().as_secs_f64());
+        if install::installed(&module).is_none_or(|i| i.current.homeassistant != OLD) {
+            let d = module.clone();
+            tokio::task::spawn_blocking(move || install::uninstall(&d).and_then(|()| install::install(&d, OLD, &|_| {}))).await.unwrap().unwrap();
+            say("version ancienne installée");
+        }
+        let heard = fake_lamp().await;
+        let dir = std::env::temp_dir().join(format!("homesmart-hub-ha-update-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("homesmart.json");
+        Config { ha: Some(HaConfig::default()), ..Default::default() }.save(&path).unwrap();
+        async fn wait(hub: &Hub, what: &str, within: u64, pred: impl Fn(&Hub) -> bool) {
+            let (t0, mut step) = (Instant::now(), None);
+            while !pred(hub) {
+                let now = hub.ha().update.step;
+                if now != step {
+                    println!("    {:5.1} s : {}", t0.elapsed().as_secs_f64(), now.as_deref().unwrap_or("-"));
+                    step = now;
+                }
+                assert!(t0.elapsed() < Duration::from_secs(within), "{what} : délai dépassé ; {:?} ; {:#?}", hub.ha(), lines(hub));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let light = |h: &Hub| h.ha_devices().first().and_then(|d| h.ha_device(&d.id)).filter(|d| d.online).and_then(|d| Some((d.id.clone(), d.entities.iter().find(|e| e.id.starts_with("light."))?.id.clone())));
+        // La lampe obéit, et reçoit bien la valeur.
+        async fn obeys(hub: &Hub, heard: &Mutex<Vec<String>>, light: (String, String), level: i64) {
+            hub.ha_set(&light.0, &light.1, "brightness", json!(level), false, Source::User).await.unwrap();
+            wait(hub, "luminosité", 30, |_| heard.lock().unwrap().iter().any(|r| r.contains(&format!(r#""brightness":{level}"#)))).await;
+        }
+        let hub = Hub::new(path.clone()).unwrap();
+        hub.start_ha();
+        wait(&hub, "prêt", 90, |h| h.ha().state == HaState::Ready).await;
+        assert_eq!(hub.ha().version.as_deref(), Some(OLD));
+        let form = hub.ha_open(HaOpen::Add { domain: "elgato".into() }, Source::User).await.unwrap();
+        assert_eq!(hub.ha_next(&form.flow, Some(json!({ "host": "127.0.0.1" })), Source::User).await.unwrap().kind, "done");
+        wait(&hub, "lampe", 30, |h| light(h).is_some()).await;
+        let first = light(&hub).unwrap();
+        obeys(&hub, &heard, first.clone(), 41).await;
+        say("lampe ajoutée avec l'ancienne version");
+
+        hub.ha_check_update(Source::User).await.unwrap();
+        let to = hub.ha().update.version.expect("une version plus récente est publiée");
+        hub.ha_update(&to, false, Source::User).unwrap();
+        // L'ancienne version sert pendant le téléchargement.
+        obeys(&hub, &heard, first.clone(), 42).await;
+        assert!(hub.ha().update.step.is_some(), "la mise à jour est encore en cours");
+        wait(&hub, "mise à jour", 900, |h| h.ha().update.step.is_none()).await;
+        let u = hub.ha().update;
+        assert_eq!((u.error, u.broken, hub.ha().version, u.previous.as_deref()), (None, Vec::new(), Some(to.clone()), Some(OLD)), "{:#?}", lines(&hub));
+        wait(&hub, "lampe revenue", 30, |h| light(h).is_some()).await;
+        assert_eq!(light(&hub).unwrap(), first, "même appareil, mêmes identifiants");
+        obeys(&hub, &heard, first.clone(), 43).await;
+        say("à jour, la lampe obéit");
+
+        hub.ha_rollback(Source::User).unwrap();
+        wait(&hub, "retour", 300, |h| h.ha().update.step.is_none()).await;
+        assert_eq!((hub.ha().version.as_deref(), hub.ha().update.error), (Some(OLD), None), "{:#?}", lines(&hub));
+        wait(&hub, "lampe revenue", 30, |h| light(h).is_some()).await;
+        obeys(&hub, &heard, light(&hub).unwrap(), 44).await;
+        say("revenu, la lampe obéit");
+        hub.stop_ha().await;
+        assert!(!module.join(ha::install::TRIAL).exists() && ["venv", "venv2", "venv3"].iter().filter(|s| module.join(s).exists()).count() == 1);
+        println!("{:#?}", lines(&hub));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn removing_the_module_forgets_everything() {
         let (hub, path) = hub("remove").await;
         until(&hub, "données écrites", |_| ha::store_path(&path).exists()).await;
+        updated(&hub, false).await;
+        assert!(ha::before_path(&path).exists());
         hub.ha_remove_module(Source::User).await.unwrap();
+        assert!(!ha::before_path(&path).exists());
         assert_eq!(hub.ha().state, HaState::Absent);
         assert!(hub.ha_devices().is_empty() && !ha::store_path(&path).exists() && !ha::work_dir(&path).exists());
         assert!(Config::load(&path).unwrap().ha.is_none());

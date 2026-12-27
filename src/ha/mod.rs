@@ -6,6 +6,8 @@
 //! programmes, le journal et les protections restent ceux de HomeSmart.
 //!
 //! - `install` : télécharge Python et le paquet, dans le dossier de données ;
+//! - `versions` : ce que PyPI publie de plus récent ;
+//! - `trial` : essai à vide d'une nouvelle version, avant de lui confier quoi que ce soit ;
 //! - `link` : le dialogue avec le processus (une ligne de JSON par message, aucun port réseau) ;
 //! - `sim` : un hôte simulé, pour la démo et les essais.
 //!
@@ -20,8 +22,11 @@ use std::path::{Path, PathBuf};
 pub mod install;
 pub mod link;
 pub mod sim;
+pub mod trial;
+pub mod versions;
 
-/// Version du paquet `homeassistant`, essayée avec ce HomeSmart : jamais « la dernière ».
+/// Version du paquet `homeassistant` essayée avec ce HomeSmart : celle d'une première installation. Une
+/// plus récente ne vient que d'une mise à jour demandée, essayée d'abord à part (`trial`).
 pub const HA_VERSION: &str = "2026.12.3";
 
 /// Début des identifiants d'appareils venus d'une intégration.
@@ -48,6 +53,15 @@ pub struct HaConfig {
     /// Démo et essais : hôte simulé.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sim: bool,
+    /// Dernière version de Home Assistant qui a servi : une plus ancienne ne relirait pas ses données.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Mise à jour essayée puis annulée : plus lancée toute seule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    /// Dernière mise à jour annoncée au journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announced: Option<String>,
 }
 
 /// Réglages HomeSmart d'un appareil ; `None` : valeur par défaut.
@@ -93,12 +107,49 @@ pub fn store_path(config: &Path) -> PathBuf {
 /// Nom de ces données pour `protect`.
 pub const STORE_AS: &str = "integrations";
 
+/// Ces mêmes données, telles qu'elles étaient avant la dernière mise à jour : la version d'avant ne sait
+/// pas relire ce que la nouvelle écrit.
+pub fn before_path(config: &Path) -> PathBuf {
+    config.with_extension("integrations-before.json")
+}
+
+/// Contenu de `before_path`, chiffré lui aussi.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Before {
+    /// Version de Home Assistant qui les a écrites.
+    pub version: String,
+    /// Quand (RFC 3339).
+    pub at: String,
+    pub store: BTreeMap<String, String>,
+}
+
+pub fn read_before(config: &Path) -> anyhow::Result<Option<Before>> {
+    let Some((plain, _)) = crate::protect::read_file(&before_path(config), STORE_AS)? else { return Ok(None) };
+    Ok(Some(serde_json::from_slice(&plain)?))
+}
+
+pub fn write_before(config: &Path, b: &Before) -> anyhow::Result<()> {
+    crate::protect::write_file(&before_path(config), STORE_AS, &serde_json::to_vec(b)?).map(drop)
+}
+
 /// Mots de passe, clés et jetons gardés par les intégrations, avec le nom de chacune : pour vérifier
 /// qu'aucun ne part dans un fichier publié.
 pub fn stored_secrets(config: &Path) -> anyhow::Result<Vec<(String, String)>> {
-    let Some((plain, _)) = crate::protect::read_file(&store_path(config), STORE_AS)? else { return Ok(Vec::new()) };
-    let store: BTreeMap<String, String> = serde_json::from_slice(&plain)?;
-    Ok(secrets_of(&store))
+    let mut out = Vec::new();
+    if let Some((plain, _)) = crate::protect::read_file(&store_path(config), STORE_AS)? {
+        out = secrets_of(&serde_json::from_slice(&plain)?);
+    }
+    if let Some(b) = read_before(config)? {
+        out.extend(secrets_of(&b.store).into_iter().filter(|s| !out.contains(s)).collect::<Vec<_>>());
+    }
+    Ok(out)
+}
+
+/// Intégrations enregistrées et actives, d'après leurs données.
+pub(crate) fn domains_in(store: &BTreeMap<String, String>) -> Vec<String> {
+    let v: Value = store.get("core.config_entries").and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default();
+    let on = v["data"]["entries"].as_array().into_iter().flatten().filter(|e| e["disabled_by"].is_null() && e["source"] != "ignore");
+    on.filter_map(|e| e["domain"].as_str().map(str::to_string)).collect::<std::collections::BTreeSet<_>>().into_iter().collect()
 }
 
 fn secrets_of(store: &BTreeMap<String, String>) -> Vec<(String, String)> {
@@ -533,6 +584,50 @@ pub struct HaView {
     pub entries: Vec<HaEntry>,
     #[serde(default)]
     pub found: Vec<HaFound>,
+    #[serde(default)]
+    pub update: HaUpdate,
+}
+
+/// Mise à jour du module.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct HaUpdate {
+    /// Version plus récente, qu'on peut installer.
+    pub version: Option<String>,
+    /// Sa page de nouveautés.
+    pub page: Option<String>,
+    /// Déjà essayée ici, puis annulée.
+    pub refused: bool,
+    /// Plus récente encore, mais elle demande un HomeSmart plus récent.
+    pub later: Option<String>,
+    /// Mise à jour ou retour en cours : l'étape.
+    pub step: Option<String>,
+    /// Pourquoi la dernière n'a pas abouti.
+    pub error: Option<String>,
+    /// Tes intégrations qui ne marcheraient plus avec elle.
+    pub broken: Vec<HaBroken>,
+    /// Version d'avant, à laquelle on peut revenir, et l'heure de ses données (RFC 3339).
+    pub previous: Option<String>,
+    pub since: Option<String>,
+    /// Dernière vérification (RFC 3339).
+    pub checked: Option<String>,
+}
+
+/// Une intégration que la nouvelle version ne fait plus marcher.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct HaBroken {
+    pub name: String,
+    pub why: String,
+}
+
+/// Date et heure lisibles d'un instant RFC 3339, telles que notées sur le serveur.
+pub fn when(at: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(at).map(|t| t.format("%d/%m/%Y à %H:%M").to_string()).unwrap_or_else(|_| at.to_string())
+}
+
+/// Nouveautés de cette version.
+pub fn page_of(version: &str) -> String {
+    format!("https://github.com/home-assistant/core/releases/tag/{version}")
 }
 
 // ---- Formulaires ---------------------------------------------------------------------------------
@@ -603,6 +698,9 @@ pub struct HaForm {
     pub url: Option<String>,
     #[serde(default)]
     pub entry: Option<String>,
+    /// Nouvelle adresse refusée : un secret enregistré n'a pas été retapé (`errors` dit lequel).
+    #[serde(default)]
+    pub refused: bool,
 }
 
 impl HaForm {

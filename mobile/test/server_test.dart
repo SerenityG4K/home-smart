@@ -17,6 +17,7 @@ import 'package:homesmart_mobile/api/models.dart';
 import 'package:homesmart_mobile/api/native.dart';
 import 'package:homesmart_mobile/api/profile.dart';
 import 'package:homesmart_mobile/api/protocol.dart';
+import 'package:homesmart_mobile/api/recording.dart';
 
 Future<void> until(String what, bool Function() ok, {Duration timeout = const Duration(seconds: 20)}) async {
   final end = DateTime.now().add(timeout);
@@ -132,6 +133,44 @@ void main() {
     expect(bytes.sublist(0, 2), anyOf(equals([0xff, 0xd8]), equals([0x89, 0x50])), reason: 'image JPEG ou PNG');
     expect(bytes.length, await shot.length());
 
+    // Enregistrements gardés par HomeSmart : la caméra « Salon » de la démo enregistre en continu.
+    CameraInfo salon() => client.cameras.firstWhere((c) => c.name == 'Salon');
+    await until('enregistre', () => salon().rec.recording);
+    final now = DateTime.now(), today = DateTime(now.year, now.month, now.day);
+    var clips = <Clip>[];
+    for (var i = 0; i < 60 && (clips.isEmpty || clips.last.secs < 4); i++) {
+      clips = await client.recordingDay(salon().id, today);
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+    expect(clips.last.secs, greaterThanOrEqualTo(4));
+    expect(await client.recordingDays(salon().id, [today, today.subtract(const Duration(days: 3))]), {today});
+    expect(await client.recordingThumbnail(salon().id, clips.first.start, 160, 90), isNotNull);
+    final replay = client.frames.firstWhere((f) => f.cam == salon().id && f.playback).timeout(const Duration(seconds: 20));
+    client.setWatch('essai', [WatchCam(salon().id, maxWidth: 320, playback: true)]);
+    await client.playRecording(salon().id, clips.first.start, clips.first.start.add(const Duration(seconds: 3)));
+    expect((await replay).width, lessThanOrEqualTo(320));
+    client.ackFrame(salon().id, playback: true);
+    expect((await client.playback(salon().id)).position!.difference(clips.first.start).inSeconds, lessThan(4));
+    await client.stopPlayback(salon().id);
+    client.setWatch('essai', const []);
+    await client.exportRecording(salon().id, clips.first.start, clips.first.start.add(const Duration(seconds: 3)));
+    var export = await client.playback(salon().id);
+    for (var i = 0; i < 80 && export.exporting; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      export = await client.playback(salon().id);
+    }
+    expect(export.exportDone, isNotNull, reason: export.exportError);
+    final video = await client.download(export.exportDone!, dir);
+    expect(String.fromCharCodes((await video.readAsBytes()).sublist(4, 8)), 'ftyp');
+    // Réglages : place commune, et caméra arrêtée puis remise en route.
+    final place = await client.recording();
+    expect((place.limitGb, place.used > 0, place.perCamera.keys.single), (1, true, salon().id));
+    expect(client.setRecording({...place.settings, 'limit_gb': 0}), throwsA(isA<CallError>()));
+    await client.setCameraRecord(salon().id, salon().rec.withValue('mode', 'off'));
+    await until('arrêtée', () => salon().rec.mode == RecordMode.off && salon().rec.state == 'off');
+    await client.setCameraRecord(salon().id, salon().rec.withValue('mode', 'continuous'));
+    await until('repartie', () => salon().rec.recording);
+
     // Freebox (simulée par le serveur de démo) : associée, lue, Wi-Fi coupé puis rallumé, au journal.
     await until('Freebox associée', () => client.freeboxPaired);
     var box = const FreeboxInfo();
@@ -172,6 +211,19 @@ void main() {
     await until('ajoutée', () => client.haDevices.any((d) => d.entry == form.entry));
     await client.call('ha_remove_entry', [form.entry]);
     await until('retirée', () => client.haDevices.every((d) => d.entry != form.entry));
+    // Mise à jour du module (simulée) : proposée, installée à côté, puis défaite.
+    final old = client.ha.version;
+    expect((client.ha.update.offered, client.ha.update.previous), (true, null));
+    final next = client.ha.update.version!;
+    await client.call('ha_update', [next, false]);
+    await until('mise à jour en cours', () => client.ha.update.running);
+    expect(client.haDevices, isNotEmpty, reason: 'l\'ancienne version sert encore');
+    await until('à jour', () => !client.ha.update.running && client.ha.version!.startsWith(next), timeout: const Duration(seconds: 40));
+    expect((client.ha.update.offered, client.ha.update.error, old!.startsWith(client.ha.update.previous!)), (false, null, true));
+    await client.call('ha_rollback');
+    await until('revenu', () => !client.ha.update.running && client.ha.version == old && client.ha.state == 'ready', timeout: const Duration(seconds: 20));
+    expect((client.ha.update.refused, client.ha.update.offered, client.ha.update.previous), (true, false, null));
+    await until('appareils revenus', () => client.haDevices.length >= 3 && client.haDevices.where((d) => d.id.startsWith('ha-')).every((d) => d.online));
 
     // Réseau Zigbee (clé simulée) : commande, puis une prise ajoutée et retirée.
     NetView zigbee() => client.nets.firstWhere((n) => n.protocol == Protocol.zigbee);

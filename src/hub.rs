@@ -43,7 +43,7 @@ mod things;
 pub use analysis::{Analysis, KnownFaceView, ModelInstall, VisionStatus};
 pub use brief::{BriefKind, DeviceBrief};
 pub use listening::{calls_for_help, missing_mb as listen_missing_mb, Listening, HELP_WORDS};
-pub use cameras::{CameraPatch, CameraView, FfmpegStatus, PlaybackView, TestReport};
+pub use cameras::{CameraPatch, CameraView, FfmpegStatus, PlaybackView, RecordState, RecordUsage, RecordView, RecordingView, TestReport};
 pub use ha::{HaRun, HA_ID};
 pub use freebox::{FreeboxView, Pairing as FreeboxPairing, RateSample, FREEBOX_ID};
 pub use vacuums::{read_link as read_vacuum_link, run_link as run_vacuum_link, test_link as test_vacuum_link, VacuumPatch, VacuumView};
@@ -199,6 +199,8 @@ pub struct Hub {
     ha: Mutex<ha::HaHub>,
     native: Mutex<native::NativeHub>,
     things: Mutex<things::Things>,
+    /// Enregistrements vidéo des caméras sur le disque.
+    footage: cameras::Footage,
 }
 
 fn non_empty(s: Option<String>) -> Option<String> {
@@ -234,6 +236,7 @@ impl Hub {
             ha: Mutex::default(),
             native: Mutex::default(),
             things: Mutex::default(),
+            footage: cameras::Footage::default(),
         }))
     }
 
@@ -261,9 +264,11 @@ impl Hub {
         // Les scénarios commandent les appareils depuis les fils d'analyse : il leur faut le moteur tokio.
         self.scenes.lock().unwrap().set_runtime();
         self.start_cameras();
+        self.start_footage();
         self.start_vacuums();
         self.start_freebox();
         self.start_ha();
+        self.watch_ha();
         self.start_native();
         self.start_vision();
         if discovery {
@@ -305,9 +310,9 @@ impl Hub {
     }
 
     /// Arrêt complet : attend aussi que les intégrations et les réseaux radio aient rendu leurs dernières
-    /// données.
+    /// données, et que les enregistrements en cours soient finis.
     pub async fn shutdown_all(&self) {
-        tokio::join!(self.stop_ha(), self.stop_native());
+        tokio::join!(self.stop_ha(), self.stop_native(), self.stop_recording());
         self.shutdown();
     }
 

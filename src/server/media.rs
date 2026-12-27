@@ -320,16 +320,23 @@ fn downscale(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> 
 
 /// Dossiers dont les fichiers peuvent être téléchargés : captures et enregistrements exportés.
 fn downloadable(path: &Path) -> Result<PathBuf> {
-    let real = std::fs::canonicalize(path).with_context(|| format!("fichier introuvable : {}", path.display()))?;
+    const REFUSED: &str = "téléchargement refusé : seuls les captures et les enregistrements exportés sont téléchargeables";
     let roots = [crate::camera::captures_dir(), crate::camera::playback::recordings_dir()];
+    // D'abord sur le texte, sans rien ouvrir : chercher un fichier sur un partage réseau désigné par
+    // un client lui enverrait les identifiants de ce compte.
+    if path.components().any(|c| c == std::path::Component::ParentDir) || !roots.iter().any(|r| path.starts_with(r)) {
+        bail!(REFUSED);
+    }
+    let real = std::fs::canonicalize(path).with_context(|| format!("fichier introuvable : {}", path.display()))?;
     for root in roots {
         if let Ok(root) = std::fs::canonicalize(&root) {
-            if real.starts_with(&root) && real.is_file() {
+            // Les enregistrements bruts des caméras, rangés à côté, ne se prennent que par un export.
+            if real.starts_with(&root) && real.is_file() && !crate::camera::footage::is_footage(&real) {
                 return Ok(real);
             }
         }
     }
-    bail!("téléchargement refusé : seuls les captures et les enregistrements exportés sont téléchargeables")
+    bail!(REFUSED)
 }
 
 /// Démarre l'envoi d'un fichier par morceaux binaires (numéro de transfert choisi par le client) ;
@@ -366,6 +373,18 @@ pub fn start_download(conn: &Arc<Conn>, path: &Path, transfer: u64) -> Result<(u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_from_elsewhere_is_refused_before_being_opened() {
+        let ours = crate::camera::captures_dir();
+        for p in [r"\\serveur\partage\x.png".into(), r"/\serveur\partage\x.png".into(), r"\\?\UNC\serveur\partage\x.png".into(), PathBuf::from("x.png"), ours.join("..").join("x.png")] {
+            let e = downloadable(&p).unwrap_err().to_string();
+            assert!(e.contains("refusé"), "{} : {e}", p.display());
+        }
+        // Le bon dossier : cherché pour de vrai.
+        let e = downloadable(&ours.join("absente-0123456789.png")).unwrap_err().to_string();
+        assert!(e.contains("introuvable"), "{e}");
+    }
 
     #[test]
     fn jpeg_encoding_and_scaling() {

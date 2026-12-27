@@ -1,7 +1,7 @@
 //! Hôte des intégrations simulé : les mêmes messages que `host.py`, sans Python ni appareil. Pour la
 //! démo et les essais.
 
-use super::{HaAction, HaControl, HaDevice, HaEntity, HaEntry, HaField, HaForm, HaFound, HaInfo, HaIntegration, HaOption, HA_VERSION};
+use super::{HaAction, HaControl, HaDevice, HaEntity, HaEntry, HaField, HaForm, HaFound, HaInfo, HaIntegration, HaOption};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex};
@@ -244,16 +244,15 @@ fn field(key: &str, label: &str, kind: &str, required: bool) -> HaField {
 
 impl Sim {
     /// L'hôte et ses événements ; les premiers sont déjà partis.
-    pub fn start() -> (Arc<Sim>, mpsc::UnboundedReceiver<Value>) {
+    pub fn start(version: &str) -> (Arc<Sim>, mpsc::UnboundedReceiver<Value>) {
         let (events, heard) = mpsc::unbounded_channel();
         let found = vec![
             HaFound { key: "hue|192.168.1.23".into(), domain: "hue".into(), name: "Hue Bridge".into(), host: "192.168.1.23".into(), integration: "Philips Hue".into() },
             HaFound { key: "androidtv_remote|192.168.1.31".into(), domain: "androidtv_remote".into(), name: "Télé du salon".into(), host: "192.168.1.31".into(), integration: "Android TV Remote".into() },
         ];
         let sim = Arc::new(Sim { events: Mutex::new(Some(events)), state: Mutex::new(State { entries: entries(), devices: devices(), found, flows: Vec::new(), next: 1 }) });
-        sim.send(json!({ "event": "ready", "version": format!("{HA_VERSION} (simulé)") }));
-        // Un enregistrement secret, comme en fait Home Assistant.
-        sim.send(json!({ "event": "store", "key": "core.config_entries", "data": "{\"password\":\"mot-de-passe-de-demo\"}" }));
+        sim.send(json!({ "event": "ready", "version": format!("{version} (simulé)") }));
+        sim.send_store();
         let all = sim.state.lock().unwrap().devices.clone();
         sim.send(json!({ "event": "devices", "changed": all, "gone": [] }));
         sim.send_status();
@@ -268,6 +267,12 @@ impl Sim {
         if let Some(tx) = self.events.lock().unwrap().as_ref() {
             let _ = tx.send(event);
         }
+    }
+
+    /// Un enregistrement secret, comme en fait Home Assistant.
+    fn send_store(&self) {
+        let list: Vec<Value> = self.state.lock().unwrap().entries.iter().map(|e| json!({ "entry_id": e.id, "domain": e.domain, "title": e.title, "source": "user", "disabled_by": null, "data": { "password": format!("mot-de-passe-de-demo-{}", e.domain) } })).collect();
+        self.send(json!({ "event": "store", "key": "core.config_entries", "data": json!({ "data": { "entries": list } }).to_string() }));
     }
 
     fn send_status(&self) {
@@ -288,6 +293,14 @@ impl Sim {
     /// Essais : quelqu'un touche l'appareil (bouton, télécommande).
     pub fn touch(&self, entity: &str, key: &str, value: Value) -> Result<()> {
         self.set(entity, key, value)
+    }
+
+    /// Essais : l'intégration ne sait plus démarrer.
+    pub fn break_entry(&self, entry: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.entries.iter_mut().filter(|e| e.id == entry).for_each(|e| (e.state, e.problem) = ("setup_error".into(), "Version non prise en charge".into()));
+        drop(s);
+        self.send_status();
     }
 
     /// Essais : l'intégration tombe en panne, ou se rétablit.
@@ -359,6 +372,10 @@ impl Sim {
             "show" => self.show(&text("entity"), a["on"] == true).map(|()| json!(true)),
             "refresh" | "reload" => Ok(json!(true)),
             "catalog" => Ok(serde_json::to_value(catalog())?),
+            "status" => {
+                let s = self.state.lock().unwrap();
+                Ok(json!({ "entries": s.entries, "found": s.found }))
+            }
             "actions" => Ok(serde_json::to_value(self.actions(&text("entry")))?),
             "run" => Ok(if text("service") == "get_queue" { json!("[\n  \"So What\",\n  \"Freddie Freeloader\"\n]") } else { Value::Null }),
             "remove" => self.remove(&text("entry")).map(|()| json!(true)),
@@ -391,6 +408,7 @@ impl Sim {
         let gone: Vec<String> = s.devices.iter().filter(|d| d.entry == entry).map(|d| d.id.clone()).collect();
         s.devices.retain(|d| d.entry != entry);
         drop(s);
+        self.send_store();
         self.send(json!({ "event": "devices", "changed": [], "gone": gone }));
         self.send_status();
         Ok(())
@@ -484,6 +502,7 @@ impl Sim {
         let at = s.flows.iter().position(|f| f.0 == id).ok_or_else(|| anyhow!("ce formulaire a expiré, recommence"))?;
         let (_, purpose, mut form) = s.flows[at].clone();
         form.errors.clear();
+        form.refused = false;
         let given = input.as_object().cloned().unwrap_or_else(Map::new);
         let text = |k: &str| given.get(k).map(super::shown).unwrap_or_default();
         if form.kind == "menu" {
@@ -534,6 +553,12 @@ impl Sim {
             s.devices.push(d);
             s.found.retain(|f| f.domain != *domain);
             (form.title, form.entry) = (title, Some(entry));
+        }
+        // Comme le vrai module, quand l'intégration garde un secret que ce formulaire ne montre pas.
+        if matches!(purpose, Purpose::Reconfigure(_)) && form.fields.iter().any(|f| f.key == "host" && f.value != text("host")) {
+            form.errors.insert("base".into(), "L'adresse a changé, et le secret enregistré ne peut pas être retapé ici : retire cette intégration, puis ajoute-la avec la nouvelle adresse.".into());
+            form.refused = true;
+            return Ok(form);
         }
         if let Purpose::Reauth(e) | Purpose::Reconfigure(e) = &purpose {
             s.entries.iter_mut().filter(|x| x.id == *e).for_each(|x| (x.reauth, x.problem, x.state) = (None, String::new(), "loaded".into()));

@@ -14,6 +14,7 @@ import 'models.dart';
 import 'native.dart';
 import 'profile.dart';
 import 'protocol.dart';
+import 'recording.dart';
 
 /// Étape du lien avec le serveur.
 enum LinkPhase {
@@ -770,13 +771,15 @@ class HomeSmartClient extends ChangeNotifier {
     final merged = <String, WatchCam>{};
     for (final list in _watchers.values) {
       for (final c in list) {
-        final prev = merged[c.id];
-        merged[c.id] = prev == null
+        final key = '${c.playback}:${c.id}';
+        final prev = merged[key];
+        merged[key] = prev == null
             ? c
             : WatchCam(
                 c.id,
                 maxWidth: (prev.maxWidth == 0 || c.maxWidth == 0) ? 0 : (prev.maxWidth > c.maxWidth ? prev.maxWidth : c.maxWidth),
                 want: (prev.want == Quality.main || c.want == Quality.main) ? Quality.main : Quality.sub,
+                playback: c.playback,
               );
       }
     }
@@ -802,8 +805,8 @@ class HomeSmartClient extends ChangeNotifier {
   Future<void> cameraHome(String id) => call('camera_home', [id]);
   Future<void> cameraGotoPreset(String id, String token) => call('camera_goto_preset', [id, token]);
 
-  /// Son du direct (envoyé sur le canal tant qu'il est demandé).
-  Future<void> listen(String id, bool on) => call('listen', [id, false, on]);
+  /// Son du direct, ou de la relecture (envoyé sur le canal tant qu'il est demandé).
+  Future<void> listen(String id, bool on, {bool playback = false}) => call('listen', [id, playback, on]);
 
   /// Capture prise par le serveur, téléchargée dans `dir`.
   Future<File> snapshot(String id, Directory dir) async {
@@ -813,6 +816,39 @@ class HomeSmartClient extends ChangeNotifier {
     }
     return download(path, dir);
   }
+
+  // ---- Enregistrements ---------------------------------------------------------------------
+
+  static String _utc(DateTime t) => t.toUtc().toIso8601String();
+  static String _ymd(DateTime d) => '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+  Future<RecordingInfo> recording() async => RecordingInfo.fromJson(await call('recording'));
+
+  /// Un changement de dossier ou de taille peut relire ou effacer beaucoup de fichiers.
+  Future<RecordingInfo> setRecording(Map<String, Object?> settings) async => RecordingInfo.fromJson(await call('set_recording', [settings], const Duration(minutes: 5)));
+  Future<void> setCameraRecord(String id, Map<String, Object?> config) => call('set_camera_record', [id, config]);
+  Future<void> deleteRecordings(String folder) => call('rec_delete', [folder, null], const Duration(minutes: 5));
+
+  /// Parmi ces jours, ceux qui ont de la vidéo.
+  Future<Set<DateTime>> recordingDays(String id, List<DateTime> days) async {
+    final r = await call('rec_days', [id, [for (final d in days) _ymd(d)]]);
+    final found = {for (final e in r is List ? r : const []) if (e is List && e.length == 2 && e[1] == true) e[0]};
+    return {for (final d in days) if (found.contains(_ymd(d))) d};
+  }
+
+  Future<List<Clip>> recordingDay(String id, DateTime day) async => Clip.listOf(await call('rec_day', [id, _ymd(day)]));
+
+  Future<Uint8List?> recordingThumbnail(String id, DateTime at, int width, int height) async {
+    final r = await call('rec_thumbnail', [id, _utc(at), width, height], const Duration(seconds: 40));
+    final jpeg = r is Map ? r['jpeg'] : null;
+    return jpeg is String ? base64Decode(jpeg) : null;
+  }
+
+  Future<void> playRecording(String id, DateTime start, DateTime end) => call('rec_play', [id, _utc(start), _utc(end)]);
+  Future<void> pausePlayback(String id) => call('camera_pause_playback', [id]);
+  Future<void> stopPlayback(String id) => call('camera_stop_playback', [id]);
+  Future<PlaybackInfo> playback(String id) async => PlaybackInfo.fromJson(await call('camera_playback', [id]));
+  Future<void> exportRecording(String id, DateTime start, DateTime end) => call('rec_export', [id, _utc(start), _utc(end)]);
 
   // ---- Fichiers ----------------------------------------------------------------------------
 

@@ -385,6 +385,10 @@ impl Hub {
     fn freebox_take(&self, got: Got, w: &mut Watch) {
         let log = |level, msg: String| self.log(level, Source::Device, FREEBOX_ID, msg);
         let mut s = self.freebox.lock().unwrap();
+        // Box retirée pendant cette lecture : rien ne doit la faire réapparaître.
+        if s.tx.is_none() {
+            return;
+        }
         match got {
             Got::Connection(c) => {
                 let now = now_ms();
@@ -455,6 +459,9 @@ impl Hub {
     fn freebox_heard(&self, w: &mut Watch, rights: Rights) {
         {
             let mut s = self.freebox.lock().unwrap();
+            if s.tx.is_none() {
+                return;
+            }
             // Elle répond encore quelques secondes après avoir accepté de redémarrer.
             let leaving = w.silent.is_none() && w.reboot.is_some_and(|t| t.elapsed() < LEAVING_FOR);
             (s.view.online, s.view.error, s.view.revoked, s.view.rebooting, s.view.rights) = (true, None, false, leaving, rights);
@@ -474,6 +481,9 @@ impl Hub {
     fn freebox_silent(&self, w: &mut Watch, e: &Error) {
         let first = {
             let mut s = self.freebox.lock().unwrap();
+            if s.tx.is_none() {
+                return;
+            }
             let first = s.view.error.as_deref() != Some(&e.to_string());
             s.view.online = false;
             s.view.error = Some(e.to_string());

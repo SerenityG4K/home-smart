@@ -18,7 +18,7 @@ const MASK: &str = "••••••••";
 #[derive(Default)]
 pub struct HaAdd {
     query: String,
-    asked: bool,
+    pub(super) asked: bool,
 }
 
 impl HaAdd {
@@ -572,7 +572,7 @@ impl App {
                 HaState::Absent => self.ha_intro(ui),
                 HaState::Installing | HaState::Starting => {
                     let text = match view.state {
-                        HaState::Starting => "Démarrage des intégrations…".to_string(),
+                        HaState::Starting => view.update.step.clone().unwrap_or_else(|| "Démarrage des intégrations…".into()),
                         _ => view.step.clone().unwrap_or_else(|| "Installation…".into()),
                     };
                     ui.horizontal(|ui| {
@@ -590,10 +590,17 @@ impl App {
                         if ui.add(widgets::primary_button("Réessayer", theme::accent()).min_size(vec2(110.0, 36.0))).clicked() {
                             self.ha_do(Do::Restart, false);
                         }
+                        if let Some(v) = &view.update.previous {
+                            if ui.add(egui::Button::new(format!("Revenir à la version {v}…")).min_size(vec2(0.0, 36.0))).clicked() {
+                                self.ha_ask_rollback(v);
+                            }
+                        }
                         if ui.add(egui::Button::new("Retirer le module…").min_size(vec2(0.0, 36.0))).clicked() {
                             self.ha_ask_remove_module();
                         }
                     });
+                    ui.add_space(12.0);
+                    self.ha_update_panel(ui);
                 }
                 HaState::Ready => self.ha_choose(ui, &mut a),
             });
@@ -665,6 +672,7 @@ impl App {
                 }
             }
         } else {
+            self.ha_update_panel(ui);
             let found = self.ha.view.found.clone();
             widgets::section_title(ui, "Trouvés sur ton réseau", None);
             if found.is_empty() {
@@ -687,18 +695,108 @@ impl App {
                 }
             }
             ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("Home Assistant {}", self.ha.view.version.clone().unwrap_or_else(|| HA_VERSION.into()))).size(12.5).color(theme::faint()));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("Retirer le module…").clicked() {
-                        self.ha_ask_remove_module();
-                    }
-                });
-            });
+            self.ha_module_ui(ui);
         }
         if let Some(o) = open {
             self.ha_open_form(o);
         }
+    }
+
+    /// Mise à jour en cours, proposée, ou qui n'a pas abouti. Rien à dire : rien.
+    fn ha_update_panel(&mut self, ui: &mut Ui) {
+        let u = self.ha.view.update.clone();
+        let offer = u.version.clone().filter(|_| !u.refused || u.error.is_some());
+        if u.step.is_none() && offer.is_none() && u.error.is_none() && u.broken.is_empty() {
+            return;
+        }
+        let bad = u.step.is_none() && (u.error.is_some() || !u.broken.is_empty());
+        let color = if bad { theme::warn() } else { theme::accent() };
+        let mut go = None;
+        egui::Frame::new().fill(theme::alpha(color, 0.12)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let small = |ui: &mut Ui, text: String| ui.add(Label::new(RichText::new(text).size(13.0).color(theme::muted())).wrap());
+            if let Some(step) = &u.step {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.add(Label::new(RichText::new(step).strong()).truncate());
+                });
+                small(ui, "Tes appareils restent commandables, sauf un court instant au changement de version. Tu peux fermer cette fenêtre.".into());
+                return;
+            }
+            match (&u.error, &offer) {
+                (Some(e), _) => _ = ui.add(Label::new(RichText::new(e).strong()).wrap()),
+                (None, Some(v)) => _ = ui.label(RichText::new(format!("La version {v} est disponible")).strong()),
+                (None, None) => _ = ui.label(RichText::new("Depuis la mise à jour, une partie ne marche plus").strong()),
+            }
+            for b in &u.broken {
+                small(ui, format!("{} : {}", b.name, b.why));
+            }
+            let Some(v) = offer else { return };
+            if u.error.is_none() {
+                small(ui, "HomeSmart l'essaie d'abord à part. Si une de tes intégrations ne marche plus avec elle, la version actuelle reste en place.".into());
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let force = !u.broken.is_empty();
+                let text = if force { "Mettre à jour quand même" } else if u.error.is_some() { "Réessayer" } else { "Mettre à jour" };
+                if ui.add(widgets::primary_button(text, theme::accent()).min_size(vec2(120.0, 34.0))).clicked() {
+                    go = Some(Do::Update { version: v.clone(), force });
+                }
+                if let Some(page) = u.page.as_ref().filter(|p| p.starts_with("https://github.com/")) {
+                    if ui.add(egui::Button::new("Voir les nouveautés").min_size(vec2(0.0, 34.0))).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(page));
+                    }
+                }
+            });
+        });
+        ui.add_space(12.0);
+        if let Some(what) = go {
+            self.ha_do(what, false);
+        }
+    }
+
+    /// Le module lui-même : sa version, ses mises à jour, son retrait.
+    fn ha_module_ui(&mut self, ui: &mut Ui) {
+        let u = self.ha.view.update.clone();
+        widgets::section_title(ui, "Le module", None);
+        let version = self.ha.view.version.clone().unwrap_or_else(|| HA_VERSION.into());
+        let mut text = format!("Home Assistant {version}.");
+        match (&u.version, &u.checked) {
+            (Some(v), _) if u.refused => text += &format!(" La version {v} a été essayée, puis annulée."),
+            (None, Some(at)) => text += &format!(" Rien de plus récent le {}.", ha::when(at)),
+            _ => {}
+        }
+        if let Some(v) = &u.later {
+            text += &format!(" La version {v} demande un HomeSmart plus récent.");
+        }
+        ui.add(Label::new(RichText::new(text).size(13.0).color(theme::muted())).wrap());
+        if u.step.is_some() {
+            return;
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            match &u.version {
+                Some(v) if u.refused && u.error.is_none() => {
+                    if ui.small_button(format!("Réessayer la version {v}")).clicked() {
+                        self.ha_do(Do::Update { version: v.clone(), force: false }, false);
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    if ui.small_button("Vérifier les mises à jour").clicked() {
+                        self.ha_do(Do::CheckUpdate, false);
+                    }
+                }
+            }
+            if let Some(v) = &u.previous {
+                if ui.small_button(format!("Revenir à la version {v}…")).clicked() {
+                    self.ha_ask_rollback(v);
+                }
+            }
+            if ui.small_button("Retirer le module…").clicked() {
+                self.ha_ask_remove_module();
+            }
+        });
     }
 
     /// Une intégration ajoutée : son état, ses appareils (même retirés de l'accueil), ses réglages.

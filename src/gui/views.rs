@@ -92,6 +92,13 @@ impl App {
             })
             .unwrap_or_default();
         widgets::lede(ui, &strong, &rest);
+        if let Some((server, here)) = self.hub.zone_gap() {
+            ui.add_space(12.0);
+            super::ha_ui::callout(ui, theme::warn(), "Le serveur n'est pas à l'heure de ce PC", &format!("Il est à l'heure {server}, ce PC à l'heure {here}. Les programmes suivent l'heure du serveur : ils se déclencheraient en décalé. Pour le mettre à l'heure de la maison, tape ceci sur le serveur :"), |ui| {
+                let zone = homesmart::api::zone_name().unwrap_or_else(|| "Europe/Paris".into());
+                ui.add(egui::Label::new(RichText::new(format!("sudo homesmart-admin timezone {zone}")).monospace()).selectable(true));
+            });
+        }
         ui.add_space(16.0);
         let wide = ui.available_width() >= 900.0;
         ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {

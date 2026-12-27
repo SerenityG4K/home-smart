@@ -5,7 +5,7 @@ members = ["cam/proto", "cam/agent"]
 
 [package]
 name = "home-smart"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Contrôle local en Wi-Fi des appareils Tuya / Smart Life, sans compte ni cloud"
 license = "MIT"
@@ -193,12 +193,17 @@ ort = { version = "=2.0.0-rc.15", features = ["directml"] }
 # Galerie des visages chiffrée au repos : DPAPI (compte Windows).
 # Démarrage du système (arrêt brutal du PC) : GetTickCount64.
 # Serveur : passerelle par défaut (table de routage), jamais un client de la maison.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_SystemInformation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+
+[target.'cfg(unix)'.dependencies]
+# Place libre du disque des enregistrements (`statvfs`), sans C ; déjà tiré par d'autres (Apache-2.0 / MIT).
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(not(windows))'.dependencies]
-# Les fonctions par défaut, sauf le TLS natif : le moteur est téléchargé à la compilation via
-# rustls (ring), donc pas d'OpenSSL à installer pour compiler sous Linux.
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-rustls", "copy-dylibs", "api-31"] }
+# Chargée à l'exécution, au premier usage de l'IA (`vision::models::runtime`), jamais liée au
+# programme : la version toute faite proposée par `ort` exige AVX2 et plante avant même le démarrage
+# sur un processeur qui ne l'a pas (Celeron, Pentium, vieux serveurs), IA activée ou non.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "load-dynamic", "api-31"] }
 
 # Galerie des visages chiffrée au repos : clé dans le trousseau de la session (Secret Service,
 # client D-Bus pur Rust : rien à installer pour compiler).

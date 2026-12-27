@@ -15,6 +15,7 @@ import '../api/protocol.dart';
 import '../audio/pcm_player.dart';
 import 'camera_image.dart';
 import 'common.dart';
+import 'recordings_page.dart';
 import 'theme.dart';
 
 class CameraPage extends StatefulWidget {
@@ -30,6 +31,9 @@ class _CameraPageState extends State<CameraPage> {
   Quality _quality = Quality.sub;
   bool _sound = false;
   bool _snapping = false;
+
+  /// Page des enregistrements ouverte par-dessus : le direct s'arrête.
+  bool _away = false;
   final PcmPlayer _player = PcmPlayer();
   StreamSubscription<AudioChunk>? _audio;
 
@@ -51,7 +55,7 @@ class _CameraPageState extends State<CameraPage> {
 
   void _watch(BuildContext context) {
     final px = (MediaQuery.sizeOf(context).longestSide * MediaQuery.devicePixelRatioOf(context)).clamp(640, 1920).round();
-    client.setWatch('full', [WatchCam(widget.cameraId, maxWidth: px, want: _quality)]);
+    client.setWatch('full', _away ? const [] : [WatchCam(widget.cameraId, maxWidth: px, want: _quality)]);
   }
 
   @override
@@ -105,6 +109,20 @@ class _CameraPageState extends State<CameraPage> {
     }
   }
 
+  Future<void> _openRecordings() async {
+    if (_sound) {
+      await _toggleSound();
+    }
+    if (!mounted) {
+      return;
+    }
+    setState(() => _away = true);
+    await Navigator.push(context, MaterialPageRoute<void>(builder: (_) => RecordingsPage(client: client, cameraId: widget.cameraId)));
+    if (mounted) {
+      setState(() => _away = false);
+    }
+  }
+
   Future<void> _snapshot() async {
     if (!_allowed() || _snapping) {
       return;
@@ -152,7 +170,9 @@ class _CameraPageState extends State<CameraPage> {
     }
     _watch(context);
     return Scaffold(
-      appBar: AppBar(title: Text(c.name)),
+      appBar: AppBar(title: Text(c.name), actions: [
+        TextButton.icon(key: const Key('recordings'), onPressed: _openRecordings, icon: const Icon(Icons.video_library_rounded), label: const Text('Enregistrements')),
+      ]),
       body: SafeArea(
         child: ListView(padding: EdgeInsets.zero, children: [
           AspectRatio(

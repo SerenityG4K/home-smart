@@ -8,7 +8,7 @@
 use super::{Frame, StreamStats};
 use anyhow::{anyhow, bail, Context, Result};
 use futures::StreamExt;
-use retina::client::{Credentials, PlayOptions, SessionOptions, SetupOptions, TcpTransportOptions, Transport};
+use retina::client::{Credentials, Demuxed, PlayOptions, SessionOptions, SetupOptions, TcpTransportOptions, Transport};
 use retina::codec::{CodecItem, FrameFormat, ParametersRef};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
 /// Délai sans image au-delà duquel le flux est considéré comme coupé.
-const STALL: Duration = Duration::from_secs(10);
+pub(super) const STALL: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Reçoit chaque image décodée.
@@ -144,8 +144,17 @@ pub async fn run(url: &str, user: &str, password: &str, sink: FrameSink, on_stat
     run_with_audio(url, user, password, sink, on_stats, None).await
 }
 
-/// Comme `run`, avec le son de la caméra s'il y en a un (`audio` reçoit les échantillons décodés).
-pub async fn run_with_audio(url: &str, user: &str, password: &str, sink: FrameSink, on_stats: impl Fn(StreamStats) + Send, audio: Option<AudioSink>) -> Result<()> {
+/// Session ouverte : la vidéo, et le son s'il est demandé et connu (piste, nom d'encodage SDP).
+pub(super) struct Opened {
+    pub demuxed: Demuxed,
+    pub video: usize,
+    pub codec: Codec,
+    pub audio: Option<(usize, String)>,
+}
+
+/// Se connecte, choisit les pistes et lance la lecture. `accept` : ce codec convient-il ? (demandé
+/// avant de réserver le flux sur la caméra).
+pub(super) async fn open(url: &str, user: &str, password: &str, format: FrameFormat, audio: Option<FrameFormat>, accept: impl Fn(Codec) -> Result<()>) -> Result<Opened> {
     let parsed = url::Url::parse(url).with_context(|| format!("adresse RTSP invalide : {url}"))?;
     let creds = (!user.is_empty()).then(|| Credentials { username: user.to_string(), password: password.to_string() });
     let opts = SessionOptions::default().creds(creds).user_agent("HomeSmart".into());
@@ -158,24 +167,30 @@ pub async fn run_with_audio(url: &str, user: &str, password: &str, sink: FrameSi
         .enumerate()
         .find_map(|(i, s)| (s.media() == "video").then(|| codec_of(s.encoding_name()).map(|c| (i, c))).flatten())
         .ok_or_else(|| anyhow!("pas de vidéo H.264 / H.265 dans ce flux"))?;
-    if codec == Codec::H265 && ffmpeg_path().is_none() {
-        return Err(NeedsFfmpeg.into());
-    }
-    let setup = SetupOptions::default().transport(Transport::Tcp(TcpTransportOptions::default())).frame_format(FrameFormat::SIMPLE);
+    accept(codec)?;
+    let setup = SetupOptions::default().transport(Transport::Tcp(TcpTransportOptions::default())).frame_format(format);
     timeout(CONNECT_TIMEOUT, session.setup(index, setup)).await.map_err(|_| anyhow!("délai dépassé (SETUP)"))??;
-    // Piste son, seulement si on veut l'écouter (AAC brut + sa configuration, G.711 ou PCM 16 bits).
-    let audio_index = audio.as_ref().and_then(|_| session.streams().iter().position(|s| s.media() == "audio" && super::audio::supported(s.encoding_name())));
-    if let Some(ai) = audio_index {
-        let format = FrameFormat { aac_framing: retina::codec::aac::Framing::Raw, ..FrameFormat::SIMPLE };
+    // Piste son, seulement si on en veut (AAC brut + sa configuration, G.711 ou PCM 16 bits).
+    let sound = audio.and_then(|f| session.streams().iter().position(|s| s.media() == "audio" && super::audio::supported(s.encoding_name())).map(|i| (i, f)));
+    if let Some((ai, format)) = sound {
         let setup = SetupOptions::default().transport(Transport::Tcp(TcpTransportOptions::default())).frame_format(format);
         timeout(CONNECT_TIMEOUT, session.setup(ai, setup)).await.map_err(|_| anyhow!("délai dépassé (SETUP audio)"))??;
     }
-    let audio_encoding = audio_index.map(|ai| session.streams()[ai].encoding_name().to_ascii_lowercase());
+    let audio = sound.map(|(ai, _)| (ai, session.streams()[ai].encoding_name().to_ascii_lowercase()));
     // Image et son : un serveur qui vient de démarrer (MediaMTX d'une caméra HomeSmart) peut
     // répondre au PLAY sans `rtptime` ; on part alors du premier paquet de chaque piste.
     let play = PlayOptions::default().initial_timestamp(retina::client::InitialTimestampPolicy::Permissive);
     let playing = timeout(CONNECT_TIMEOUT, session.play(play)).await.map_err(|_| anyhow!("délai dépassé (PLAY)"))??;
-    let mut demuxed = playing.demuxed()?;
+    Ok(Opened { demuxed: playing.demuxed()?, video: index, codec, audio })
+}
+
+/// Comme `run`, avec le son de la caméra s'il y en a un (`audio` reçoit les échantillons décodés).
+pub async fn run_with_audio(url: &str, user: &str, password: &str, sink: FrameSink, on_stats: impl Fn(StreamStats) + Send, audio: Option<AudioSink>) -> Result<()> {
+    let sound = audio.as_ref().map(|_| FrameFormat { aac_framing: retina::codec::aac::Framing::Raw, ..FrameFormat::SIMPLE });
+    let readable = |c: Codec| if c == Codec::H265 && ffmpeg_path().is_none() { Err(NeedsFfmpeg.into()) } else { Ok(()) };
+    let opened = open(url, user, password, FrameFormat::SIMPLE, sound, readable).await?;
+    let (mut demuxed, index, codec) = (opened.demuxed, opened.video, opened.codec);
+    let (audio_index, audio_encoding) = opened.audio.unzip();
     let mut size = dims(demuxed.streams()[index].parameters());
 
     // Fil de décodage : file courte ; si le décodeur prend du retard, on saute jusqu'à la prochaine image clé.

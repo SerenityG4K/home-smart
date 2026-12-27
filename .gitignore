@@ -19,6 +19,9 @@ session.json
 *.key
 *.crt
 *.pem
+*.p12
+*.jks
+*.keystore
 # Certificats publics de Free, compilés dans l'application
 !/src/freebox/racines.pem
 

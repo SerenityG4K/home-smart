@@ -123,6 +123,8 @@ pub fn import(file: &Path, config_path: &Path, passphrase: &str, force: bool) ->
     }
     if let Some(data) = inner.integrations {
         crate::protect::write_file(&crate::ha::store_path(config_path), crate::ha::STORE_AS, &B64.decode(data)?)?;
+        // Celles d'avant une mise à jour allaient avec les données remplacées.
+        let _ = std::fs::remove_file(crate::ha::before_path(config_path));
     }
     for p in crate::native::Protocol::ALL {
         if let Some(data) = inner.native.get(p.id()) {

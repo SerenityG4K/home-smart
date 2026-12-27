@@ -29,8 +29,8 @@ android {
 
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
+            // Clé de mise au point : de quoi essayer sur son téléphone. L'APK des releases est signé
+            // ensuite, à part, avec la clé du projet (../sign-apk.sh), que Gradle ne voit jamais.
             signingConfig = signingConfigs.getByName("debug")
         }
     }

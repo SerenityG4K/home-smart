@@ -51,6 +51,9 @@ pub struct Config {
     /// Caméras IP (RTSP / ONVIF).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cameras: Vec<CameraConfig>,
+    /// Enregistrements vidéo des caméras : place réservée, dossier.
+    #[serde(default, skip_serializing_if = "crate::camera::footage::RecordingSettings::is_default")]
+    pub recording: crate::camera::footage::RecordingSettings,
     /// Vision par IA (analyse des caméras, en local).
     #[serde(default, skip_serializing_if = "crate::vision::VisionSettings::is_empty")]
     pub vision: crate::vision::VisionSettings,
@@ -213,6 +216,22 @@ fn camera_key(c: &CameraConfig) -> String {
     }
 }
 
+/// Les versions tout-en-un d'avant décembre 2026 ne savent pas lire la configuration actuelle (clés
+/// rangées à part) : lancées par erreur, elles la renomment en `homesmart.json.illisible` et démarrent
+/// sans appareils. Le fichier est intact : on le remet à sa place, et le journal le dit.
+fn take_back(path: &Path) -> Option<Config> {
+    let aside = path.with_extension("json.illisible");
+    let cfg: Config = serde_json::from_str(&std::fs::read_to_string(&aside).ok()?).ok()?;
+    std::fs::rename(&aside, path).ok()?;
+    let msg = format!(
+        "Configuration retrouvée : une ancienne version de HomeSmart, qui ne sait pas la lire, l'avait mise de côté. {} appareil(s) et {} caméra(s) remis en place ; ne lance plus cette ancienne version",
+        cfg.devices.len(),
+        cfg.cameras.len()
+    );
+    journal::append_to_file(&path.with_file_name("journal.jsonl"), &Entry::new(Level::Warning, Source::System, "", "", msg));
+    Some(cfg)
+}
+
 impl Config {
     /// Lit la configuration et ses secrets. Des secrets encore écrits dans `homesmart.json` (ancien
     /// format, ou ajoutés à la main) y sont laissés en mémoire, puis déplacés aussitôt dans le
@@ -223,7 +242,7 @@ impl Config {
         let mut cfg: Config = match std::fs::read_to_string(path) {
             Ok(s) if s.trim().is_empty() => Config::default(),
             Ok(s) => serde_json::from_str(&s).with_context(|| format!("lecture de {}", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => take_back(path).unwrap_or_default(),
             Err(e) => return Err(e).with_context(|| format!("ouverture de {}", path.display())),
         };
         let in_json = cfg.clone().take_secrets().count();
@@ -511,6 +530,34 @@ mod tests {
         let s = copy.take_secrets();
         assert_eq!(s.count(), 7, "{s:?}");
         assert_eq!(s, sample().take_secrets());
+    }
+
+    /// Une ancienne version lancée par erreur a mis la configuration de côté : elle revient, avec ses
+    /// secrets. Un fichier vraiment illisible reste où il est.
+    #[test]
+    fn a_config_set_aside_by_an_old_version_comes_back() {
+        let path = temp("aside");
+        let aside = path.with_extension("json.illisible");
+        sample().save_with_secrets(&path).unwrap();
+        std::fs::rename(&path, &aside).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!((cfg.devices.len(), cfg.cameras.len(), cfg.vacuums.len()), (1, 1, 2));
+        assert_all_secrets(&cfg);
+        assert!(path.exists() && !aside.exists());
+        let journal = std::fs::read_to_string(path.with_file_name("journal.jsonl")).unwrap();
+        assert!(journal.contains("Configuration retrouvée") && journal.contains("1 appareil(s) et 1 caméra(s)"), "{journal}");
+
+        // Une configuration présente n'est jamais remplacée par celle mise de côté.
+        std::fs::write(&aside, "{}").unwrap();
+        assert_eq!(Config::load(&path).unwrap().devices.len(), 1);
+        assert!(aside.exists());
+
+        // Un fichier abîmé reste de côté : rien n'est perdu, HomeSmart démarre vide.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&aside, "{ \"devices\": [").unwrap();
+        assert!(Config::load(&path).unwrap().devices.is_empty());
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{ \"devices\": [");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

@@ -14,10 +14,13 @@ import '../api/protocol.dart';
 import 'theme.dart';
 
 class CameraImage extends StatefulWidget {
-  const CameraImage({super.key, required this.client, required this.camera, this.fit = BoxFit.cover});
+  const CameraImage({super.key, required this.client, required this.camera, this.fit = BoxFit.cover, this.playback = false});
   final HomeSmartClient client;
   final CameraInfo camera;
   final BoxFit fit;
+
+  /// La relecture d'un enregistrement au lieu du direct.
+  final bool playback;
 
   @override
   State<CameraImage> createState() => _CameraImageState();
@@ -49,7 +52,7 @@ class _CameraImageState extends State<CameraImage> {
 
   void _subscribe() {
     final id = widget.camera.id;
-    _sub = widget.client.frames.where((f) => f.cam == id && !f.playback).listen((f) {
+    _sub = widget.client.frames.where((f) => f.cam == id && f.playback == widget.playback).listen((f) {
       _next = f.jpeg;
       unawaited(_decode());
     });
@@ -81,7 +84,7 @@ class _CameraImageState extends State<CameraImage> {
         } catch (_) {
           // Image abîmée : on attend la suivante.
         }
-        widget.client.ackFrame(widget.camera.id);
+        widget.client.ackFrame(widget.camera.id, playback: widget.playback);
       }
     } finally {
       _decoding = false;
@@ -96,6 +99,9 @@ class _CameraImageState extends State<CameraImage> {
   }
 
   String _status() {
+    if (widget.playback) {
+      return 'Chargement de la séquence…';
+    }
     final c = widget.camera;
     if (c.online == false) {
       return c.error ?? 'Caméra hors ligne';
@@ -110,7 +116,7 @@ class _CameraImageState extends State<CameraImage> {
   Widget build(BuildContext context) {
     final img = _image;
     // Image figée depuis 5 s : flux interrompu.
-    final stale = _lastFrame != null && DateTime.now().difference(_lastFrame!) > const Duration(seconds: 5);
+    final stale = !widget.playback && _lastFrame != null && DateTime.now().difference(_lastFrame!) > const Duration(seconds: 5);
     return Stack(fit: StackFit.expand, children: [
       const ColoredBox(color: Colors.black),
       if (img != null) RawImage(image: img, fit: widget.fit, filterQuality: FilterQuality.medium),
@@ -119,8 +125,8 @@ class _CameraImageState extends State<CameraImage> {
           child: Padding(
             padding: const EdgeInsets.all(16),
             child: Column(mainAxisSize: MainAxisSize.min, children: [
-              if (widget.camera.online != false) const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)),
-              if (widget.camera.online == false) const Icon(Icons.videocam_off_rounded, color: Palette.faint),
+              if (widget.playback || widget.camera.online != false) const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)),
+              if (!widget.playback && widget.camera.online == false) const Icon(Icons.videocam_off_rounded, color: Palette.faint),
               const SizedBox(height: 10),
               Text(_status(), textAlign: TextAlign.center, style: const TextStyle(color: Palette.muted, fontSize: 13)),
             ]),
@@ -131,6 +137,21 @@ class _CameraImageState extends State<CameraImage> {
           right: 8,
           top: 8,
           child: Icon(Icons.pause_circle_filled_rounded, color: Palette.warn, size: 20),
+        ),
+      // En haut à droite, comme sur le bureau : la date de la caméra est souvent à gauche.
+      if (!widget.playback && widget.camera.rec.recording)
+        Positioned(
+          right: stale ? 36 : 8,
+          top: 8,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(10)),
+            child: const Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(Icons.circle, size: 8, color: Palette.crit),
+              SizedBox(width: 5),
+              Text('REC', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
+            ]),
+          ),
         ),
     ]);
   }

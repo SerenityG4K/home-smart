@@ -67,6 +67,8 @@ ThemeData buildTheme() {
       trackOutlineColor: WidgetStateProperty.all(Colors.transparent),
     ),
     snackBarTheme: const SnackBarThemeData(backgroundColor: Palette.raisedHi, contentTextStyle: TextStyle(color: Palette.text), behavior: SnackBarBehavior.floating),
+    // Sans ça, la piste prend la couleur du remplissage : toute barre paraît pleine.
+    progressIndicatorTheme: const ProgressIndicatorThemeData(color: Palette.accent, linearTrackColor: Palette.raisedHi),
     dividerTheme: const DividerThemeData(color: Palette.line, space: 1),
   );
 }

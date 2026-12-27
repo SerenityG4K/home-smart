@@ -1908,8 +1908,11 @@ impl App {
                 self.cams.open_quality = tag == "qualite";
                 self.cams.open_image = tag == "image";
                 // « #enreg » : vue Enregistrements ; « #lecture » : la même, en relisant la dernière
-                // séquence ; « #lecture+son » : avec le son.
-                self.cams.rec_mode = tag == "enreg" || tag.starts_with("lecture");
+                // séquence ; « #lecture+son » : avec le son ; « #enreg+sd » : la carte SD ;
+                // « #rec » : réglages de l'enregistrement.
+                self.cams.record.open = tag == "rec";
+                self.cams.rec.origin = (tag == "enreg+sd").then_some(cameras::Origin::Card);
+                self.cams.rec_mode = tag.starts_with("enreg") || tag.starts_with("lecture");
                 self.cams.rec.autoplay = tag.starts_with("lecture");
                 self.cams.rec.autosound = tag == "lecture+son";
                 // « #vision » : colonne sur la vision IA ; « #vision+on » : analyse activée ;
@@ -1919,7 +1922,7 @@ impl App {
                 // « #avance » : page Avancé (vision IA complète) ; zones et scénarios y sont aussi.
                 self.cams.side_tab = if tag.starts_with("zones") || tag == "scenarios" || tag == "avance" {
                     1
-                } else if matches!(tag, "qualite" | "image" | "reglages") {
+                } else if matches!(tag, "qualite" | "image" | "reglages" | "rec") {
                     2
                 } else {
                     0

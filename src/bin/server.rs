@@ -104,6 +104,7 @@ fn use_data_dir(dir: &std::path::Path) {
     set("HOMESMART_INTEGRATIONS", dir.join("homeassistant"));
     set("HOMESMART_CAPTURES", dir.join("captures"));
     set("HOMESMART_RECORDINGS", dir.join("recordings"));
+    set("HOMESMART_FOOTAGE", dir.join("footage"));
 }
 
 fn passphrase(confirm: bool) -> Result<String> {

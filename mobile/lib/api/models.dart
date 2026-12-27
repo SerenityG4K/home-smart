@@ -1,6 +1,8 @@
 /// Données reçues du serveur (JSON), sous une forme commode pour l'interface.
 library;
 
+import 'recording.dart';
+
 double? _num(Object? v) => v is num ? v.toDouble() : null;
 int? _int(Object? v) => v is num ? v.toInt() : null;
 String? _str(Object? v) => v is String ? v : null;
@@ -204,6 +206,7 @@ class CameraInfo {
     this.homeSupported,
     required this.mainUnavailable,
     required this.waitingRetry,
+    this.rec = const RecordInfo(),
   });
 
   final String id;
@@ -221,6 +224,9 @@ class CameraInfo {
   final bool mainUnavailable;
   final bool waitingRetry;
 
+  /// Enregistrement sur le disque de HomeSmart.
+  final RecordInfo rec;
+
   factory CameraInfo.fromJson(Map<String, Object?> j) => CameraInfo(
         id: _str(j['id']) ?? '',
         name: _str(j['name']) ?? '',
@@ -237,6 +243,7 @@ class CameraInfo {
         homeSupported: _bool(j['home_supported']),
         mainUnavailable: _bool(j['main_unavailable']) ?? false,
         waitingRetry: _bool(j['waiting_retry']) ?? false,
+        rec: RecordInfo.fromJson(j['rec']),
       );
 }
 

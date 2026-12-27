@@ -986,6 +986,12 @@ impl Remote {
         self.welcome.lock().unwrap().as_ref().is_some_and(|w| w.server.demo)
     }
 
+    /// Le serveur n'est pas au fuseau horaire de cette machine : (le sien, celui d'ici).
+    pub fn zone_gap(&self) -> Option<(String, String)> {
+        let server = self.welcome.lock().unwrap().as_ref()?.server.zone?;
+        crate::api::zone_gap(server, crate::api::local_zone())
+    }
+
     /// Avertissement permanent : identifiants par défaut encore en service.
     pub fn default_credentials(&self) -> bool {
         self.read::<Value>("session", json!([])).and_then(|v| v.get("default_credentials").and_then(|b| b.as_bool())).unwrap_or_else(|| self.welcome.lock().unwrap().as_ref().is_some_and(|w| w.default_credentials))
@@ -1309,7 +1315,10 @@ impl Remote {
         self.call_progress("camera_scan_day", json!([id, date, prev]), Some(p)).await
     }
     pub async fn camera_thumbnail(&self, id: &str, at: chrono::DateTime<chrono::Utc>, width: u32, height: u32) -> Result<Frame> {
-        let v: Value = self.call("camera_thumbnail", json!([id, at, width, height])).await?;
+        self.thumbnail("camera_thumbnail", id, at, width, height).await
+    }
+    async fn thumbnail(&self, method: &str, id: &str, at: chrono::DateTime<chrono::Utc>, width: u32, height: u32) -> Result<Frame> {
+        let v: Value = self.call(method, json!([id, at, width, height])).await?;
         let b64 = v.get("jpeg").and_then(|j| j.as_str()).ok_or_else(|| anyhow!("vignette absente"))?;
         use base64::Engine;
         let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
@@ -1367,7 +1376,10 @@ impl Remote {
         self.call_sync("camera_stop_playback", json!([id]))
     }
     pub fn camera_export_recording(&self, id: &str, start: chrono::DateTime<chrono::Local>, end: chrono::DateTime<chrono::Local>, _s: Source) -> Result<PathBuf> {
-        let server: PathBuf = self.call_sync("camera_export_recording", json!([id, start, end]))?;
+        self.export("camera_export_recording", id, start, end)
+    }
+    fn export(&self, method: &str, id: &str, start: chrono::DateTime<chrono::Local>, end: chrono::DateTime<chrono::Local>) -> Result<PathBuf> {
+        let server: PathBuf = self.call_sync(method, json!([id, start, end]))?;
         let name = server.file_name().map(PathBuf::from).unwrap_or_default();
         Ok(crate::camera::playback::recordings_dir().join(name))
     }
@@ -1376,6 +1388,39 @@ impl Remote {
     }
     pub fn camera_clear_export(&self, id: &str) {
         self.fire("camera_clear_export", json!([id]));
+    }
+
+    // ----- Enregistrements gardés par HomeSmart -----
+    pub fn recording(&self) -> Option<crate::hub::RecordingView> {
+        self.read_every("recording", json!([]), Duration::from_secs(3))
+    }
+    /// Le changement de dossier relit tous ses fichiers : appel sans attendre le fil de l'interface.
+    pub async fn set_recording(&self, s: crate::camera::footage::RecordingSettings, _s: Source) -> Result<crate::hub::RecordingView> {
+        let v: crate::hub::RecordingView = self.call("set_recording", json!([s])).await?;
+        self.optimistic("recording", json!([]), &v);
+        Ok(v)
+    }
+    pub fn set_camera_record(&self, id: &str, c: crate::camera::footage::RecordConfig, _s: Source) -> Result<()> {
+        self.call_sync("set_camera_record", json!([id, c]))
+    }
+    pub async fn footage_days(&self, id: &str, dates: Vec<chrono::NaiveDate>) -> Result<Vec<(chrono::NaiveDate, Option<bool>)>> {
+        self.call("rec_days", json!([id, dates])).await
+    }
+    pub async fn footage_day(&self, id: &str, date: chrono::NaiveDate) -> Result<crate::camera::playback::DayFootage> {
+        self.call("rec_day", json!([id, date])).await
+    }
+    pub async fn footage_thumbnail(&self, id: &str, at: chrono::DateTime<chrono::Utc>, width: u32, height: u32) -> Result<Frame> {
+        self.thumbnail("rec_thumbnail", id, at, width, height).await
+    }
+    pub fn play_footage(&self, id: &str, start: chrono::DateTime<chrono::Local>, end: chrono::DateTime<chrono::Local>, _s: Source) -> Result<()> {
+        self.call_sync("rec_play", json!([id, start, end]))
+    }
+    pub fn export_footage(&self, id: &str, start: chrono::DateTime<chrono::Local>, end: chrono::DateTime<chrono::Local>, _s: Source) -> Result<PathBuf> {
+        self.export("rec_export", id, start, end)
+    }
+    /// Efface les enregistrements d'une caméra (un jour, ou tous) : (fichiers, octets).
+    pub async fn delete_footage(&self, folder: &str, day: Option<chrono::NaiveDate>, _s: Source) -> Result<(u32, u64)> {
+        self.call("rec_delete", json!([folder, day])).await
     }
 
     // ----- Vision -----
@@ -1575,6 +1620,15 @@ impl Remote {
     }
     pub async fn ha_remove_module(&self) -> Result<()> {
         self.call("ha_remove_module", json!([])).await
+    }
+    pub async fn ha_check_update(&self) -> Result<()> {
+        self.call("ha_check_update", json!([])).await
+    }
+    pub async fn ha_update(&self, version: &str, force: bool) -> Result<()> {
+        self.call("ha_update", json!([version, force])).await
+    }
+    pub async fn ha_rollback(&self) -> Result<()> {
+        self.call("ha_rollback", json!([])).await
     }
     /// `Some(question)` : rien n'est parti ; la poser, puis rappeler avec `confirmed`.
     pub async fn ha_set(&self, id: &str, entity: &str, key: &str, value: &Value, confirmed: bool) -> Result<Option<String>> {

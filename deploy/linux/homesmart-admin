@@ -4,6 +4,7 @@
 #   sudo homesmart-admin reset-admin      # back to admin / admin, all admin sessions closed
 #   sudo homesmart-admin fingerprint      # certificate fingerprint to compare in the client
 #   sudo homesmart-admin import FILE      # install data exported from another HomeSmart
+#   sudo homesmart-admin timezone ZONE    # time zone the programmes follow (Europe/Paris; "system": the machine's)
 #   sudo homesmart-admin update           # install the latest signed release (as the web page does)
 #   sudo homesmart-admin update check     # is there a newer release?
 # reset-admin and import rewrite files the running server keeps in memory: the service is stopped
@@ -30,6 +31,35 @@ if [ "${1:-}" = "update" ]; then
         sed -n 's/.*"message": *"\(.*\)".*/\1/p' /var/lib/homesmart-update/status.json
     fi
     exit "$status"
+fi
+# Time zone of the service only: the clock of the machine is left alone.
+if [ "${1:-}" = "timezone" ]; then
+    zone="${2:-}"
+    dropin=/etc/systemd/system/homesmart.service.d/timezone.conf
+    if [ -z "$zone" ]; then
+        zone="$(systemctl show homesmart.service -p Environment --value | tr ' ' '\n' | sed -n 's/^TZ=//p' | tail -n 1)"
+        echo "${zone:-$(timedatectl show -p Timezone --value) (this machine's)}"
+        exit 0
+    fi
+    if [ "$zone" = system ]; then
+        rm -f "$dropin"
+    else
+        case "$zone" in
+            /* | *..* | *[!A-Za-z0-9_+/-]*) zone_ok=0 ;;
+            *) if [ -f "/usr/share/zoneinfo/$zone" ]; then zone_ok=1; else zone_ok=0; fi ;;
+        esac
+        if [ "$zone_ok" -eq 0 ]; then
+            echo "homesmart-admin: unknown time zone: $zone (list: timedatectl list-timezones)" >&2
+            exit 1
+        fi
+        mkdir -p "$(dirname "$dropin")"
+        printf '# Written by homesmart-admin timezone\n[Service]\nEnvironment=TZ=%s\n' "$zone" > "$dropin"
+        chmod 0644 "$dropin"
+    fi
+    systemctl daemon-reload
+    systemctl try-restart homesmart.service
+    echo "homesmart-admin: the programmes now follow the time zone: $zone" >&2
+    exit 0
 fi
 restart=0
 case "${1:-}" in

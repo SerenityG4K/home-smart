@@ -7,6 +7,8 @@ keeps no device, key or password: it signs in to your server and only displays a
   consumption, faults, timer, light brightness, blinds.
 - **Live cameras**: thumbnails (light stream), full screen (smooth or HD), pan / tilt (hold an
   arrow), saved positions, sound, snapshot to share.
+- **Recordings** kept by HomeSmart: days, playback with the timeline, export to share, recording
+  settings and reserved space.
 - **Log and alerts**: every entry with who did it (« admin · 192.168.1.20 · HomeSmart Mobile
   (Galaxy …) »), « alerts only » filter, badge for new alerts, live updates.
 - **Freebox** (card under the devices, when one is paired with the server): Internet and throughput,
@@ -20,7 +22,8 @@ keeps no device, key or password: it signs in to your server and only displays a
 - Red banner while **admin / admin** is still in use, as in the desktop client.
 
 Not in this version: notifications while the app is closed (they need a self-hosted relay on the
-server side, planned), recordings playback, settings.
+server side, planned), playback of the camera's SD card, the other settings, a notice when a new
+version of the app is out.
 
 ## Security
 
@@ -64,6 +67,9 @@ flutter test
 
 ### Android
 
+To simply use the app, take `homesmart-android.apk` on the
+[releases](https://github.com/SerenityG4K/home-smart/releases/latest) page. To build it yourself:
+
 Android SDK command-line tools, then accept the SDK licences **yourself**:
 
 ```powershell
@@ -82,8 +88,10 @@ Install on your phone without a cable, by **wireless debugging** (Android 11+):
    (the second port is the one displayed on the Wireless debugging screen).
 4. `flutter install` (or `adb install build/app/outputs/flutter-apk/app-release.apk`).
 
-The release APK is signed with the local debug key, which is enough for your own phone. A proper
-release key (kept outside the repository) comes before any distribution.
+An APK built this way, or by the App mobile workflow, is signed with the debug key of the machine that
+built it: enough for your own phone. The one on the releases page is signed with the project's key
+([docs/RELEASES.md](../docs/RELEASES.md#the-android-key-once)). Android never replaces an app by one
+signed with another key: uninstall the first before going from one to the other (you sign in again).
 
 ### iPhone
 

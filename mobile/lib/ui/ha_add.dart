@@ -4,6 +4,7 @@ library;
 
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../api/client.dart';
@@ -24,8 +25,10 @@ class HaAddCard extends StatelessWidget {
     final ha = client.ha;
     final text = switch (ha.state) {
       'installing' => ha.step ?? 'Installation…',
-      'starting' => 'Démarrage…',
+      'starting' => ha.update.step ?? 'Démarrage…',
       'failed' => 'Le module ne marche pas',
+      _ when ha.update.running => ha.update.step!,
+      'ready' when ha.update.offered => 'Mise à jour ${ha.update.version} disponible',
       'ready' when ha.found.isNotEmpty => ha.found.length == 1 ? '1 appareil trouvé sur ton réseau' : '${ha.found.length} appareils trouvés sur ton réseau',
       _ => 'Ajouter un appareil d\'une autre marque',
     };
@@ -53,6 +56,7 @@ class HaAddPage extends StatefulWidget {
 class _HaAddPageState extends State<HaAddPage> {
   List<HaIntegration>? _catalog;
   bool _asked = false;
+  String? _version;
   String _query = '';
   String? _error;
 
@@ -78,6 +82,11 @@ class _HaAddPageState extends State<HaAddPage> {
   Widget build(BuildContext context) => ListenableBuilder(
         listenable: client,
         builder: (context, _) {
+          if (client.ha.state == 'ready' && client.ha.version != _version) {
+            // Une autre version a un autre catalogue.
+            _version = client.ha.version;
+            _asked = false;
+          }
           if (client.ha.state == 'ready' && !_asked) {
             unawaited(_read());
           }
@@ -96,7 +105,7 @@ class _HaAddPageState extends State<HaAddPage> {
     final may = client.can(Perm.settings);
     switch (ha.state) {
       case 'installing' || 'starting':
-        return Waiting(ha.state == 'starting' ? 'Démarrage des intégrations…' : '${ha.step ?? 'Installation…'}\nTu peux quitter cette page : le serveur continue tout seul.');
+        return Waiting(ha.state == 'starting' ? (ha.update.step ?? 'Démarrage des intégrations…') : '${ha.step ?? 'Installation…'}\nTu peux quitter cette page : le serveur continue tout seul.');
       case 'failed':
         return ListView(padding: const EdgeInsets.all(18), children: [
           const Text('Le module ne marche pas', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
@@ -105,7 +114,10 @@ class _HaAddPageState extends State<HaAddPage> {
           const SizedBox(height: 18),
           FilledButton(onPressed: may ? () => haSend(context, client, 'ha_restart') : null, child: const Text('Réessayer')),
           const SizedBox(height: 8),
+          if (ha.update.previous != null) TextButton(onPressed: may ? _rollback : null, child: Text('Revenir à la version ${ha.update.previous}')),
           TextButton(onPressed: may ? _removeModule : null, child: const Text('Retirer le module')),
+          const SizedBox(height: 12),
+          HaUpdateCard(client: client),
         ]);
       case 'ready':
         return _ready(may);
@@ -154,6 +166,7 @@ class _HaAddPageState extends State<HaAddPage> {
               onTap: () => _open({'kind': 'add', 'domain': i.domain}),
             ),
         ] else ...[
+          HaUpdateCard(client: client),
           const HaSection('Trouvés sur ton réseau'),
           if (ha.found.isEmpty) const Padding(padding: EdgeInsets.symmetric(horizontal: 4), child: Text('Rien pour l\'instant : les appareils s\'annoncent en quelques minutes.', style: TextStyle(color: Palette.faint, fontSize: 13))),
           for (final f in ha.found)
@@ -166,11 +179,16 @@ class _HaAddPageState extends State<HaAddPage> {
             ),
           if (ha.entries.isNotEmpty) const HaSection('Ajoutées'),
           for (final e in ha.entries) _entry(e, may),
-          const SizedBox(height: 18),
-          Row(children: [
-            Expanded(child: Text('Home Assistant ${ha.version ?? ''}', style: const TextStyle(color: Palette.faint, fontSize: 13))),
-            TextButton(onPressed: may ? _removeModule : null, child: const Text('Retirer le module')),
-          ]),
+          const HaSection('Le module'),
+          Padding(padding: const EdgeInsets.symmetric(horizontal: 4), child: Text(_about(ha), style: const TextStyle(color: Palette.muted, fontSize: 13, height: 1.4))),
+          if (!ha.update.running)
+            Wrap(children: [
+              if (ha.update.version == null) TextButton(key: const Key('ha-check'), onPressed: may ? () => haSend(context, client, 'ha_check_update') : null, child: const Text('Vérifier les mises à jour')),
+              if (ha.update.refused && ha.update.error == null)
+                TextButton(onPressed: may ? () => haSend(context, client, 'ha_update', [ha.update.version, false]) : null, child: Text('Réessayer la version ${ha.update.version}')),
+              if (ha.update.previous != null) TextButton(key: const Key('ha-rollback'), onPressed: may ? _rollback : null, child: Text('Revenir à la version ${ha.update.previous}')),
+              TextButton(onPressed: may ? _removeModule : null, child: const Text('Retirer le module')),
+            ]),
         ],
       ],
     );
@@ -202,6 +220,34 @@ class _HaAddPageState extends State<HaAddPage> {
     );
   }
 
+  static String _about(HaView ha) {
+    final u = ha.update;
+    return [
+      'Home Assistant ${ha.version ?? ''}.',
+      if (u.refused) 'La version ${u.version} a été essayée, puis annulée.' else if (u.version == null && u.checked != null) 'Rien de plus récent le ${_when(u.checked!)}.',
+      if (u.later != null) 'La version ${u.later} demande un HomeSmart plus récent.',
+    ].join(' ');
+  }
+
+  static String _when(DateTime t) {
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${two(t.day)}/${two(t.month)}/${t.year} à ${two(t.hour)}:${two(t.minute)}';
+  }
+
+  Future<void> _rollback() async {
+    final u = client.ha.update;
+    final ok = await confirm(
+      context,
+      title: 'Revenir à la version ${u.previous} ?',
+      message: 'Tes intégrations redeviennent comme elles étaient${u.since == null ? '' : ' le ${_when(u.since!)}'}. Celles ajoutées ou changées depuis seront à refaire.',
+      action: 'Revenir',
+      danger: true,
+    );
+    if (ok && mounted) {
+      await haSend(context, client, 'ha_rollback');
+    }
+  }
+
   Future<void> _removeModule() async {
     final n = client.haDevices.length;
     final ok = await confirm(
@@ -214,5 +260,71 @@ class _HaAddPageState extends State<HaAddPage> {
     if (ok && mounted) {
       await haSend(context, client, 'ha_remove_module');
     }
+  }
+}
+
+/// Mise à jour en cours, proposée, ou qui n'a pas abouti ; rien sinon.
+class HaUpdateCard extends StatelessWidget {
+  const HaUpdateCard({super.key, required this.client});
+  final HomeSmartClient client;
+
+  @override
+  Widget build(BuildContext context) {
+    final u = client.ha.update;
+    final version = u.refused && u.error == null ? null : u.version;
+    if (!u.running && version == null && u.error == null && u.broken.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    final may = client.can(Perm.settings);
+    final force = u.broken.isNotEmpty;
+    final bad = !u.running && (u.error != null || force);
+    const small = TextStyle(color: Palette.muted, fontSize: 13, height: 1.4);
+    return Card(
+      key: const Key('ha-update'),
+      margin: const EdgeInsets.only(bottom: 10),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          if (u.running) ...[
+            Row(children: [
+              const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2.4)),
+              const SizedBox(width: 12),
+              Expanded(child: Text(u.step!, style: const TextStyle(fontWeight: FontWeight.w700))),
+            ]),
+            const SizedBox(height: 6),
+            const Text('Tes appareils restent commandables, sauf un court instant au changement de version. Tu peux quitter cette page.', style: small),
+            const SizedBox(height: 4),
+          ] else ...[
+            Text(
+              u.error ?? (version != null ? 'La version $version est disponible' : 'Depuis la mise à jour, une partie ne marche plus'),
+              style: TextStyle(fontWeight: FontWeight.w700, color: bad ? Palette.warn : null),
+            ),
+            const SizedBox(height: 4),
+            for (final (name, why) in u.broken) Text('$name : $why', style: small),
+            if (version != null) ...[
+              if (u.error == null) const Text('HomeSmart l\'essaie d\'abord à part. Si une de tes intégrations ne marche plus avec elle, la version actuelle reste en place.', style: small),
+              const SizedBox(height: 8),
+              Wrap(spacing: 8, children: [
+                FilledButton(
+                  key: const Key('ha-update-go'),
+                  onPressed: may ? () => haSend(context, client, 'ha_update', [version, force]) : null,
+                  child: Text(force ? 'Mettre à jour quand même' : (u.error != null ? 'Réessayer' : 'Mettre à jour')),
+                ),
+                if (u.page != null)
+                  TextButton(
+                    onPressed: () async {
+                      await Clipboard.setData(ClipboardData(text: u.page!));
+                      if (context.mounted) {
+                        toast(context, 'Adresse des nouveautés copiée');
+                      }
+                    },
+                    child: const Text('Copier l\'adresse des nouveautés'),
+                  ),
+              ]),
+            ],
+          ],
+        ]),
+      ),
+    );
   }
 }

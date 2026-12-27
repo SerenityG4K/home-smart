@@ -51,8 +51,13 @@ pub async fn prepare_in(dir: PathBuf) -> anyhow::Result<PathBuf> {
         (c.name, c.room) = (name.into(), Some(room.into()));
         (c.model, c.serial) = (Some(crate::camera::sim::MODEL.into()), Some(cam.state.serial.clone()));
         c.id = c.make_id();
+        if i == 0 {
+            c.record.mode = crate::camera::footage::RecordMode::Continuous;
+        }
         cfg.cameras.push(c);
     }
+    // Enregistrements de la démo : dans son dossier, vidé à chaque lancement.
+    cfg.recording.limit_gb = 1;
     // Un robot sous Valetudo (API locale), simulé : le chemin des robots hors Tuya.
     let (port, robot) = crate::vacuum::sim::start_valetudo("L10s Ultra (simulé)", None).await?;
     let link = crate::vacuum::Link::Valetudo { host: "127.0.0.1".into(), port: Some(port), user: None, password: None };
@@ -66,6 +71,8 @@ pub async fn prepare_in(dir: PathBuf) -> anyhow::Result<PathBuf> {
     // Un réseau Zigbee sur une fausse clé, avec ses appareils déjà nommés.
     cfg.native = crate::native::demo_config();
     std::env::set_var("HOMESMART_CAPTURES", dir.join("captures"));
+    std::env::set_var("HOMESMART_RECORDINGS", dir.join("recordings"));
+    std::env::set_var("HOMESMART_FOOTAGE", dir.join("footage"));
     cfg.save(&path)?;
 
     // Un appareil « pas encore configuré » qui s'annonce, pour essayer l'ajout.
