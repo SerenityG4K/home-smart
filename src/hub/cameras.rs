@@ -552,7 +552,7 @@ impl Hub {
                 p.frozen
             } else {
                 match (p.origin, p.clock.as_ref().and_then(playback::read_clock)) {
-                    (Some(o), Some(secs)) => Some(o + chrono::Duration::milliseconds((secs * 1000.0) as i64)),
+                    (Some(o), Some(secs)) => playback::at_clock(o, secs),
                     _ => None,
                 }
             };
@@ -744,7 +744,7 @@ impl Hub {
             let Some(c) = p.cancel.take() else { return Ok(None) };
             c.store(true, Ordering::Relaxed);
             let at = match (p.origin, p.clock.as_ref().and_then(playback::read_clock)) {
-                (Some(o), Some(s)) => Some(o + chrono::Duration::milliseconds((s * 1000.0) as i64)),
+                (Some(o), Some(s)) => playback::at_clock(o, s),
                 _ => p.origin,
             };
             (p.paused, p.frozen, p.playing) = (true, at, false);

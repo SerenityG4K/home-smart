@@ -966,7 +966,7 @@ impl Hub {
                     let ours = dev.sent.lock().unwrap().get(dp).is_some_and(|(sv, t)| sv.as_u64() == Some(v) && t.elapsed() < Duration::from_secs(30));
                     dev.watch.lock().unwrap().timer_ours = ours;
                 }
-                dev.state.write().unwrap().countdown = (v > 0).then_some((v, now));
+                dev.state.write().unwrap().countdown = (v > 0).then_some((v.min(COUNTDOWN_MOST), now));
             }
         }
         let fresh_power = update.contains_key("19");
@@ -1148,6 +1148,9 @@ fn interval_ms(secs: f64) -> u64 {
         DEFAULT_METER_INTERVAL.as_millis() as u64
     }
 }
+
+/// Minuterie annoncée par un appareil, au plus : au-delà, l'heure de fin sortirait du calendrier.
+const COUNTDOWN_MOST: u64 = 366 * 86_400;
 
 fn countdown_left(st: &DeviceState) -> Option<u64> {
     st.countdown.map(|(v, t)| v.saturating_sub(t.elapsed().as_secs())).filter(|v| *v > 0)

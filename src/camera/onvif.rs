@@ -208,7 +208,9 @@ pub fn fault(body: &str) -> Option<String> {
 pub fn parse_utc(body: &str) -> Option<DateTime<Utc>> {
     let utc = xml::element(body, "UTCDateTime")?;
     let n = |parent: &str, name: &str| utc.find(parent).and_then(|p| p.find_text(name)).and_then(|s| s.parse::<u32>().ok());
-    let date = NaiveDate::from_ymd_opt(n("Date", "Year")? as i32, n("Date", "Month")?, n("Date", "Day")?)?;
+    // Une caméra sans pile repart de 1970 ; hors de ces bornes, les calculs de dates déborderaient.
+    let year = n("Date", "Year").filter(|y| (1970..=2200).contains(y))?;
+    let date = NaiveDate::from_ymd_opt(year as i32, n("Date", "Month")?, n("Date", "Day")?)?;
     let dt = date.and_hms_opt(n("Time", "Hour")?, n("Time", "Minute")?, n("Time", "Second")?)?;
     Some(dt.and_utc())
 }
@@ -739,6 +741,10 @@ mod tests {
     fn parses_camera_answers() {
         let t = r#"<s:Body><tds:GetSystemDateAndTimeResponse><tds:SystemDateAndTime><tt:UTCDateTime><tt:Time><tt:Hour>14</tt:Hour><tt:Minute>10</tt:Minute><tt:Second>24</tt:Second></tt:Time><tt:Date><tt:Year>2026</tt:Year><tt:Month>10</tt:Month><tt:Day>20</tt:Day></tt:Date></tt:UTCDateTime></tds:SystemDateAndTime></tds:GetSystemDateAndTimeResponse></s:Body>"#;
         assert_eq!(parse_utc(t).unwrap().to_rfc3339(), "2026-10-20T14:10:24+00:00");
+        assert!(parse_utc(&t.replace("2026", "1970")).is_some(), "caméra sans pile");
+        for year in ["262142", "0", "4294967295"] {
+            assert_eq!(parse_utc(&t.replace("2026", year)), None, "{year}");
+        }
 
         let p = r#"<trt:GetProfilesResponse><trt:Profiles token="MediaProfile00000" fixed="true"><tt:Name>MediaProfile_Channel1_MainStream</tt:Name><tt:VideoEncoderConfiguration token="VideoEncoderToken000"><tt:Encoding>H264</tt:Encoding><tt:Resolution><tt:Width>2304</tt:Width><tt:Height>1296</tt:Height></tt:Resolution></tt:VideoEncoderConfiguration><tt:PTZConfiguration token="PtzConfigToken0"><tt:Name>PTZ</tt:Name></tt:PTZConfiguration></trt:Profiles><trt:Profiles token="MediaProfile00001"><tt:Name>Sub</tt:Name></trt:Profiles></trt:GetProfilesResponse>"#;
         let profiles = parse_profiles(p);

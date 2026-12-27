@@ -665,7 +665,7 @@ function accessPanel(inGuide) {
   const props = h("dl", { class: "props" },
     h("dt", { text: "Écoute (HTTPS seul)" }), h("dd", { text: a.listen.join(", ") }),
     h("dt", { text: "Certificat du serveur" }), h("dd", { text: a.tls_mode === "auto" ? "auto-signé, épinglé par les clients et par le proxy" : "fourni par fichiers" }),
-    h("dt", { text: "Cette page" }), h("dd", { text: a.via_proxy ? `vue à travers un proxy de confiance (ton adresse : ${a.client_ip}${a.client_local ? ", réseau de la maison" : ", Internet"})` : `vue directement, depuis ${a.client_ip}${a.client_local ? " (réseau de la maison)" : " (Internet)"}` }));
+    h("dt", { text: "Cette page" }), h("dd", { text: a.via_proxy && !a.client_ip ? "vue à travers un proxy de confiance qui ne donne pas ton adresse : traitée comme Internet" : a.via_proxy ? `vue à travers un proxy de confiance (ton adresse : ${a.client_ip}${a.client_local ? ", réseau de la maison" : ", Internet"})` : `vue directement, depuis ${a.client_ip}${a.client_local ? " (réseau de la maison)" : " (Internet)"}` }));
   // Adresses privées traitées comme Internet : la box qui réécrit les adresses, un proxy non déclaré.
   const outside = (a.outside || []).length
     ? h("div", { class: "banner warn" }, h("span", { class: "grow" },
@@ -968,7 +968,7 @@ function viewLog() {
         h("td", { class: "when", text: fmtWhen(r.at) }),
         h("td", { class: "ev", text: LABELS[r.event] || r.event }),
         h("td", { text: r.user }),
-        h("td", { class: "mono", text: r.via ? `${r.ip} via ${r.via}` : r.ip }),
+        h("td", { class: "mono", text: r.via ? `${r.ip || "inconnue"} via ${r.via}` : r.ip }),
         h("td", { class: "client", text: r.client }),
         h("td", { class: "detail muted", text: r.detail }))) : [h("tr", {}, h("td", { class: "empty", colspan: 6, text: "Rien à afficher." }))]));
     } catch (e) { lost(e); }

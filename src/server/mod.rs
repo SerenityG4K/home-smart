@@ -6,7 +6,7 @@
 //! - Comptes, sessions, essais en série (`auth`) ; journal des connexions (`connlog`).
 //!
 //! Derrière nginx ou Apache, l'adresse réelle du client vient de `X-Forwarded-For`, crue
-//! seulement depuis les proxys déclarés (`trusted_proxies`).
+//! seulement depuis les proxys déclarés (`trusted_proxies`). S'ils ne la donnent pas : Internet.
 
 pub mod auth;
 pub mod connlog;
@@ -379,6 +379,9 @@ impl Server {
                 ),
                 lan::Outside::UndeclaredProxy => format!(
                     "Connexions relayées par {ip}, un proxy absent des proxys de confiance, traitées comme venant d'Internet (le vrai client est inconnu) : double authentification exigée, admin/admin refusé. Si c'est ton proxy, déclare-le sur la page Réseau"
+                ),
+                lan::Outside::SilentProxy => format!(
+                    "Connexions relayées par {ip}, un proxy de confiance qui ne donne pas lisiblement l'adresse de son client, traitées comme venant d'Internet : double authentification exigée, admin/admin refusé. Règle-le pour qu'il envoie X-Forwarded-For (modèles dans docs/SERVER.md)"
                 ),
             };
             self.hub.log(Level::Warning, Source::Security, "", msg);

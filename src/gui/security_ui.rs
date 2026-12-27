@@ -538,7 +538,7 @@ impl App {
                                         ui.label(RichText::new(&r.user).color(theme::text()));
                                     }
                                     let via = if r.via.is_empty() { String::new() } else { format!(" via {}", r.via) };
-                                    ui.label(RichText::new(format!("{}{via}", r.ip)).monospace().size(12.5).color(theme::muted()));
+                                    ui.label(RichText::new(format!("{}{via}", if r.ip.is_empty() { "inconnue" } else { &r.ip })).monospace().size(12.5).color(theme::muted()));
                                     if !r.client.is_empty() {
                                         ui.label(RichText::new(&r.client).size(12.5).color(theme::muted()));
                                     }

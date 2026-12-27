@@ -120,7 +120,8 @@ impl ConnEvent {
 pub struct ConnRecord {
     pub at: DateTime<Local>,
     pub event: ConnEvent,
-    /// Adresse réelle du client (celle donnée par le proxy de confiance s'il y en a un).
+    /// Adresse réelle du client (celle donnée par le proxy de confiance s'il y en a un), vide si son
+    /// proxy ne la donne pas.
     pub ip: String,
     #[serde(default)]
     pub user: String,
@@ -138,7 +139,8 @@ pub struct ConnRecord {
 
 impl ConnRecord {
     pub fn new(event: ConnEvent, ip: IpAddr) -> ConnRecord {
-        ConnRecord { at: Local::now(), event, ip: ip.to_string(), user: String::new(), client: String::new(), via: String::new(), session: String::new(), detail: String::new() }
+        let ip = if ip.is_unspecified() { String::new() } else { ip.to_string() };
+        ConnRecord { at: Local::now(), event, ip, user: String::new(), client: String::new(), via: String::new(), session: String::new(), detail: String::new() }
     }
 
     pub fn user(mut self, u: &str) -> Self {

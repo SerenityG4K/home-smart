@@ -370,7 +370,7 @@ impl TapoCam {
         }
         let r = self.call("getClockStatus", json!({ "system": { "name": "clock_status" } }))?;
         let cam = r.pointer("/system/clock_status/seconds_from_1970").and_then(Value::as_i64).ok_or_else(|| anyhow!("heure de la caméra absente"))?;
-        let o = chrono::Utc::now().timestamp() - cam;
+        let o = chrono::Utc::now().timestamp().saturating_sub(cam);
         self.clock_offset = Some(o);
         Ok(o)
     }

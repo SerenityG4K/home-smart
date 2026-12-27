@@ -96,7 +96,8 @@ impl Hub {
 
     /// Entrées du journal sur les problèmes (début et fin) des `days` derniers jours, la plus récente d'abord.
     pub fn recent_problems(&self, limit: usize, days: i64) -> Vec<super::Alert> {
-        let since = Local::now() - chrono::Duration::days(days);
+        // Nombre venu d'un client : hors du calendrier, le calcul arrêterait le serveur.
+        let since = Local::now() - chrono::Duration::days(days.clamp(0, 3660));
         self.journal_query(limit, |e| e.at >= since && problems::parse_key(&e.key).is_some())
     }
 
@@ -615,6 +616,30 @@ mod tests {
         let p = problem(&hub, ProblemKind::UnexpectedOff, OFFICE).unwrap();
         assert_eq!(p.level, Level::Info);
         assert!(p.detail.contains("minuterie de la prise, réglée hors de HomeSmart"), "{}", p.detail);
+        hub.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Nombres absurdes d'un client ou d'un appareil : hors du calendrier, le calcul d'une date
+    /// arrêterait le serveur.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn absurd_numbers_never_stop_the_server() {
+        let (hub, dir) = hub("absurd");
+        hub.raise(ProblemKind::Offline, "bf00000000000none01", Level::Warning, "essai".into());
+        for days in [i64::MIN, -1, 0, 7, 3660, i64::MAX] {
+            let n = hub.recent_problems(10, days).len();
+            assert_eq!(n, (days >= 7) as usize, "{days}");
+        }
+        hub.start(false);
+        let office = plug(&hub, OFFICE, "Multiprise - Bureau", office_dps(), 2911, Default::default()).await;
+        let mut m = Map::new();
+        m.insert("9".into(), json!(u64::MAX));
+        office.set(m);
+        until(&hub, 8, |h| h.view(OFFICE).is_some_and(|v| v.countdown_left.is_some())).await;
+        let dev = hub.handle(OFFICE).unwrap();
+        hub.note_lost(&dev, "essai");
+        hub.note_connected(&dev);
+        assert!(hub.view(OFFICE).unwrap().countdown_left.unwrap() <= super::super::COUNTDOWN_MOST);
         hub.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }

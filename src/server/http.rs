@@ -1,6 +1,6 @@
 //! HTTPS : acceptation des connexions (TLS seul), routes, en-têtes de sécurité, page web.
 
-use super::auth::{Granted, Origin};
+use super::auth::{Granted, Origin, UNKNOWN};
 use super::connlog::{ConnEvent, ConnFilter, ConnRecord};
 use super::Server;
 use axum::body::Body;
@@ -232,7 +232,7 @@ async fn security_headers(State(server): State<Arc<Server>>, req: Request<Body>,
     let path = req.uri().path().to_string();
     if req.method() != Method::GET && req.method() != Method::HEAD && path.starts_with("/api/") {
         let has_csrf = req.headers().get(CSRF_HEADER).is_some();
-        let origin_ok = req.headers().get(header::ORIGIN).and_then(|o| o.to_str().ok()).is_none_or(|o| same_origin(&server, req.headers(), o));
+        let origin_ok = origin_header(req.headers()).is_none_or(|o| same_origin(&server, req.headers(), o));
         if !has_csrf || !origin_ok {
             return (StatusCode::FORBIDDEN, Json(json!({ "error": "requête refusée (protection contre les sites étrangers)" }))).into_response();
         }
@@ -270,6 +270,11 @@ async fn security_headers(State(server): State<Arc<Server>>, req: Request<Body>,
     res
 }
 
+/// En-tête `Origin` ; illisible, il est là quand même, et n'est pas le nôtre.
+fn origin_header(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::ORIGIN).map(|o| o.to_str().unwrap_or("illisible"))
+}
+
 /// Origine demandée par le navigateur = la nôtre (adresse demandée, ou adresse publique réglée).
 fn same_origin(server: &Server, headers: &HeaderMap, origin: &str) -> bool {
     let origin = origin.trim_end_matches('/');
@@ -280,23 +285,49 @@ fn same_origin(server: &Server, headers: &HeaderMap, origin: &str) -> bool {
 
 /// Adresse réelle du client : celle de la connexion, ou celle donnée par un proxy de confiance
 /// (`X-Forwarded-For`, lu de droite à gauche en sautant les proxys de confiance).
+///
+/// Un proxy de confiance qui ne dit pas qui est son client donne `UNKNOWN`, jamais sa propre
+/// adresse : elle est de la maison, et Internet y entrerait avec elle. La lecture s'arrête au premier
+/// élément illisible : ce qui est plus à gauche a pu être écrit par le client lui-même.
 pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr]) -> (IpAddr, Option<IpAddr>) {
     let peer = canonical(peer);
-    if !trusted.iter().any(|t| canonical(*t) == peer) {
+    let is_proxy = |ip: IpAddr| trusted.iter().any(|t| canonical(*t) == ip);
+    if !is_proxy(peer) {
         return (peer, None);
     }
-    let forwarded: Vec<IpAddr> = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-        .map(canonical)
-        .collect();
-    match forwarded.iter().rev().find(|ip| !trusted.iter().any(|t| canonical(*t) == **ip)) {
-        Some(ip) => (*ip, Some(peer)),
-        None => (peer, None),
+    let unknown = (UNKNOWN, Some(peer));
+    // En octets : un seul caractère non ASCII rendrait tout l'en-tête illisible en texte.
+    let hops: Vec<&[u8]> = headers.get_all("x-forwarded-for").iter().flat_map(|v| v.as_bytes().split(|b| *b == b',')).collect();
+    if hops.is_empty() && relayed(headers) {
+        return unknown;
     }
+    let mut last = peer;
+    for hop in hops.into_iter().rev() {
+        match forwarded_ip(hop) {
+            None => return unknown,
+            Some(ip) if is_proxy(ip) => last = ip,
+            Some(ip) => return (ip, Some(peer)),
+        }
+    }
+    // Rien que des proxys : la demande vient de la machine du dernier. Celle-ci (127.0.0.1) parle pour
+    // elle-même ; un proxy sur une autre machine aurait dû nommer son client.
+    if last.is_loopback() {
+        (peer, None)
+    } else {
+        unknown
+    }
+}
+
+/// Un élément de `X-Forwarded-For` : une adresse, avec ou sans port (`203.0.113.7:4455`,
+/// `[2001:db8::7]:4455`), comme l'écrivent certains proxys.
+fn forwarded_ip(hop: &[u8]) -> Option<IpAddr> {
+    let s = std::str::from_utf8(hop).ok()?.trim();
+    let ip = s
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| s.parse::<SocketAddr>().ok().map(|a| a.ip()))
+        .or_else(|| s.strip_prefix('[')?.strip_suffix(']')?.parse::<std::net::Ipv6Addr>().ok().map(IpAddr::V6))?;
+    Some(canonical(ip)).filter(|ip| !ip.is_unspecified())
 }
 
 fn canonical(ip: IpAddr) -> IpAddr {
@@ -318,10 +349,11 @@ pub fn origin_of(server: &Server, peer: SocketAddr, headers: &HeaderMap, client:
     // Des en-têtes de proxy depuis une machine qui n'est pas un proxy de confiance : le vrai
     // client est inconnu.
     let peer_trusted = trusted.iter().any(|t| canonical(*t) == canonical(peer.ip()));
-    let home = match super::lan::classify(ip, !peer_trusted && relayed(headers)) {
+    let verdict = if ip == UNKNOWN { Err(super::lan::Outside::SilentProxy) } else { super::lan::classify(ip, !peer_trusted && relayed(headers)) };
+    let home = match verdict {
         Ok(home) => home,
         Err(why) => {
-            server.note_outside(ip, why);
+            server.note_outside(if ip == UNKNOWN { canonical(peer.ip()) } else { ip }, why);
             false
         }
     };
@@ -338,7 +370,7 @@ fn user_agent(headers: &HeaderMap) -> String {
 /// envoie pas).
 async fn ws_upgrade(State(server): State<Arc<Server>>, Extension(Peer(peer)): Extension<Peer>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
     let from = origin_of(&server, peer, &headers, "");
-    if let Some(o) = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()) {
+    if let Some(o) = origin_header(&headers) {
         if !same_origin(&server, &headers, o) {
             server.conns.record(ConnRecord::new(ConnEvent::OriginRefused, from.ip).via(from.via).detail(format!("origine {o}")));
             return (StatusCode::FORBIDDEN, "origine refusée").into_response();
@@ -595,7 +627,7 @@ async fn web_access(State(server): State<Arc<Server>>, Extension(Peer(peer)): Ex
         "fingerprint": server.certs.fingerprint(),
         "loopback_only": loopback_only,
         "via_proxy": from.via.is_some(),
-        "client_ip": from.ip.to_string(),
+        "client_ip": from.known().then(|| from.ip.to_string()),
         "client_local": from.home,
         // Adresses privées traitées comme Internet (la box, un proxy non déclaré).
         "outside": server.outside_notes().iter().map(|n| json!({ "ip": n.ip.to_string(), "reason": n.why.describe(), "last": n.last })).collect::<Vec<_>>(),
@@ -871,6 +903,63 @@ mod tests {
         // Chaîne de proxys de confiance : on les saute.
         h.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.8, 127.0.0.1"));
         assert_eq!(client_ip("127.0.0.1".parse().unwrap(), &h, &trusted).0, "203.0.113.8".parse::<IpAddr>().unwrap());
+    }
+
+    /// Un proxy de confiance dont on ne sait pas lire le client : jamais pris pour la maison.
+    #[test]
+    fn an_unreadable_client_is_never_home() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let trusted = [ip("127.0.0.1"), ip("::1"), ip("192.168.1.2")];
+        let of = |peer: &str, lines: &[(&'static str, &[u8])]| {
+            let mut h = HeaderMap::new();
+            for (name, value) in lines {
+                h.append(*name, HeaderValue::from_bytes(value).unwrap());
+            }
+            client_ip(ip(peer), &h, &trusted)
+        };
+        const XFF: &str = "x-forwarded-for";
+        // L'adresse ajoutée par le proxy est lue, quoi que le client ait écrit avant elle.
+        for (line, want) in [
+            (&b"\xff, 203.0.113.7"[..], "203.0.113.7"),
+            (b"203.0.113.7:4455", "203.0.113.7"),
+            (b"192.168.1.50, 203.0.113.7:4455", "203.0.113.7"),
+            (b"192.168.1.50,\t203.0.113.7 ", "203.0.113.7"),
+            (b"192.168.1.50, [2001:db8::7]:4455", "2001:db8::7"),
+            (b"192.168.1.50, [2001:db8::7]", "2001:db8::7"),
+            (b"192.168.1.50, ::ffff:203.0.113.7", "203.0.113.7"),
+            (b"n'importe quoi, 203.0.113.7, 192.168.1.2", "203.0.113.7"),
+            (b"203.0.113.7, 192.168.1.50", "192.168.1.50"),
+        ] {
+            assert_eq!(of("127.0.0.1", &[(XFF, line)]), (ip(want), Some(ip("127.0.0.1"))), "{}", String::from_utf8_lossy(line));
+        }
+        // Illisible à l'endroit qu'écrit le proxy : inconnu, sans croire ce qui est plus à gauche.
+        for line in [&b""[..], b" ", b",", b"unknown", b"192.168.1.50, unknown", b"192.168.1.50, \xff", b"192.168.1.50,", b"192.168.1.50, 203.0.113", b"127.0.0.1, 203.0.113.7:99999", b"0.0.0.0", b"192.168.1.50, _cache, 127.0.0.1", b"[192.168.1.50"] {
+            assert_eq!(of("127.0.0.1", &[(XFF, line)]), (UNKNOWN, Some(ip("127.0.0.1"))), "{}", String::from_utf8_lossy(line));
+        }
+        // En-tête répété : le dernier est celui du proxy.
+        assert_eq!(of("127.0.0.1", &[(XFF, b"192.168.1.50"), (XFF, b"203.0.113.7")]).0, ip("203.0.113.7"));
+        assert_eq!(of("127.0.0.1", &[(XFF, b"192.168.1.50"), (XFF, b"\xff")]).0, UNKNOWN);
+        // D'autres en-têtes de proxy, mais pas celui qui nomme le client.
+        assert_eq!(of("127.0.0.1", &[("forwarded", b"for=203.0.113.7")]).0, UNKNOWN);
+        assert_eq!(of("127.0.0.1", &[("x-real-ip", b"192.168.1.50")]).0, UNKNOWN);
+        // Un proxy sur une autre machine qui ne dit rien, ou au bout de la chaîne.
+        assert_eq!(of("192.168.1.2", &[]), (UNKNOWN, Some(ip("192.168.1.2"))));
+        assert_eq!(of("127.0.0.1", &[(XFF, b"192.168.1.2")]).0, UNKNOWN);
+        assert_eq!(of("192.168.1.2", &[(XFF, b"203.0.113.7")]), (ip("203.0.113.7"), Some(ip("192.168.1.2"))));
+        // Cette machine, par son propre proxy ou sans lui : elle-même.
+        assert_eq!(of("127.0.0.1", &[(XFF, b"127.0.0.1")]), (ip("127.0.0.1"), None));
+        assert_eq!(of("::1", &[]), (ip("::1"), None));
+        assert_eq!(super::super::lan::classify(UNKNOWN, false), Ok(false), "inconnu : jamais la maison");
+    }
+
+    #[test]
+    fn an_unreadable_origin_is_not_ours() {
+        let mut h = HeaderMap::new();
+        assert_eq!(origin_header(&h), None);
+        h.insert(header::ORIGIN, HeaderValue::from_static("https://maison.example"));
+        assert_eq!(origin_header(&h), Some("https://maison.example"));
+        h.insert(header::ORIGIN, HeaderValue::from_bytes(b"https://pirate.example\xff").unwrap());
+        assert_eq!(origin_header(&h), Some("illisible"));
     }
 
     #[test]

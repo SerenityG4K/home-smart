@@ -11,7 +11,8 @@
 //! Sont donc traitées comme venant d'Internet : la passerelle par défaut de la machine (la box, la
 //! passerelle de Docker : jamais un client de la maison), et toute connexion qui porte des en-têtes
 //! de proxy (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`) sans venir d'un proxy de confiance (son
-//! vrai client est inconnu).
+//! vrai client est inconnu), ou qui vient d'un proxy de confiance sans que son `X-Forwarded-For` dise
+//! lisiblement qui est le client (`http::client_ip`).
 //!
 //! Reste un cas indétectable : un tunnel sur la machine elle-même qui relaie sans aucun en-tête
 //! (connexions venues de 127.0.0.1). La documentation le signale.
@@ -27,6 +28,8 @@ pub enum Outside {
     Gateway,
     /// Un proxy qui n'est pas dans les proxys de confiance.
     UndeclaredProxy,
+    /// Un proxy de confiance qui ne nomme pas son client.
+    SilentProxy,
 }
 
 impl Outside {
@@ -34,6 +37,7 @@ impl Outside {
         match self {
             Outside::Gateway => "la passerelle de ce réseau (box qui réécrit les adresses venues d'Internet, ou Docker)",
             Outside::UndeclaredProxy => "un proxy non déclaré (son vrai client est inconnu)",
+            Outside::SilentProxy => "un proxy de confiance qui ne donne pas l'adresse de son client (X-Forwarded-For absent ou illisible)",
         }
     }
 }

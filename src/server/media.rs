@@ -160,7 +160,7 @@ impl Conn {
     /// « admin · 192.168.1.20 · HomeSmart (Bureau) » : l'auteur des actions dans le journal.
     pub fn actor(&self) -> String {
         let g = self.granted.lock().unwrap();
-        let mut s = format!("{} · {}", g.user, self.origin.ip);
+        let mut s = format!("{} · {}", g.user, self.origin.place());
         if !self.origin.client.is_empty() {
             s.push_str(" · ");
             s.push_str(&self.origin.client);

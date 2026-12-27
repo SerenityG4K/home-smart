@@ -70,6 +70,15 @@ pub fn read_clock(c: &Clock) -> Option<f64> {
     Some(f64::from_bits(c.load(Ordering::Relaxed))).filter(|v| v.is_finite())
 }
 
+/// `origin` avancée de ce que dit l'horloge d'une relecture. Ses temps viennent de la caméra : au-delà
+/// d'une semaine, ils n'ont pas de sens (et sortiraient du calendrier).
+pub fn at_clock<Z: TimeZone>(origin: DateTime<Z>, secs: f64) -> Option<DateTime<Z>> {
+    if secs.is_nan() || secs.abs() > 7.0 * 86_400.0 {
+        return None;
+    }
+    origin.checked_add_signed(ChronoDuration::milliseconds((secs * 1000.0) as i64))
+}
+
 /// Disponibilité des enregistrements pour une heure (vue par la frise de l'interface).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HourFootage {
@@ -247,6 +256,13 @@ fn parse_npt(sdp: &str) -> Option<f64> {
     dur.parse().ok()
 }
 
+/// Secondes de vidéo annoncées pour une période : jamais négatives, ni bien plus longues qu'elle (des
+/// dates en sont déduites).
+fn announced_seconds(sdp: &str, start: DateTime<Utc>, end: DateTime<Utc>) -> f64 {
+    let most = (end - start).num_seconds().max(0) as f64 + 60.0;
+    parse_npt(sdp).filter(|s| !s.is_nan()).unwrap_or(0.0).clamp(0.0, most)
+}
+
 /// Une réponse RTSP tient en quelques Ko : au-delà, ce n'en est pas une.
 const RTSP_MOST: usize = 256 << 10;
 
@@ -308,7 +324,7 @@ pub async fn footage_seconds(cfg: &CameraConfig, start: DateTime<Utc>, end: Date
             (status, body)
         };
         match status {
-            200 => Ok(Some(parse_npt(&body).unwrap_or(0.0))),
+            200 => Ok(Some(announced_seconds(&body, start, end))),
             404 | 453 => Ok(None),
             401 | 403 => bail!("identifiants refusés par la caméra (RTSP {status})"),
             other => bail!("réponse RTSP inattendue ({other})"),
@@ -766,7 +782,7 @@ struct Pace {
 impl Pace {
     fn wait(&mut self, t: f64, cancel: &AtomicBool) {
         let now = Instant::now();
-        let due = self.base.map(|(at, t0)| at + Duration::from_secs_f64((t - t0).max(0.0)));
+        let due = self.base.and_then(|(at, t0)| at.checked_add(Duration::try_from_secs_f64((t - t0).max(0.0)).ok()?));
         // Premier passage, trou, ou lecture en retard : on repart d'ici.
         match due.filter(|d| (0.0..1.5).contains(&(t - self.last)) && *d + Duration::from_millis(500) > now) {
             Some(due) => {
@@ -842,7 +858,7 @@ pub fn decode_blocking(
         let Some(input) = Input::files(&list, from, end, true) else { break };
         play(input, Some(secs(first.start - zero)))?;
         // L'enregistrement a pu avancer pendant la lecture : on reprend là où elle s'est arrêtée.
-        let seen = opts.clock.as_ref().and_then(read_clock).map(|s| zero + ChronoDuration::milliseconds((s * 1000.0) as i64 + 40));
+        let seen = opts.clock.as_ref().and_then(read_clock).and_then(|s| at_clock(zero, s)).map(|t| t + ChronoDuration::milliseconds(40));
         at = last.max(seen.unwrap_or(last));
     }
     if origin.is_none() {
@@ -1423,6 +1439,23 @@ mod tests {
         assert_eq!(parse_npt("a=range:npt=0-0.000000\r\n"), Some(0.0));
         assert_eq!(parse_npt("a=range:npt=now-\r\n"), None);
         assert_eq!(parse_npt("pas de range"), None);
+        // Durée absurde d'une caméra : ramenée à la période demandée.
+        let (a, b) = (Utc.with_ymd_and_hms(2026, 12, 20, 10, 0, 0).unwrap(), Utc.with_ymd_and_hms(2026, 12, 20, 10, 5, 0).unwrap());
+        for (said, want) in [("12.5", 12.5), ("300", 300.0), ("1e300", 360.0), ("inf", 360.0), ("NaN", 0.0), ("", 0.0)] {
+            assert_eq!(announced_seconds(&format!("a=range:npt=0-{said}\r\n"), a, b), want, "{said}");
+        }
+        assert_eq!(announced_seconds("a=range:npt=0-5\r\n", b, a), 5.0);
+        // Horloge de relecture absurde : pas de position, plutôt qu'un arrêt.
+        assert_eq!(at_clock(a, 300.0), Some(b));
+        assert_eq!(at_clock(a, -1.5), Some(a - ChronoDuration::milliseconds(1500)));
+        for secs in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e18] {
+            assert_eq!(at_clock(a, secs), None, "{secs}");
+        }
+        let cancel = AtomicBool::new(false);
+        let mut pace = Pace::default();
+        for t in [0.0, 1e300, f64::INFINITY, f64::NAN, -1e300, 0.0] {
+            pace.wait(t, &cancel);
+        }
     }
 
     #[test]

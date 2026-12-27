@@ -452,7 +452,8 @@ server {
         proxy_set_header Connection $connection_upgrade;
         # $http_host keeps the port (the web page is refused if it does not match its origin).
         proxy_set_header Host $http_host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # Only the address nginx sees: what the client wrote itself is dropped.
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto https;
         proxy_read_timeout 1h;
         proxy_buffering off;
@@ -570,7 +571,10 @@ keeps its own (admin / admin until changed).
   house), and any connection carrying proxy headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`)
   without coming from a trusted proxy (its real client is unknown). The **Réseau** page and the log
   show such addresses. Behind a proxy, declare it in `trusted_proxies` (it must send
-  `X-Forwarded-For`, as nginx, Apache, Caddy, Traefik and cloudflared do). One case cannot be seen:
+  `X-Forwarded-For`, as nginx, Apache, Caddy, Traefik and cloudflared do). A trusted proxy that does
+  not say legibly who its client is (header missing, empty or unreadable; only `Forwarded` or
+  `X-Real-IP`) is treated as the Internet too, with an *unknown* address (`ip=-` in the connection
+  log), and so is a direct connection from a trusted proxy on another machine. One case cannot be seen:
   a tunnel running on the server itself that relays connections without any header (ngrok or frp
   in TCP mode, `ssh -R`): everything then comes from 127.0.0.1, which is home. Do not use one, or
   keep two-factor authentication on (it is asked at every sign-in anyway).
@@ -589,7 +593,9 @@ keeps its own (admin / admin until changed).
 - **Web page**: cookie `__Host-` prefixed, `Secure; HttpOnly; SameSite=Strict`, custom header required on every change
   (CSRF), strict Content-Security-Policy (no inline or external script), `X-Frame-Options: DENY`,
   HSTS. The real-time channel refuses pages from other sites (`Origin`).
-- **Reverse proxy**: `X-Forwarded-For` believed only from `trusted_proxies`.
+- **Reverse proxy**: `X-Forwarded-For` believed only from `trusted_proxies`, read from right to left
+  (the last address is the one the proxy wrote, with or without a port). Reading stops at the first
+  unreadable element: what stands further left may come from the client itself.
 - **Secrets never leave the server**: Tuya local keys, camera and vacuum passwords, pairing secrets
   and the TP-Link password hashes are masked in everything sent to a client, and the client sends the
   mask back to mean "unchanged". The Smart Life import runs on the server. A saved camera password is

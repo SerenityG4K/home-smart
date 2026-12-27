@@ -122,7 +122,7 @@ fn signed(c: &CameraConfig, method: &str, path: &str, body: Option<Vec<u8>>) -> 
     let body = body.unwrap_or_default();
     for attempt in 0..2 {
         let offset = clock_offsets().lock().unwrap().get(&c.host).copied().unwrap_or(0);
-        let time = chrono::Utc::now().timestamp() + offset;
+        let time = chrono::Utc::now().timestamp().saturating_add(offset);
         let nonce = proto::new_nonce();
         let sig = proto::signature(&secret, method, path, time, &nonce, &body);
         let headers = [(proto::H_CLIENT, l.client_id.clone()), (proto::H_TIME, time.to_string()), (proto::H_NONCE, nonce), (proto::H_SIG, sig)];
@@ -136,7 +136,7 @@ fn signed(c: &CameraConfig, method: &str, path: &str, body: Option<Vec<u8>>) -> 
         let cam_time = r.headers().get(proto::H_TIME).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
         match (r.status().as_u16(), cam_time) {
             (401, Some(t)) if attempt == 0 => {
-                clock_offsets().lock().unwrap().insert(c.host.clone(), t - chrono::Utc::now().timestamp());
+                clock_offsets().lock().unwrap().insert(c.host.clone(), t.saturating_sub(chrono::Utc::now().timestamp()));
                 continue;
             }
             _ => return Ok(r),

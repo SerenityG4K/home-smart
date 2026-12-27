@@ -184,7 +184,9 @@ fn parse_name(day: &str, name: &str) -> Option<(DateTime<FixedOffset>, Option<i6
         None => {
             let (stamp, secs) = name.strip_suffix("s.mp4")?.split_once('_')?;
             let (s, frac) = secs.split_once('.')?;
-            (stamp, Some(s.parse::<i64>().ok()?.checked_mul(1000)?.checked_add(frac.parse().ok()?)?))
+            // Un fichier dure quelques minutes : au-delà d'un jour, le nom n'est pas de nous.
+            let ms = s.parse::<i64>().ok()?.checked_mul(1000)?.checked_add(frac.parse().ok()?)?;
+            (stamp, Some(Some(ms).filter(|ms| (0..=86_400_000).contains(ms))?))
         }
     };
     let start = DateTime::parse_from_str(&format!("{day} {stamp}"), &format!("%Y-%m-%d {STAMP}")).ok()?;
@@ -637,7 +639,7 @@ mod tests {
         // La même heure, revenue une seconde fois au passage à l'heure d'hiver, est un autre instant.
         let again = parse_name("2026-10-25", "02-30-05.120+0100_300.040s.mp4").unwrap().0;
         assert_eq!((again - at).num_hours(), 1);
-        for bad in ["vacances.mp4", "02-30-05.120+0200.mp4", "2-30-05.120+0200_300.040s.mp4", "02-30-05.120+0200_300.04s.mp4", "02-30-05.120+0200_300.040s.mp4.bak", "02-30-05.120+0200_-1.040s.mp4"] {
+        for bad in ["vacances.mp4", "02-30-05.120+0200.mp4", "2-30-05.120+0200_300.040s.mp4", "02-30-05.120+0200_300.04s.mp4", "02-30-05.120+0200_300.040s.mp4.bak", "02-30-05.120+0200_-1.040s.mp4", "02-30-05.120+0200_9000000000000.000s.mp4"] {
             assert_eq!(parse_name("2026-10-25", bad), None, "{bad}");
         }
         assert_eq!(parse_name("Vacances", &name), None);

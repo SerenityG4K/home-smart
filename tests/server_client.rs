@@ -153,6 +153,19 @@ async fn thin_client_drives_the_server() {
     let bytes = std::fs::read(&shot).unwrap();
     assert!(bytes.starts_with(b"\x89PNG"), "capture téléchargée : {}", shot.display());
 
+    // Derrière le proxy de cette machine, un client d'Internet reste d'Internet, quoi qu'il écrive
+    // dans X-Forwarded-For : admin/admin refusé. Ici, sans proxy, il est encore accepté.
+    let pin = remote.profile().pin_for(&format!("https://127.0.0.1:{port}"));
+    for (value, want) in [(&b"\xff, 203.0.113.7"[..], "203.0.113.7"), (b"192.168.1.50, 203.0.113.8:4455", "203.0.113.8"), (b"192.168.1.50, \xff", ""), (b"", "")] {
+        let (status, said) = web_login(port, pin.clone(), Some(value)).await;
+        assert!((400..500).contains(&status) && !said.to_lowercase().contains("set-cookie"), "{} : {said}", String::from_utf8_lossy(value));
+        let seen = server.conns.query(&Default::default()).into_iter().find(|r| r.event == homesmart::server::connlog::ConnEvent::DefaultRefused).expect("refus noté");
+        assert_eq!((seen.ip.as_str(), seen.via.as_str()), (want, "127.0.0.1"), "{}", String::from_utf8_lossy(value));
+    }
+    assert!(server.outside_notes().iter().any(|n| n.why == homesmart::server::lan::Outside::SilentProxy), "proxy qui ne nomme pas son client signalé");
+    let (status, said) = web_login(port, pin, None).await;
+    assert_eq!(status, 200, "à la maison : {said}");
+
     // Changement des identifiants : plus d'avertissement ; l'ancien mot de passe est refusé.
     let e = remote.change_credentials("admin", "admin", "court").await.unwrap_err();
     assert!(format!("{e:#}").contains("10 caractères"));
@@ -212,6 +225,31 @@ fn tokio_tungstenite_request(port: u16) -> tokio_tungstenite::tungstenite::http:
 
 /// Ouvre le canal avec une requête choisie (en-têtes), certificat épinglé.
 async fn connect_with(req: tokio_tungstenite::tungstenite::http::Request<()>, pin: Option<String>) -> Result<(), String> {
+    tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(tokio_tungstenite::Connector::Rustls(pinned(pin)))).await.map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Connexion admin/admin à la page web, écrite octet par octet comme par un proxy : aucune
+/// bibliothèque ne refuse d'envoyer l'en-tête. Rend le code HTTP et la réponse.
+async fn web_login(port: u16, pin: Option<String>, forwarded_for: Option<&[u8]>) -> (u16, String) {
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut s = tokio_rustls::TlsConnector::from(pinned(pin)).connect(name, tcp).await.unwrap();
+    let body = r#"{"user":"admin","password":"admin"}"#;
+    let mut req = format!("POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nX-HomeSmart: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n", body.len()).into_bytes();
+    if let Some(v) = forwarded_for {
+        req.extend([b"X-Forwarded-For: ", v, b"\r\n"].concat());
+    }
+    req.extend(b"\r\n");
+    req.extend(body.as_bytes());
+    s.write_all(&req).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut answer)).await.expect("réponse");
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    (answer.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0), answer)
+}
+
+/// TLS qui n'accepte que le certificat épinglé.
+fn pinned(pin: Option<String>) -> Arc<rustls::ClientConfig> {
     #[derive(Debug)]
     struct Pin(String, Arc<rustls::crypto::CryptoProvider>);
     impl rustls::client::danger::ServerCertVerifier for Pin {
@@ -239,5 +277,5 @@ async fn connect_with(req: tokio_tungstenite::tungstenite::http::Request<()>, pi
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Pin(pin.unwrap_or_default(), provider)))
         .with_no_client_auth();
-    tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(tokio_tungstenite::Connector::Rustls(Arc::new(cfg)))).await.map(|_| ()).map_err(|e| e.to_string())
+    Arc::new(cfg)
 }

@@ -139,10 +139,14 @@ struct Store {
     sessions: Vec<Session>,
 }
 
+/// Client inconnu : son proxy ne le nomme pas (`http::client_ip`). Ce n'est pas une adresse de la
+/// maison, et ses essais ratés ne bloquent personne d'autre.
+pub const UNKNOWN: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+
 /// D'où vient une demande.
 #[derive(Clone, Debug)]
 pub struct Origin {
-    /// Adresse réelle du client.
+    /// Adresse réelle du client (`UNKNOWN` si son proxy ne la donne pas).
     pub ip: IpAddr,
     /// Proxy de confiance par lequel il est passé.
     pub via: Option<IpAddr>,
@@ -156,6 +160,19 @@ pub struct Origin {
 impl Origin {
     pub fn local(client: &str) -> Origin {
         Origin { ip: IpAddr::from([127, 0, 0, 1]), via: None, client: client.to_string(), home: true }
+    }
+
+    pub fn known(&self) -> bool {
+        self.ip != UNKNOWN
+    }
+
+    /// L'adresse, pour une phrase.
+    pub fn place(&self) -> String {
+        if self.known() {
+            self.ip.to_string()
+        } else {
+            "une adresse inconnue".into()
+        }
     }
 
     fn record(&self, ev: ConnEvent) -> ConnRecord {
@@ -443,7 +460,7 @@ impl Auth {
             self.log.record(rec(ConnEvent::LoginFailed).detail("identifiant ou mot de passe incorrect"));
             if newly_blocked {
                 self.log.record(rec(ConnEvent::Blocked).detail("20 échecs dans l'heure : adresse bloquée 1 h"));
-                (self.alert)(crate::journal::Level::Critical, format!("Connexions refusées en série depuis {} : adresse bloquée 1 h", from.ip));
+                (self.alert)(crate::journal::Level::Critical, format!("Connexions refusées en série depuis {} : adresse bloquée 1 h", from.place()));
             }
             return Err(Denied::new(wrong));
         };
@@ -451,12 +468,12 @@ impl Auth {
         // (le journal, lui, dit la vérité).
         if account.default_credentials && !from.home {
             self.log.record(rec(ConnEvent::DefaultRefused).detail("identifiants par défaut depuis Internet"));
-            (self.alert)(crate::journal::Level::Warning, format!("Connexion avec admin/admin refusée depuis Internet ({}) : change les identifiants par défaut", from.ip));
+            (self.alert)(crate::journal::Level::Warning, format!("Connexion avec admin/admin refusée depuis Internet ({}) : change les identifiants par défaut", from.place()));
             return Err(Denied::new(REFUSED_OUTSIDE));
         }
         if account.mfa.is_none() && !from.home {
             self.log.record(rec(ConnEvent::MfaRequired).detail("compte sans double authentification, depuis Internet"));
-            (self.alert)(crate::journal::Level::Warning, format!("Connexion de « {} » refusée depuis Internet ({}) : mot de passe juste, mais ce compte n'a pas activé la double authentification", account.name, from.ip));
+            (self.alert)(crate::journal::Level::Warning, format!("Connexion de « {} » refusée depuis Internet ({}) : mot de passe juste, mais ce compte n'a pas activé la double authentification", account.name, from.place()));
             return Err(Denied::new(REFUSED_OUTSIDE));
         }
         if account.mfa.is_some() {
@@ -467,14 +484,14 @@ impl Auth {
                 Some(Factor::Code) => {}
                 Some(Factor::Recovery(left)) => {
                     self.log.record(rec(ConnEvent::MfaRecovery).detail(format!("{left} code(s) de secours restant(s)")));
-                    (self.alert)(crate::journal::Level::Warning, format!("Code de secours utilisé pour « {} » depuis {} ; il en reste {left}", account.name, from.ip));
+                    (self.alert)(crate::journal::Level::Warning, format!("Code de secours utilisé pour « {} » depuis {} ; il en reste {left}", account.name, from.place()));
                 }
                 None => {
                     // Le mot de passe était juste : s'il ne vient pas du titulaire, il a fuité.
                     let (count, locked) = self.throttle.lock().unwrap().mfa_failed(&account.name, Instant::now());
                     self.log.record(rec(ConnEvent::MfaFailed).detail(format!("code incorrect ({count} en 24 h)")));
                     let level = if from.home { crate::journal::Level::Warning } else { crate::journal::Level::Critical };
-                    (self.alert)(level, format!("Mot de passe de « {} » juste mais code de double authentification faux, depuis {} : si ce n'est pas toi, change ce mot de passe", account.name, from.ip));
+                    (self.alert)(level, format!("Mot de passe de « {} » juste mais code de double authentification faux, depuis {} : si ce n'est pas toi, change ce mot de passe", account.name, from.place()));
                     if let Some(lock) = locked {
                         let mins = lock.as_secs() / 60;
                         self.log.record(rec(ConnEvent::Blocked).detail(format!("{count} codes faux en 24 h : compte bloqué {mins} min")));
@@ -482,7 +499,7 @@ impl Auth {
                     }
                     if newly_blocked {
                         self.log.record(rec(ConnEvent::Blocked).detail("20 échecs dans l'heure : adresse bloquée 1 h"));
-                        (self.alert)(crate::journal::Level::Critical, format!("Codes faux en série depuis {} : adresse bloquée 1 h", from.ip));
+                        (self.alert)(crate::journal::Level::Critical, format!("Codes faux en série depuis {} : adresse bloquée 1 h", from.place()));
                     }
                     return Err(Denied::code("code incorrect (ou déjà utilisé) : vérifie que l'heure du téléphone est juste"));
                 }
@@ -498,7 +515,7 @@ impl Auth {
         let now = Utc::now();
         {
             let mut s = self.store.lock().unwrap();
-            s.sessions.push(Session { hash: hash.clone(), user: account.name.clone(), client: from.client.clone(), ip: from.ip.to_string(), created: now, last_seen: now, remember, web });
+            s.sessions.push(Session { hash: hash.clone(), user: account.name.clone(), client: from.client.clone(), ip: from.place(), created: now, last_seen: now, remember, web });
             let mine: Vec<usize> = s.sessions.iter().enumerate().filter(|(_, x)| x.user == account.name).map(|(i, _)| i).collect();
             if mine.len() > MAX_SESSIONS {
                 let oldest = mine[0];
@@ -533,7 +550,7 @@ impl Auth {
                 Some(i) => {
                     let sess = &mut s.sessions[i];
                     sess.last_seen = now;
-                    sess.ip = from.ip.to_string();
+                    sess.ip = from.place();
                     sess.client = from.client.clone();
                     let user = sess.user.clone();
                     match s.accounts.iter().find(|a| a.name == user) {
@@ -692,7 +709,7 @@ impl Auth {
             self.log.record(from.record(ConnEvent::LoginFailed).user(user).detail("mot de passe actuel incorrect (changement d'identifiants)"));
             if newly_blocked {
                 self.log.record(from.record(ConnEvent::Blocked).user(user).detail("20 échecs dans l'heure : adresse bloquée 1 h"));
-                (self.alert)(crate::journal::Level::Critical, format!("Mots de passe faux en série depuis {} (session de « {user} ») : adresse bloquée 1 h", from.ip));
+                (self.alert)(crate::journal::Level::Critical, format!("Mots de passe faux en série depuis {} (session de « {user} ») : adresse bloquée 1 h", from.place()));
             }
             bail!("mot de passe actuel incorrect");
         };
@@ -749,7 +766,7 @@ impl Auth {
             self.log.record(from.record(ev).user(user).detail(format!("confirmation ({what}) : {why}")));
             if newly_blocked {
                 self.log.record(from.record(ConnEvent::Blocked).user(user).detail("20 échecs dans l'heure : adresse bloquée 1 h"));
-                (self.alert)(crate::journal::Level::Critical, format!("Confirmations ratées en série depuis {} (session de « {user} ») : adresse bloquée 1 h", from.ip));
+                (self.alert)(crate::journal::Level::Critical, format!("Confirmations ratées en série depuis {} (session de « {user} ») : adresse bloquée 1 h", from.place()));
             }
             bail!("{} incorrect", if account.mfa.is_some() { "mot de passe ou code" } else { "mot de passe" });
         }
