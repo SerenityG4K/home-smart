@@ -476,9 +476,11 @@ jobs:
           curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install-server.sh | sudo sh
           \`\`\`
 
-          Ensuite, https://<serveur>:8130/admin (admin / admin la première fois, la page guide). Les mises à jour suivantes se font depuis la page (section Serveur).
+          Ensuite, ouvre \`https://ADRESSE-DU-SERVEUR:8130/admin\` (admin / admin la première fois, la page guide). Les mises à jour suivantes se font depuis la page (section Serveur).
 
           **Client de bureau** : \`homesmart-windows-x86_64.zip\` (Windows, avec le serveur local) ou \`homesmart-client-linux-x86_64.tar.gz\`. Il signale lui-même les versions suivantes.
+
+          **Ligne de commande** : \`homesmart-cli\` est dans \`homesmart-windows-x86_64.zip\` (Windows) et installée avec le serveur (Linux).
 
           **App Android** (Android 7 ou plus récent) : ouvre cette page sur le téléphone, télécharge \`homesmart-android.apk\` et ouvre-le ; Android demande une fois d'autoriser cette source. Les versions suivantes s'installent par-dessus, sans rien perdre.
 

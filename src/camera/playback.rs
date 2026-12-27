@@ -604,6 +604,26 @@ pub async fn scan_days(cfg: &CameraConfig, dates: &[NaiveDate]) -> Vec<(NaiveDat
 
 // ---- Relecture (décodage) et export (FFmpeg) ----------------------------------------------
 
+/// Horodatage annoncé par FFmpeg (filtres `showinfo` et `ashowinfo`), en secondes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stamp {
+    Image(f64),
+    /// Bloc de son : horodatage, nombre d'échantillons.
+    Sound(f64, usize),
+}
+
+/// Tous les horodatages d'une ligne. FFmpeg écrit le son et l'image depuis deux fils et en plusieurs
+/// fois : une même ligne porte parfois les deux, sous le nom d'un seul des filtres. Chaque annonce est
+/// donc reconnue à son contenu (seul le son compte des échantillons), pas au début de la ligne.
+fn stamps_of(line: &str) -> impl Iterator<Item = Stamp> + '_ {
+    line.match_indices("pts_time:").filter_map(move |(i, key)| {
+        let rest = &line[i + key.len()..];
+        let own = &line[i..i + key.len() + rest.find(key).unwrap_or(rest.len())];
+        let t = parse_pts_time(own)?;
+        Some(parse_nb_samples(own).map_or(Stamp::Image(t), |n| Stamp::Sound(t, n)))
+    })
+}
+
 /// `pts_time:12.34` d'une ligne `showinfo` de FFmpeg.
 fn parse_pts_time(line: &str) -> Option<f64> {
     let i = line.find("pts_time:")? + "pts_time:".len();
@@ -891,13 +911,15 @@ impl Decode<'_> {
             std::thread::spawn(move || {
                 use std::io::BufRead;
                 for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
-                    if line.contains("ashowinfo") {
-                        if let (Some(t), Some(n)) = (parse_pts_time(&line), parse_nb_samples(&line)) {
-                            blocks.lock().unwrap().push_back((t, n));
+                    let mut stamped = false;
+                    for s in stamps_of(&line) {
+                        stamped = true;
+                        match s {
+                            Stamp::Image(t) => stamps.lock().unwrap().push_back(t),
+                            Stamp::Sound(t, n) => blocks.lock().unwrap().push_back((t, n)),
                         }
-                    } else if let Some(t) = parse_pts_time(&line) {
-                        stamps.lock().unwrap().push_back(t);
-                    } else {
+                    }
+                    if !stamped && !line.contains("showinfo") {
                         let mut tail = tail.lock().unwrap();
                         tail.push(line);
                         if tail.len() > 12 {
@@ -1553,6 +1575,22 @@ mod tests {
         let (frames, secs, sound, _) = replay_with_sound(false).await;
         assert!(frames > 20, "{frames} images");
         assert_eq!((sound, secs), (SOUND_NONE, 0.0));
+    }
+
+    /// Lignes réelles de FFmpeg 9.1, où le son et l'image s'écrivent en même temps.
+    #[test]
+    fn mixed_up_lines_keep_sound_and_image_apart() {
+        let image = "n:   3 pts:  22500 pts_time:0.25    duration:      0 duration_time:0       fmt:rgba cl:left sar:0/1 s:320x180 i:P iskey:0 type:P ";
+        let sound = "n:101 pts:32288 pts_time:2.018 fmt:s16 channels:1 chlayout:mono rate:16000 nb_samples:320 checksum:3EAB4171 plane_checksums: [ ";
+        let read = |l: String| stamps_of(&l).collect::<Vec<_>>();
+        let (i, s) = (Stamp::Image(0.25), Stamp::Sound(2.018, 320));
+        assert_eq!(read(format!("[Parsed_showinfo_2 @ 0000021d] {image}")), [i]);
+        assert_eq!(read(format!("[Parsed_ashowinfo_2 @ 0000021d] {sound}3EAB4171 ]")), [s]);
+        assert_eq!(read(format!("[Parsed_showinfo_2 @ 0000021d] color_range:pcn{sound}3EAB4171 ]")), [s], "du son sous le nom de l'image");
+        assert_eq!(read(format!("[Parsed_showinfo_2 @ 0000021d] {image}{sound}3EAB4171 ]")), [i, s]);
+        assert_eq!(read(format!("[Parsed_ashowinfo_2 @ 0000021d] {sound}{image}")), [s, i]);
+        assert_eq!(read("[Parsed_showinfo_2 @ 0000021d] config in time_base: 1/90000, frame_rate: 12/1".into()), []);
+        assert_eq!(read("pts_time:".into()), []);
     }
 
     #[test]
