@@ -360,6 +360,36 @@ async fn buttons_are_told_and_a_lost_stick_is_noticed() {
     let _ = HaState::Failed;
 }
 
+/// Une réponse est rangée avant que celui qui l'attend soit prévenu : sinon, sur une machine chargée,
+/// un capteur est nommé avant qu'on sache ce qu'il est, et garde ce nom.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_is_kept_before_it_is_announced() {
+    let (tx, _events) = mpsc::unbounded_channel();
+    let (say, said) = mpsc::unbounded_channel();
+    let stick = Stick::attach(Box::new(sim::stick(Arc::default(), true, (say, said), Duration::ZERO)), tx).await.unwrap();
+    let home = stick.info().await.unwrap();
+    let node = Node { ieee: 7, nwk: 0x1234, endpoints: vec![Endpoint { id: 1, inputs: vec![ZONE], ..Default::default() }], ..Default::default() };
+    let (news, _heard) = mpsc::unbounded_channel();
+    let net = Arc::new(Net::new(stick, home, true, news, BTreeMap::from([(7, node)])));
+    // Sa lecture est en cours, et attend cette réponse.
+    net.busy.lock().unwrap().insert(7);
+    let (told, mut answer) = oneshot::channel();
+    net.waits.lock().unwrap().insert((0x1234, 9, false), told);
+
+    let held = net.nodes.lock().unwrap();
+    let hearing = tokio::task::spawn_blocking({
+        let net = net.clone();
+        move || net.hear(Frame { nwk: 0x1234, profile: HOME, cluster: ZONE, src: 1, dst: OUR_ENDPOINT, lqi: 200, data: vec![0x18, 9, READ_ANSWER, 1, 0, 0, MAP16, 0x15, 0] })
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(answer.try_recv().is_err(), "prévenu avant que la réponse soit rangée");
+    drop(held);
+    hearing.await.unwrap();
+    answer.await.unwrap();
+    assert_eq!(net.nodes.lock().unwrap()[&7].attr(1, ZONE, 1), Some(0x15 as f64));
+    assert!(net.tasks.lock().unwrap().is_empty(), "une deuxième lecture a été lancée");
+}
+
 /// La maison de la démo : tous ses appareils se présentent.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_demo_house_comes_up() {

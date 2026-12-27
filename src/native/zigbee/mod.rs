@@ -107,23 +107,7 @@ async fn live(stick: Stick, mut events: mpsc::UnboundedReceiver<StickEvent>, sta
         n.online = n.awake || now().saturating_sub(n.seen) < ASLEEP_FOR;
         nodes.insert(n.ieee, n);
     }
-    let net = Arc::new(Net {
-        stick,
-        home: Mutex::new(home),
-        resumed: Mutex::new(resumed),
-        news,
-        seq: AtomicU8::new(rand::random()),
-        waits: Mutex::default(),
-        nodes: Mutex::new(nodes),
-        shown: Mutex::default(),
-        busy: Mutex::default(),
-        looked: Mutex::default(),
-        pairing: Mutex::default(),
-        resets: Mutex::default(),
-        dirty: Mutex::default(),
-        air: Semaphore::new(3),
-        tasks: Mutex::default(),
-    });
+    let net = Arc::new(Net::new(stick, home, resumed, news, nodes));
     // Personne n'entre tant qu'on ne l'a pas demandé.
     net.stick.permit(0).await?;
     let _ = net.news.send(News::Ready(net.infos()));
@@ -139,6 +123,26 @@ async fn live(stick: Stick, mut events: mpsc::UnboundedReceiver<StickEvent>, sta
 }
 
 impl Net {
+    fn new(stick: Stick, home: StickInfo, resumed: bool, news: mpsc::UnboundedSender<News>, nodes: BTreeMap<u64, Node>) -> Net {
+        Net {
+            stick,
+            home: Mutex::new(home),
+            resumed: Mutex::new(resumed),
+            news,
+            seq: AtomicU8::new(rand::random()),
+            waits: Mutex::default(),
+            nodes: Mutex::new(nodes),
+            shown: Mutex::default(),
+            busy: Mutex::default(),
+            looked: Mutex::default(),
+            pairing: Mutex::default(),
+            resets: Mutex::default(),
+            dirty: Mutex::default(),
+            air: Semaphore::new(3),
+            tasks: Mutex::default(),
+        }
+    }
+
     async fn serve(self: Arc<Self>, events: &mut mpsc::UnboundedReceiver<StickEvent>, asks: &mut mpsc::UnboundedReceiver<super::Request>) -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -390,11 +394,14 @@ impl Net {
         }
         let Some(m) = parse(&f.data) else { return };
         let is_answer = !m.specific && matches!(m.cmd, READ_ANSWER | WRITE_ANSWER | REPORTING_ANSWER | DEFAULT_ANSWER);
-        if is_answer {
-            if let Some(tx) = self.waits.lock().unwrap().remove(&(f.nwk, m.seq, false)) {
-                let _ = tx.send(f.data.clone());
+        // Prévient celui qui attend cette réponse. En dernier : il lit aussitôt ce qui vient d'être rangé.
+        let announce = || {
+            if is_answer {
+                if let Some(tx) = self.waits.lock().unwrap().remove(&(f.nwk, m.seq, false)) {
+                    let _ = tx.send(f.data.clone());
+                }
             }
-        }
+        };
         let known = {
             let mut nodes = self.nodes.lock().unwrap();
             nodes.values_mut().find(|n| n.nwk == f.nwk).map(|n| {
@@ -408,6 +415,7 @@ impl Net {
             })
         };
         let Some((ieee, ready, id, Learned { changed, pressed, reset })) = known else {
+            announce();
             self.look_for(f.nwk);
             return;
         };
@@ -424,9 +432,10 @@ impl Net {
         }
         self.show(ieee);
         // Il parle, donc il écoute : c'est le moment de finir de le connaître.
-        if !ready {
+        if !ready && !self.busy.lock().unwrap().contains(&ieee) {
             self.spawn(self.clone().interview(ieee));
         }
+        announce();
         if !is_answer {
             let answers = answers(&m, f.cluster);
             if !answers.is_empty() {
