@@ -579,10 +579,10 @@ keeps its own (admin / admin until changed).
   seen in `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`…), nor when the request went through
   `127.0.0.1` on its way. Keep the proxy *adding* to the header (`$proxy_add_x_forwarded_for`), not
   replacing it: replacing hides such a chain. One case cannot be seen:
-  a tunnel running on the server itself that relays connections straight to HomeSmart without any
-  header (ngrok or frp in TCP mode, `ssh -R`): everything then comes from 127.0.0.1, which is home. Do
-  not use one, or
-  keep two-factor authentication on (it is asked at every sign-in anyway).
+  a tunnel or relay, on the server or on another home machine, that passes connections on without
+  naming the visitor (ngrok, frp or HAProxy in TCP mode, `ssh -R`, a proxy set to hide the address):
+  everything then comes from `127.0.0.1` or from that machine, which are home. Do not use one, or keep
+  two-factor authentication on (it is asked at every sign-in anyway).
 - **Two-factor authentication**: TOTP (RFC 6238: HMAC-SHA1, 6 digits, 30 s, one step of clock
   tolerance each way), asked at every sign-in with a password; a code is never accepted twice; the
   secret is kept encrypted with the accounts; 10 single-use recovery codes, of which the server keeps

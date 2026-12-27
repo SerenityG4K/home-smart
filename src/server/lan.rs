@@ -14,8 +14,9 @@
 //! vrai client est inconnu), ou qui vient d'un proxy de confiance sans que son `X-Forwarded-For` dise
 //! lisiblement qui est le client (`http::client_of`).
 //!
-//! Reste un cas indétectable : un tunnel sur la machine elle-même qui relaie sans aucun en-tête
-//! (connexions venues de 127.0.0.1). La documentation le signale.
+//! Reste un cas indétectable : un tunnel ou un relais, sur la machine elle-même ou sur une autre de la
+//! maison, qui ne nomme pas son visiteur (connexions venues de 127.0.0.1 ou de cette machine). La
+//! documentation le signale.
 
 use std::net::IpAddr;
 use std::sync::Mutex;
