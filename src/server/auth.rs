@@ -17,6 +17,7 @@
 //! service sous Linux, DPAPI sous Windows).
 
 use super::connlog::{ConnEvent, ConnLog, ConnRecord};
+use super::push;
 use super::totp;
 pub use crate::server_types::SessionView;
 use crate::api::{Perm, DEFAULT_PASSWORD, DEFAULT_USER};
@@ -37,7 +38,7 @@ use std::time::{Duration, Instant};
 const WHAT: &str = "accounts";
 const IDLE_REMEMBER: i64 = 30 * 24 * 3600;
 const IDLE_SHORT: i64 = 12 * 3600;
-const ABSOLUTE: i64 = 90 * 24 * 3600;
+pub(super) const ABSOLUTE: i64 = 90 * 24 * 3600;
 /// Sessions gardées par compte (les plus anciennes partent).
 const MAX_SESSIONS: usize = 50;
 const MIN_PASSWORD: usize = 10;
@@ -137,6 +138,40 @@ struct Store {
     accounts: Vec<Account>,
     #[serde(default)]
     sessions: Vec<Session>,
+    /// Appareils prévenus app fermée.
+    #[serde(default)]
+    push: push::Book,
+}
+
+/// Pourquoi les alertes d'une session courte s'arrêtent.
+const EXPIRED: &str = "session expirée (« rester connecté » était décoché)";
+
+impl Store {
+    /// Une session courte, sur un appareil prêté, emporte ses alertes en expirant ; celles d'un appareil
+    /// où l'on reste connecté continuent (elles ne doivent pas s'arrêter sans prévenir personne). Rend
+    /// les appareils qui ne seront plus prévenus. À appeler avant d'oublier les sessions expirées.
+    fn end_short(&mut self, now: DateTime<Utc>) -> Vec<String> {
+        let Store { sessions, push, .. } = self;
+        push.drop_where(|x| sessions.iter().any(|s| s.hash == x.session && !s.remember && s.expired(now)))
+    }
+
+    /// Trop de sessions pour ce compte : les expirées d'abord, puis celle qui n'a pas servi depuis le plus
+    /// longtemps (un téléphone utilisé chaque jour n'est pas mis dehors par la page d'administration,
+    /// ouverte cinquante fois). Rend les appareils qui ne seront plus prévenus.
+    fn evict(&mut self, user: &str, now: DateTime<Utc>) -> Vec<String> {
+        let count = |s: &Store| s.sessions.iter().filter(|x| x.user == user).count();
+        if count(self) <= MAX_SESSIONS {
+            return Vec::new();
+        }
+        let mut ended = self.end_short(now);
+        self.sessions.retain(|x| !x.expired(now));
+        while count(self) > MAX_SESSIONS {
+            let Some(i) = (0..self.sessions.len()).filter(|i| self.sessions[*i].user == user).min_by_key(|i| self.sessions[*i].last_seen) else { break };
+            let gone = self.sessions.remove(i);
+            ended.extend(self.push.drop_where(|x| x.session == gone.hash));
+        }
+        ended
+    }
 }
 
 /// Client inconnu : son proxy ne le nomme pas (`http::client_of`). Ce n'est pas une adresse de la
@@ -220,7 +255,7 @@ pub struct Denied {
 }
 
 impl Denied {
-    fn new(reason: impl Into<String>) -> Denied {
+    pub(super) fn new(reason: impl Into<String>) -> Denied {
         Denied { reason: reason.into(), retry_after: None, need_code: false }
     }
 
@@ -250,7 +285,14 @@ pub struct Auth {
     params: Params,
     /// Activations de la double authentification en cours, par session.
     pending_mfa: Mutex<HashMap<String, Pending>>,
+    /// Sessions fermées ou droits changés : les canaux ouverts se revérifient tout de suite.
+    changes: tokio::sync::watch::Sender<()>,
+    /// Dernière alerte de chaque sorte qu'un inconnu peut provoquer (`alert_sparing`).
+    alerted: Mutex<HashMap<&'static str, Instant>>,
 }
+
+/// Entre deux alertes de même sorte provoquées par des inconnus.
+const SPARING: Duration = Duration::from_secs(15 * 60);
 
 /// Une activation non confirmée est oubliée au bout de 15 min.
 const PENDING_FOR: Duration = Duration::from_secs(15 * 60);
@@ -311,6 +353,17 @@ pub fn is_local(ip: IpAddr) -> bool {
     }
 }
 
+/// Qui compter pour une adresse : un abonné IPv6 en a un /64 entier, qui vaut une seule adresse.
+pub fn subscriber(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none() && !is_local(ip) => {
+            let s = v6.segments();
+            IpAddr::from([s[0], s[1], s[2], s[3], 0, 0, 0, 0])
+        }
+        _ => ip,
+    }
+}
+
 /// Nom de compte : 1 à 32 caractères simples.
 pub fn valid_name(name: &str) -> bool {
     (1..=32).contains(&name.chars().count()) && name.chars().all(|c| c.is_alphanumeric() || "._-@".contains(c))
@@ -359,10 +412,13 @@ impl Auth {
             alert,
             params,
             pending_mfa: Mutex::default(),
+            changes: tokio::sync::watch::Sender::new(()),
+            alerted: Mutex::default(),
         };
-        let created = {
+        let (created, ended) = {
             let mut s = auth.store.lock().unwrap();
             let now = Utc::now();
+            let ended = s.end_short(now);
             s.sessions.retain(|x| !x.expired(now));
             if s.accounts.is_empty() {
                 s.accounts.push(Account {
@@ -374,12 +430,13 @@ impl Auth {
                     changed: None,
                     mfa: None,
                 });
-                true
+                (true, ended)
             } else {
-                false
+                (false, ended)
             }
         };
         auth.save()?;
+        auth.alerts_stopped(&ended, EXPIRED);
         if created {
             (auth.alert)(crate::journal::Level::Warning, "Compte administrateur créé avec les identifiants par défaut admin / admin : change-les".into());
         }
@@ -390,7 +447,7 @@ impl Auth {
         &self.path
     }
 
-    fn save(&self) -> Result<()> {
+    pub(super) fn save(&self) -> Result<()> {
         let (bytes, ticket) = {
             let store = self.store.lock().unwrap();
             (serde_json::to_vec(&*store)?, self.saves.ticket())
@@ -400,6 +457,60 @@ impl Auth {
             _ => tracing::warn!("comptes du serveur écrits SANS chiffrement : aucune clé du service ni trousseau sur ce système"),
         }
         Ok(())
+    }
+
+    /// Appareils prévenus app fermée (`push`), lus ou changés ; à enregistrer ensuite.
+    pub(super) fn push<R>(&self, f: impl FnOnce(&mut push::Book) -> R) -> R {
+        f(&mut self.store.lock().unwrap().push)
+    }
+
+    /// Comme `push`, au nom d'une session, avec le compte qu'elle a maintenant. Vérifiée sous le même
+    /// verrou : révoquée ou expirée, elle n'abonne plus aucun appareil, même par un canal encore ouvert.
+    pub(super) fn push_as<R>(&self, session_hash: &str, f: impl FnOnce(&mut push::Book, &str) -> R) -> Result<R> {
+        let mut s = self.store.lock().unwrap();
+        let now = Utc::now();
+        let user = s.sessions.iter().find(|x| x.hash == session_hash && !x.expired(now)).map(|x| x.user.clone()).context("session fermée : reconnecte-toi")?;
+        Ok(f(&mut s.push, &user))
+    }
+
+    /// Ceux à prévenir : leur compte existe et a le droit de voir la maison.
+    pub(super) fn push_targets(&self) -> Vec<push::Sub> {
+        let (targets, ended) = {
+            let mut s = self.store.lock().unwrap();
+            let ended = s.end_short(Utc::now());
+            (s.push.subs.iter().filter(|x| s.accounts.iter().any(|a| a.name == x.user && a.perms.contains(&Perm::View))).cloned().collect(), ended)
+        };
+        if !ended.is_empty() {
+            if let Err(e) = self.save() {
+                tracing::error!("comptes du serveur : {e:#}");
+            }
+            self.alerts_stopped(&ended, EXPIRED);
+        }
+        targets
+    }
+
+    /// Prévient quand des sessions se ferment ou que des droits changent.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    /// Alerte que des inconnus peuvent provoquer à volonté : une par quart d'heure et par sorte, les
+    /// autres restent au journal en simples lignes. Sinon, une attaque noierait une vraie urgence.
+    fn alert_sparing(&self, kind: &'static str, level: crate::journal::Level, msg: String) {
+        let now = Instant::now();
+        let first = {
+            let mut last = self.alerted.lock().unwrap();
+            let first = last.get(kind).is_none_or(|t| now.duration_since(*t) >= SPARING);
+            if first {
+                last.insert(kind, now);
+            }
+            first
+        };
+        if first {
+            (self.alert)(level, format!("{msg} (les suivantes du quart d'heure : au journal seulement)"));
+        } else {
+            (self.alert)(crate::journal::Level::Info, msg);
+        }
     }
 
     /// Les identifiants par défaut sont-ils encore en service ?
@@ -460,7 +571,7 @@ impl Auth {
             self.log.record(rec(ConnEvent::LoginFailed).detail("identifiant ou mot de passe incorrect"));
             if newly_blocked {
                 self.log.record(rec(ConnEvent::Blocked).detail("20 échecs dans l'heure : adresse bloquée 1 h"));
-                (self.alert)(crate::journal::Level::Critical, format!("Connexions refusées en série depuis {} : adresse bloquée 1 h", from.place()));
+                self.alert_sparing("bloquée", crate::journal::Level::Critical, format!("Connexions refusées en série depuis {} : adresse bloquée 1 h", from.place()));
             }
             return Err(Denied::new(wrong));
         };
@@ -468,7 +579,7 @@ impl Auth {
         // (le journal, lui, dit la vérité).
         if account.default_credentials && !from.home {
             self.log.record(rec(ConnEvent::DefaultRefused).detail("identifiants par défaut depuis Internet"));
-            (self.alert)(crate::journal::Level::Warning, format!("Connexion avec admin/admin refusée depuis Internet ({}) : change les identifiants par défaut", from.place()));
+            self.alert_sparing("admin/admin", crate::journal::Level::Warning, format!("Connexion avec admin/admin refusée depuis Internet ({}) : change les identifiants par défaut", from.place()));
             return Err(Denied::new(REFUSED_OUTSIDE));
         }
         if account.mfa.is_none() && !from.home {
@@ -513,18 +624,18 @@ impl Auth {
         let token = new_token();
         let hash = token_hash(&token);
         let now = Utc::now();
-        {
+        let evicted = {
             let mut s = self.store.lock().unwrap();
             s.sessions.push(Session { hash: hash.clone(), user: account.name.clone(), client: from.client.clone(), ip: from.place(), created: now, last_seen: now, remember, web });
-            let mine: Vec<usize> = s.sessions.iter().enumerate().filter(|(_, x)| x.user == account.name).map(|(i, _)| i).collect();
-            if mine.len() > MAX_SESSIONS {
-                let oldest = mine[0];
-                s.sessions.remove(oldest);
-            }
+            s.evict(&account.name, now)
+        };
+        if !evicted.is_empty() {
+            self.changes.send_replace(());
         }
         if let Err(e) = self.save() {
             tracing::error!("comptes du serveur : {e:#}");
         }
+        self.alerts_stopped(&evicted, "session expirée, ou fermée parce qu'il y en a trop d'ouvertes");
         let g = Granted { user: account.name.clone(), perms: account.perms.clone(), default_credentials: account.default_credentials, mfa: account.mfa.is_some(), token, session_hash: hash };
         self.log.record(from.record(ConnEvent::LoginOk).user(&g.user).session(&g.short()).detail(if web { "page web" } else if remember { "se souvenir" } else { "" }));
         Ok(g)
@@ -538,11 +649,14 @@ impl Auth {
         }
         let hash = token_hash(token);
         let now = Utc::now();
+        let mut ended = Vec::new();
         let found = {
             let mut s = self.store.lock().unwrap();
-            let pos = s.sessions.iter().position(|x| x.hash == hash);
+            // Le jeton de la page d'administration ne sert qu'à elle (`by_token`).
+            let pos = s.sessions.iter().position(|x| x.hash == hash && !x.web);
             match pos {
                 Some(i) if s.sessions[i].expired(now) => {
+                    ended = s.end_short(now);
                     let gone = s.sessions.remove(i);
                     let short = gone.short();
                     Err((ConnEvent::SessionExpired, gone.user, short))
@@ -575,6 +689,7 @@ impl Auth {
                 match ev {
                     ConnEvent::SessionExpired => {
                         let _ = self.save();
+                        self.alerts_stopped(&ended, EXPIRED);
                     }
                     ConnEvent::MfaRequired => {}
                     _ => {
@@ -606,10 +721,11 @@ impl Auth {
         }
     }
 
-    /// Session de la page web, par son jeton (cookie), sans rien noter : chaque requête passe ici.
-    pub fn by_token(&self, token: &str) -> Option<Granted> {
+    /// Session tenue par un cookie, sans rien noter : chaque requête passe ici. `web` : celle de la page
+    /// d'administration ; sinon celle de l'app. Le jeton de l'une n'ouvre pas l'autre.
+    pub fn by_token(&self, token: &str, web: bool) -> Option<Granted> {
         let hash = token_hash(token);
-        if !self.still_valid(&hash) {
+        if !self.store.lock().unwrap().sessions.iter().any(|x| x.hash == hash && x.web == web) || !self.still_valid(&hash) {
             return None;
         }
         self.refresh(&hash)
@@ -638,11 +754,20 @@ impl Auth {
         let gone = {
             let mut s = self.store.lock().unwrap();
             let pos = s.sessions.iter().position(|x| x.hash == session_hash);
-            pos.map(|i| s.sessions.remove(i))
+            pos.map(|i| (s.sessions.remove(i), s.push.drop_where(|x| x.session == session_hash)))
         };
-        if let Some(g) = gone {
+        if let Some((g, alerts)) = gone {
+            self.changes.send_replace(());
             let _ = self.save();
             self.log.record(from.record(ConnEvent::Logout).user(&g.user).session(&g.short()));
+            self.alerts_stopped(&alerts, "session fermée");
+        }
+    }
+
+    /// Appareils qui ne seront plus prévenus, avec leur session.
+    fn alerts_stopped(&self, devices: &[String], why: &str) {
+        for d in devices {
+            (self.alert)(crate::journal::Level::Info, format!("Alertes arrêtées sur « {d} » : {why}"));
         }
     }
 
@@ -667,10 +792,15 @@ impl Auth {
         let gone = {
             let mut s = self.store.lock().unwrap();
             let pos = s.sessions.iter().position(|x| x.user == user && x.short() == id).ok_or_else(|| anyhow!("session introuvable"))?;
-            s.sessions.remove(pos)
+            let gone = s.sessions.remove(pos);
+            let alerts = s.push.drop_where(|x| x.session == gone.hash);
+            (gone, alerts)
         };
+        let (gone, alerts) = gone;
+        self.changes.send_replace(());
         self.save()?;
         self.log.record(from.record(ConnEvent::SessionRevoked).user(user).session(&gone.short()).detail(format!("{} depuis {}", gone.client, gone.ip)));
+        self.alerts_stopped(&alerts, "session révoquée");
         Ok(())
     }
 
@@ -714,7 +844,7 @@ impl Auth {
             bail!("mot de passe actuel incorrect");
         };
         self.throttle.lock().unwrap().success(from.ip, user);
-        let closed = {
+        let (closed, alerts) = {
             let mut s = self.store.lock().unwrap();
             if !new_name.eq_ignore_ascii_case(user) && s.accounts.iter().any(|a| a.name.eq_ignore_ascii_case(new_name)) {
                 bail!("l'identifiant « {new_name} » est déjà pris");
@@ -729,9 +859,15 @@ impl Auth {
             for x in s.sessions.iter_mut().filter(|x| x.user == user) {
                 x.user = new_name.to_string();
             }
-            before - s.sessions.len()
+            let alerts = s.push.drop_where(|x| x.user == user && x.session != keep);
+            for x in s.push.subs.iter_mut().filter(|x| x.user == user) {
+                x.user = new_name.to_string();
+            }
+            (before - s.sessions.len(), alerts)
         };
+        self.changes.send_replace(());
         self.save()?;
+        self.alerts_stopped(&alerts, "identifiants changés, reconnecte cet appareil");
         let renamed = if new_name != user { format!(" (identifiant « {user} » devenu « {new_name} »)") } else { String::new() };
         self.log.record(from.record(ConnEvent::PasswordChanged).user(new_name).detail(format!("{closed} autre(s) session(s) fermée(s){renamed}")));
         (self.alert)(crate::journal::Level::Info, format!("Identifiants du compte « {new_name} » changés{renamed} ; {closed} autre(s) session(s) fermée(s)"));
@@ -907,6 +1043,7 @@ impl Auth {
         if let Some(a) = self.store.lock().unwrap().accounts.iter_mut().find(|a| a.name == user) {
             a.mfa = None;
         }
+        self.changes.send_replace(());
         self.save()?;
         self.log.record(from.record(ConnEvent::MfaDisabled).user(user));
         (self.alert)(crate::journal::Level::Warning, format!("Double authentification désactivée pour « {user} » : ce compte est maintenant refusé depuis Internet"));
@@ -928,6 +1065,7 @@ pub fn reset_admin(path: &Path, log: &ConnLog) -> Result<()> {
     match store.accounts.iter_mut().find(|a| a.perms.contains(&Perm::Security)) {
         Some(a) => {
             store.sessions.retain(|x| x.user != a.name);
+            store.push.drop_where(|x| x.user == a.name);
             a.name = DEFAULT_USER.into();
             a.hash = hash;
             a.default_credentials = true;
@@ -1033,6 +1171,7 @@ fn tracked<K: std::hash::Hash + Eq + Clone>(map: &mut HashMap<K, Failures>, key:
 
 impl Throttle {
     fn check(&mut self, ip: IpAddr, user: &str, now: Instant) -> std::result::Result<(), Denied> {
+        let ip = subscriber(ip);
         if let Some(f) = self.by_ip.get_mut(&ip) {
             f.prune(now);
             if f.blocked_until.is_some() {
@@ -1064,6 +1203,7 @@ impl Throttle {
 
     /// Note un échec (`known` : le compte existe) ; `true` si l'adresse vient d'être bloquée.
     fn fail(&mut self, ip: IpAddr, user: &str, known: bool, now: Instant) -> bool {
+        let ip = subscriber(ip);
         let f = tracked(&mut self.by_ip, ip, now);
         f.prune(now);
         f.recent.push_back(now);
@@ -1081,7 +1221,7 @@ impl Throttle {
     }
 
     fn success(&mut self, ip: IpAddr, user: &str) {
-        self.by_ip.remove(&ip);
+        self.by_ip.remove(&subscriber(ip));
         self.by_user.remove(&user_key(user));
     }
 
@@ -1208,6 +1348,94 @@ mod tests {
         let events: Vec<ConnEvent> = log.query(&Default::default()).iter().map(|r| r.event).collect();
         assert!(events.contains(&ConnEvent::PasswordChanged) && events.contains(&ConnEvent::LoginFailed));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Une session courte emporte ses alertes en expirant ; une session gardée, non. Le jeton de l'app
+    /// n'ouvre pas la page d'administration, ni l'inverse.
+    #[tokio::test]
+    async fn sessions_end_with_their_alerts_and_stay_in_their_place() {
+        let dir = temp("fin");
+        let (auth, _, alerts) = open(&dir);
+        let page = auth.login("admin", "admin", None, &lan("Page web"), false, true).await.unwrap();
+        let lent = auth.login("admin", "admin", None, &lan("PC prêté"), false, false).await.unwrap();
+        let phone = auth.login("admin", "admin", None, &lan("Téléphone"), true, false).await.unwrap();
+        assert!(auth.by_token(&page.token, true).is_some() && auth.by_token(&page.token, false).is_none());
+        assert!(auth.by_token(&lent.token, false).is_some() && auth.by_token(&lent.token, true).is_none());
+        assert!(auth.resume(&page.token, &lan("x")).is_err() && auth.resume(&lent.token, &lan("PC prêté")).is_ok());
+        let subs = |list: &[(&str, &str)]| serde_json::from_value::<Vec<push::Sub>>(serde_json::Value::Array(
+            list.iter().map(|(name, session)| serde_json::json!({ "id": name, "user": "admin", "session": session, "client": name, "endpoint": format!("https://web.push.apple.com/{name}"), "p256dh": "", "auth": "", "level": "critical", "created": Utc::now() })).collect(),
+        )).unwrap();
+        auth.push(|b| b.subs = subs(&[("PC prêté", &lent.session_hash), ("Téléphone", &phone.session_hash)]));
+        assert_eq!(auth.push_targets().len(), 2);
+        let long_ago = Utc::now() - Span::days(80);
+        auth.store.lock().unwrap().sessions.iter_mut().for_each(|s| s.last_seen = long_ago);
+        assert_eq!(auth.push_targets().iter().map(|s| s.client.as_str()).collect::<Vec<_>>(), ["Téléphone"]);
+        assert!(alerts.lock().unwrap().iter().any(|m| m.contains("« PC prêté »") && m.contains("expirée")));
+        assert!(auth.push_as(&phone.session_hash, |_, _| ()).is_err(), "une session expirée n'abonne plus rien");
+        // Rouvert plus tard : la même règle, avant d'oublier les sessions expirées.
+        auth.push(|b| b.subs = subs(&[("PC prêté", &lent.session_hash), ("Téléphone", &phone.session_hash)]));
+        auth.save().unwrap();
+        drop(auth);
+        let (auth, _, _) = open(&dir);
+        assert_eq!(auth.push_targets().iter().map(|s| s.client.as_str()).collect::<Vec<_>>(), ["Téléphone"]);
+        // Trop de sessions : les expirées partent d'abord, puis la moins utilisée, avec ses alertes. Le
+        // téléphone, ouvert en premier mais utilisé chaque jour, reste.
+        let first = auth.login("admin", "admin", None, &lan("Téléphone"), true, false).await.unwrap();
+        let idle = auth.login("admin", "admin", None, &lan("Tablette"), true, false).await.unwrap();
+        auth.push(|b| b.subs = subs(&[("Téléphone", &first.session_hash), ("Tablette", &idle.session_hash)]));
+        let open_pages = |n: usize| {
+            let mut s = auth.store.lock().unwrap();
+            let model = s.sessions.last().unwrap().clone();
+            for i in 0..n {
+                s.sessions.push(Session { hash: format!("{i:064}"), remember: false, web: true, last_seen: long_ago, ..model.clone() });
+            }
+        };
+        open_pages(MAX_SESSIONS);
+        auth.login("admin", "admin", None, &lan("Page web"), false, true).await.unwrap();
+        assert_eq!(auth.push_targets().len(), 2, "cinquante pages expirées ne mettent personne dehors");
+        assert_eq!(auth.store.lock().unwrap().sessions.len(), 3);
+        for x in auth.store.lock().unwrap().sessions.iter_mut().filter(|x| x.hash == idle.session_hash) {
+            x.last_seen = Utc::now() - Span::days(3);
+        }
+        for i in 0..MAX_SESSIONS - 2 {
+            auth.login("admin", "admin", None, &lan(&i.to_string()), true, false).await.unwrap();
+        }
+        assert!(auth.still_valid(&first.session_hash) && !auth.still_valid(&idle.session_hash));
+        assert_eq!(auth.push_targets().iter().map(|s| s.client.as_str()).collect::<Vec<_>>(), ["Téléphone"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Des centaines d'adresses bloquées : une alerte, le reste au journal.
+    #[test]
+    fn strangers_cannot_flood_the_alerts() {
+        use crate::journal::Level;
+        let dir = temp("flot");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let auth = Auth::open_with(dir.join("accounts.json"), Arc::new(ConnLog::open(None)), Box::new(move |l, m| s.lock().unwrap().push((l, m))), light()).unwrap();
+        seen.lock().unwrap().clear();
+        for i in 0..300 {
+            auth.alert_sparing("bloquée", Level::Critical, format!("adresse {i}"));
+        }
+        auth.alert_sparing("admin/admin", Level::Warning, "autre sorte".into());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 301, "tout est au journal");
+        assert_eq!(seen.iter().filter(|(l, _)| *l == Level::Critical).count(), 1);
+        assert_eq!(seen.iter().filter(|(l, _)| *l == Level::Warning).count(), 1);
+        drop(auth);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// En IPv6, changer d'adresse chez soi ne redonne pas d'essais.
+    #[test]
+    fn ipv6_subscribers_share_the_throttle() {
+        let mut t = Throttle::default();
+        let now = Instant::now();
+        for i in 0..FREE_TRIES {
+            assert!(t.attempt(format!("2001:db8:1:2::{i}").parse().unwrap(), "", false, now).is_ok());
+        }
+        assert!(t.attempt("2001:db8:1:2:abcd::1".parse().unwrap(), "", false, now).is_err());
+        assert!(t.attempt("2001:db8:1:3::1".parse().unwrap(), "", false, now).is_ok());
     }
 
     #[tokio::test]
@@ -1491,7 +1719,7 @@ mod tests {
     async fn wrong_codes_alert_then_lock_the_account() {
         let dir = temp("mfa-lock");
         let (auth, _, alerts) = open(&dir);
-        let g = auth.login("admin", "admin", None, &lan("Bureau"), true, true).await.unwrap();
+        let g = auth.login("admin", "admin", None, &lan("Bureau"), true, false).await.unwrap();
         let (secret, _) = auth.mfa_start("admin", "admin", &g.session_hash, &lan("Bureau")).await.unwrap();
         auth.mfa_confirm("admin", &g.session_hash, &code_for(&secret, 0), &lan("Bureau")).unwrap();
         let good = code_for(&secret, 1);
@@ -1532,7 +1760,7 @@ mod tests {
     async fn default_credentials_never_outside_even_with_mfa() {
         let dir = temp("mfa-default");
         let (auth, _, _) = open(&dir);
-        let g = auth.login("admin", "admin", None, &lan("Bureau"), true, true).await.unwrap();
+        let g = auth.login("admin", "admin", None, &lan("Bureau"), true, false).await.unwrap();
         let (secret, _) = auth.mfa_start("admin", "admin", &g.session_hash, &lan("Bureau")).await.unwrap();
         auth.mfa_confirm("admin", &g.session_hash, &code_for(&secret, 0), &lan("Bureau")).unwrap();
         let d = auth.login("admin", "admin", Some(&code_for(&secret, 1)), &net("Téléphone"), false, false).await.unwrap_err();

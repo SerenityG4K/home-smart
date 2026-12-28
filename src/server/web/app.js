@@ -224,10 +224,11 @@ function checks() {
       ok_text: "un code du téléphone en plus du mot de passe", todo_text: "sans elle, ton compte est refusé depuis Internet" },
   ];
   if (access) {
-    const proxied = !!access.public_url;
-    list.push({ key: "internet", ok: proxied, view: "acces", title: "Accès depuis Internet",
-      ok_text: access.loopback_only ? `par ${access.public_url}, derrière le proxy` : `par ${access.public_url} ; aussi en direct sur ton réseau`,
-      todo_text: "pas prévu : la maison n'est joignable que de chez toi", neutral: !proxied });
+    const open = !!access.public_url;
+    const direct = access.public_certificate;
+    list.push({ key: "internet", ok: open && !(direct && direct.error), view: "acces", title: "Accès depuis Internet",
+      ok_text: direct ? `par ${access.public_url}, en direct avec un certificat reconnu` : access.loopback_only ? `par ${access.public_url}, derrière le proxy` : `par ${access.public_url} ; aussi en direct sur ton réseau`,
+      todo_text: open ? "certificat pas obtenu : relance l'installation sur le serveur" : "pas prévu : la maison n'est joignable que de chez toi", neutral: !open });
     list.push({ key: "fail2ban", ok: access.checks.fail2ban, view: "acces", title: "fail2ban",
       ok_text: "le pare-feu bannit les adresses qui insistent", todo_text: access.checks.fail2ban === null ? "pas vérifiable sur ce système" : "pas installé : relance l'installation pour l'ajouter" });
   }
@@ -633,7 +634,7 @@ function accessPanel(inGuide) {
   const form = h("form", { class: "form-grid", autocomplete: "off", novalidate: true },
     h("label", { class: "field" }, h("span", { text: "Adresse publique" }), h("input", { name: "public_url", placeholder: "https://maison.exemple.fr", value: a.public_url || "" })),
     h("label", { class: "field" }, h("span", { text: "Proxys de confiance" }), h("input", { name: "trusted_proxies", placeholder: "127.0.0.1, ::1", value: a.trusted_proxies.join(", ") })),
-    h("p", { class: "faint small full", text: "L'adresse publique est celle de nginx ou d'Apache ; vide, la maison n'est prévue que pour ton réseau. Les proxys de confiance sont les seuls dont on croit l'adresse du client qu'ils transmettent. Pris en compte tout de suite." }),
+    h("p", { class: "faint small full", text: "L'adresse publique est celle qu'on tape depuis Internet (nginx, Apache, ou l'accès direct) ; vide, la maison n'est prévue que pour ton réseau. Les proxys de confiance sont les seuls dont on croit l'adresse du client qu'ils transmettent. Pris en compte tout de suite." }),
     h("div", { class: "full" }, err),
     h("div", { class: "form-foot full" }, save));
   form.addEventListener("submit", async (ev) => {
@@ -662,23 +663,31 @@ function accessPanel(inGuide) {
       if (!inGuide) refreshChrome();
     } catch (e) { if (!lost(e)) err.textContent = e.message; } finally { busy(save, false); }
   });
+  const cert = a.public_certificate;
+  const until = cert && cert.until ? new Date(cert.until) : null;
+  const certText = !cert ? "" : cert.error ? `pas servi : ${cert.error}`
+    : until && until < new Date() ? `expiré depuis le ${until.toLocaleDateString("fr-FR")} : son renouvellement a échoué`
+      : `reconnu${until ? `, valable jusqu'au ${until.toLocaleDateString("fr-FR")}` : ""} ; renouvelé tout seul`;
   const props = h("dl", { class: "props" },
     h("dt", { text: "Écoute (HTTPS seul)" }), h("dd", { text: a.listen.join(", ") }),
     h("dt", { text: "Certificat du serveur" }), h("dd", { text: a.tls_mode === "auto" ? "auto-signé, épinglé par les clients et par le proxy" : "fourni par fichiers" }),
+    cert ? h("dt", { text: "Certificat de l'adresse publique" }) : null,
+    cert ? h("dd", { text: certText }) : null,
     h("dt", { text: "Cette page" }), h("dd", { text: a.via_proxy && !a.client_ip ? "vue à travers un proxy de confiance qui ne donne pas ton adresse : traitée comme Internet" : a.via_proxy ? `vue à travers un proxy de confiance (ton adresse : ${a.client_ip}${a.client_local ? ", réseau de la maison" : ", Internet"})` : `vue directement, depuis ${a.client_ip}${a.client_local ? " (réseau de la maison)" : " (Internet)"}` }));
   // Adresses privées traitées comme Internet : la box qui réécrit les adresses, un proxy non déclaré.
   const outside = (a.outside || []).length
     ? h("div", { class: "banner warn" }, h("span", { class: "grow" },
       h("strong", { text: "Adresses du réseau traitées comme Internet" }),
       h("ul", { class: "plain" }, a.outside.map((n) => h("li", { text: `${n.ip} : ${n.reason}, ${ago(n.last)}` }))),
-      "Double authentification exigée, admin/admin refusé depuis ces adresses. Si l'une est ton proxy, ajoute-la aux proxys de confiance."))
+      "Double authentification exigée, admin/admin refusé depuis ces adresses.",
+      a.outside.some((n) => n.declare) ? " Si le proxy non déclaré est le tien, ajoute-le aux proxys de confiance." : ""))
     : null;
   const wrap = h("div", {},
     h("section", { class: "panel" }, inGuide ? null : h("h2", { text: "Ce qui protège l'accès" }), checkList(false)),
     h("section", { class: "panel" }, h("h2", { text: "Réglages" }), outside, props, h("div", { class: "fold-inner" }), form,
       h("p", { class: "faint small", text: inGuide
-        ? "L'écoute et le certificat du serveur se règlent ensuite dans la section Réseau. Le proxy (nginx ou Apache), le domaine et Let's Encrypt : relance « sudo ./install.sh » sur le serveur, il propose de reconfigurer."
-        : "Le proxy (nginx ou Apache), le domaine, Let's Encrypt et le pare-feu : relance « sudo ./install.sh » sur le serveur, il propose de reconfigurer. L'écoute et le certificat se règlent juste en dessous." })));
+        ? "L'écoute et le certificat du serveur se règlent ensuite dans la section Réseau. L'accès depuis Internet (direct, nginx ou Apache), le domaine et Let's Encrypt : relance « sudo ./install.sh » sur le serveur, il propose de reconfigurer."
+        : "L'accès depuis Internet (direct, nginx ou Apache), le domaine, Let's Encrypt et le pare-feu : relance « sudo ./install.sh » sur le serveur, il propose de reconfigurer. L'écoute et le certificat se règlent juste en dessous." })));
   return wrap;
 }
 
@@ -746,6 +755,8 @@ function moveInk() {
     ink.style.top = "0"; ink.style.bottom = "0"; ink.style.height = "auto"; ink.style.right = "auto";
     ink.style.width = `${a.offsetWidth}px`;
     ink.style.transform = `translateX(${a.offsetLeft}px)`;
+    // Téléphone : la barre défile jusqu'à l'onglet ouvert.
+    $("#nav").scrollLeft = a.offsetLeft + a.offsetWidth / 2 - $("#nav").clientWidth / 2;
   } else {
     ink.style.width = ""; ink.style.right = "0"; ink.style.bottom = "";
     ink.style.height = `${a.offsetHeight}px`;

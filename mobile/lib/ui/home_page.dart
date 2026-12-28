@@ -1,9 +1,12 @@
 /// Écran principal : Appareils, Caméras, Journal, Compte ; bandeaux (admin/admin, reconnexion).
 library;
 
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../api/client.dart';
+import '../platform/platform.dart';
 import 'account_page.dart';
 import 'cameras_page.dart';
 import 'common.dart';
@@ -20,7 +23,30 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
-  int _tab = 0;
+  static const _journal = 2;
+
+  /// Une notification touchée ouvre le journal.
+  int _tab = openedPage == 'journal' ? _journal : 0;
+  late final StreamSubscription<void> _opened;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.client.alerts.clearBadge();
+    _opened = widget.client.alerts.opened.listen((_) {
+      if (!mounted) {
+        return;
+      }
+      Navigator.popUntil(context, (r) => r.isFirst);
+      setState(() => _tab = _journal);
+    });
+  }
+
+  @override
+  void dispose() {
+    unawaited(_opened.cancel());
+    super.dispose();
+  }
 
   static const _titles = ['Appareils', 'Caméras', 'Journal', 'Compte'];
 
@@ -35,12 +61,18 @@ class _HomePageState extends State<HomePage> {
         Expanded(
           child: client.welcome == null
               ? const Waiting('Connexion au serveur…')
-              : IndexedStack(index: _tab, children: [
-                  DevicesPage(client: client),
-                  CamerasPage(client: client, active: _tab == 1),
-                  _tab == 2 ? JournalPage(client: client) : const SizedBox.shrink(),
-                  AccountPage(client: client),
-                ]),
+              // Tablette, navigateur d'un PC : les cartes restent d'une largeur lisible.
+              : Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 760),
+                    child: IndexedStack(index: _tab, children: [
+                      DevicesPage(client: client),
+                      CamerasPage(client: client, active: _tab == 1),
+                      _tab == _journal ? JournalPage(client: client) : const SizedBox.shrink(),
+                      AccountPage(client: client),
+                    ]),
+                  ),
+                ),
         ),
       ]),
       bottomNavigationBar: NavigationBar(

@@ -24,7 +24,11 @@ class _HomeSmartAppState extends State<HomeSmartApp> {
   @override
   void initState() {
     super.initState();
-    _lifecycle = AppLifecycleListener(onHide: widget.client.pause, onShow: widget.client.resume);
+    _lifecycle = AppLifecycleListener(onHide: widget.client.pause, onShow: () {
+      widget.client
+        ..resume()
+        ..alerts.clearBadge();
+    });
   }
 
   @override

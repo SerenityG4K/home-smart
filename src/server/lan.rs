@@ -31,6 +31,8 @@ pub enum Outside {
     UndeclaredProxy,
     /// Un proxy de confiance qui ne nomme pas son client.
     SilentProxy,
+    /// La passerelle, déclarée proxy de confiance : ce qu'elle dit de son client ne prouve rien.
+    GatewayProxy,
 }
 
 impl Outside {
@@ -38,6 +40,7 @@ impl Outside {
         match self {
             Outside::Gateway => "la passerelle de ce réseau (box qui réécrit les adresses venues d'Internet, ou Docker)",
             Outside::UndeclaredProxy => "un proxy non déclaré (son vrai client est inconnu)",
+            Outside::GatewayProxy => "la passerelle de ce réseau, déclarée proxy de confiance : un visiteur d'Internet peut arriver avec son adresse",
             Outside::SilentProxy => "un proxy de confiance qui ne donne pas l'adresse de son client (X-Forwarded-For absent ou illisible)",
         }
     }
@@ -50,11 +53,13 @@ pub fn classify(ip: IpAddr, relayed: bool) -> Result<bool, Outside> {
     if !super::auth::is_local(ip) {
         return Ok(false);
     }
-    if relayed {
-        return Err(Outside::UndeclaredProxy);
-    }
+    // La box d'abord : un visiteur qu'elle amène peut ajouter un en-tête de proxy, et la page
+    // conseillerait alors de lui faire confiance.
     if !ip.is_loopback() && gateways().contains(&ip) {
         return Err(Outside::Gateway);
+    }
+    if relayed {
+        return Err(Outside::UndeclaredProxy);
     }
     Ok(true)
 }

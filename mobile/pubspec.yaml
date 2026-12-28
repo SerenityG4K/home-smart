@@ -41,6 +41,8 @@ dependencies:
   device_info_plus: ^13.3.0
   share_plus: ^13.3.1
   path_provider: ^2.1.6
+  # Fonctions du navigateur (app web du serveur).
+  web: ^1.1.2
 
 dev_dependencies:
   flutter_test:
@@ -104,3 +106,25 @@ flutter:
   #
   # For details regarding fonts from package dependencies,
   # see https://flutter.dev/to/font-from-package
+
+  assets:
+    - fonts/LICENSE-Roboto.txt
+    - fonts/LICENSE-DejaVu.txt
+    - fonts/LICENSE-NotoEmoji.txt
+
+  # Polices de l'app dans un navigateur (sans elles, il irait les chercher chez Google) ; Android et
+  # iPhone ont les leurs. Symboles : DejaVu Sans, réduite aux flèches, indices et pictogrammes.
+  fonts:
+    - family: Symboles
+      fonts:
+        - asset: fonts/symboles.ttf
+    - family: Emoji
+      fonts:
+        - asset: fonts/emoji.ttf
+    - family: Roboto
+      fonts:
+        - asset: fonts/roboto-regular.ttf
+        - asset: fonts/roboto-medium.ttf
+          weight: 500
+        - asset: fonts/roboto-bold.ttf
+          weight: 700

@@ -20,7 +20,9 @@ Restart=on-failure
 RestartSec=5
 # Exit code 75: restart asked by the web administration page (network settings changed).
 SuccessExitStatus=75
-RestartForceExitStatus=75
+# SIGHUP: a certificate renewed at the very start of the program, before it listens to that signal
+# (systemd takes it for a clean stop).
+RestartForceExitStatus=75 SIGHUP
 UMask=0077
 
 # Hardening: a dedicated user, no privileges, read-only system, nothing but its own folders.

@@ -13,11 +13,13 @@ pub mod connlog;
 mod http;
 pub mod lan;
 mod media;
+mod push;
 mod rpc;
 pub mod tls;
 pub mod totp;
 pub mod transfer;
 pub mod update;
+mod webapp;
 mod ws;
 
 use crate::hub::{Hub, Level, Source};
@@ -38,6 +40,10 @@ pub struct ServerSettings {
     pub listen: Vec<String>,
     #[serde(default)]
     pub tls: tls::TlsSettings,
+    /// Accès direct depuis Internet, sans proxy : le certificat reconnu du nom public, servi à qui
+    /// demande ce nom. Par l'adresse locale, le certificat de `tls` ne change pas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_tls: Option<tls::PublicTls>,
     /// Proxys dont on croit `X-Forwarded-For` (nginx, Apache sur la même machine par défaut).
     #[serde(default = "default_proxies")]
     pub trusted_proxies: Vec<IpAddr>,
@@ -57,7 +63,7 @@ fn default_proxies() -> Vec<IpAddr> {
 
 impl Default for ServerSettings {
     fn default() -> Self {
-        ServerSettings { listen: default_listen(), tls: tls::TlsSettings::Auto, trusted_proxies: default_proxies(), public_url: None }
+        ServerSettings { listen: default_listen(), tls: tls::TlsSettings::Auto, public_tls: None, trusted_proxies: default_proxies(), public_url: None }
     }
 }
 
@@ -140,6 +146,11 @@ impl ServerPaths {
     /// seul serveur à la fois par dossier, et `reset-admin` / `import` refusent de tourner pendant
     /// qu'il tourne (il garde ses comptes en mémoire et réécrirait par-dessus leur travail).
     pub fn lock(&self) -> Result<DataLock> {
+        self.lock_waiting(std::env::var_os("HOMESMART_WAIT_LOCK").is_some())
+    }
+
+    /// `wait` : redémarrage, l'ancien processus peut encore tenir le verrou quelques instants.
+    fn lock_waiting(&self, wait: bool) -> Result<DataLock> {
         std::fs::create_dir_all(&self.data).with_context(|| format!("dossier de données {}", self.data.display()))?;
         let path = self.data.join("server.lock");
         let mut options = std::fs::OpenOptions::new();
@@ -150,7 +161,7 @@ impl ServerPaths {
         // Redémarrage (page, mise à jour) : l'ancien processus libère le verrou en quittant.
         // Un seul verrouillage réussi : sous Windows, reverrouiller par le même fichier échoue
         // (le serveur relancé se croyait alors en double et s'arrêtait).
-        let deadline = std::env::var_os("HOMESMART_WAIT_LOCK").map(|_| std::time::Instant::now() + std::time::Duration::from_secs(20));
+        let deadline = wait.then(|| std::time::Instant::now() + std::time::Duration::from_secs(20));
         loop {
             match file.try_lock() {
                 Ok(()) => return Ok(DataLock(file)),
@@ -335,18 +346,24 @@ impl Server {
         let auth = auth::Auth::open(paths.accounts(), conns.clone(), Box::new(move |level, msg| alert_hub.log(level, Source::Security, "", msg)))?;
         let web = WebSettings::load(&paths.web_settings());
         let mut settings = settings;
-        let certs = match tls::Certs::load(&settings.tls, &paths.data) {
-            Ok(c) => c,
-            // Certificat réglé depuis la page et devenu illisible : celui de server.json, plutôt
-            // qu'un serveur qui ne démarre plus (et une page injoignable pour corriger).
-            Err(e) if web.tls.is_some() => {
-                let base = ServerSettings::read(&paths.settings);
-                hub.log(Level::Warning, Source::Security, "", format!("Certificat réglé depuis la page inutilisable ({e:#}) : retour à celui de l'installation"));
-                settings.tls = base.tls.clone();
-                tls::Certs::load(&settings.tls, &paths.data)?
-            }
-            Err(e) => return Err(e),
-        };
+        let public = settings.public_tls.clone();
+        let load = |t: &tls::TlsSettings| tls::Certs::load_with(t, public.as_ref(), &paths.data);
+        let mut certs = load(&settings.tls);
+        // Certificat réglé depuis la page et devenu illisible : celui de server.json, plutôt qu'un
+        // serveur qui ne démarre plus (et une page injoignable pour corriger).
+        if let (Err(e), true) = (&certs, web.tls.is_some()) {
+            hub.log(Level::Warning, Source::Security, "", format!("Certificat réglé depuis la page inutilisable ({e:#}) : retour à celui de l'installation"));
+            settings.tls = ServerSettings::read(&paths.settings).tls;
+            certs = load(&settings.tls);
+        }
+        // Celui de server.json aussi : l'auto-signé, que les clients demanderont d'accepter. Les
+        // programmations et les alarmes de la maison ne s'arrêtent pas pour un certificat.
+        if let (Err(e), true) = (&certs, settings.tls != tls::TlsSettings::Auto) {
+            hub.log(Level::Warning, Source::Security, "", format!("Certificat de server.json inutilisable ({e:#}) : certificat auto-signé à la place, jusqu'à ce qu'il soit corrigé et le serveur redémarré"));
+            settings.tls = tls::TlsSettings::Auto;
+            certs = load(&settings.tls);
+        }
+        let certs = certs?;
         let media = media::Media::new(&hub);
         let access = RwLock::new(web.apply(&settings));
         let listening = Mutex::new(settings.listen.clone());
@@ -379,6 +396,9 @@ impl Server {
                 ),
                 lan::Outside::UndeclaredProxy => format!(
                     "Connexions relayées par {ip}, un proxy absent des proxys de confiance, traitées comme venant d'Internet (le vrai client est inconnu) : double authentification exigée, admin/admin refusé. Si c'est ton proxy, déclare-le sur la page Réseau"
+                ),
+                lan::Outside::GatewayProxy => format!(
+                    "Connexions relayées par {ip}, la passerelle de ce réseau déclarée proxy de confiance, traitées comme venant d'Internet (un visiteur peut arriver avec son adresse et écrire ce qu'il veut) : double authentification exigée, admin/admin refusé"
                 ),
                 lan::Outside::SilentProxy => format!(
                     "Connexions relayées par {ip}, un proxy de confiance qui ne donne pas lisiblement l'adresse de son client, traitées comme venant d'Internet : double authentification exigée, admin/admin refusé. Règle-le pour qu'il envoie X-Forwarded-For (modèles dans docs/SERVER.md)"
@@ -571,12 +591,16 @@ impl Server {
 
     /// Comme `serve`, sur des sockets déjà ouvertes (essais : port choisi par le système).
     pub async fn serve_on(self: &Arc<Self>, listeners: Vec<tokio::net::TcpListener>) -> Result<()> {
-        let tls = self.certs.server_config()?;
+        let (tls, outside) = (self.certs.server_config()?, self.certs.outside_config()?);
+        tokio::spawn(push::run(self.clone()));
+        if self.settings.public_tls.is_some() {
+            tokio::spawn(watch_public_certificate(self.clone()));
+        }
         let mut tasks = Vec::new();
         for l in listeners {
             let addr = l.local_addr()?;
             self.hub.log(Level::Info, Source::System, "", format!("Serveur HomeSmart à l'écoute sur https://{addr} (certificat {} : {})", self.certs.mode(), self.certs.fingerprint()));
-            tasks.push(tokio::spawn(http::accept_loop(self.clone(), l, tls.clone())));
+            tasks.push(tokio::spawn(http::accept_loop(self.clone(), l, tls.clone(), outside.clone())));
         }
         for t in tasks {
             t.await.context("écoute")??;
@@ -596,29 +620,85 @@ impl Server {
     }
 }
 
+/// Certificat du nom public absent ou proche de sa fin : son renouvellement a échoué, et Let's
+/// Encrypt n'écrit plus pour le dire. Une alerte par jour, sinon l'adresse publique s'arrête sans bruit.
+async fn watch_public_certificate(server: Arc<Server>) {
+    loop {
+        if let Some(why) = server.certs.public_status(server.access().public_url.as_deref()).and_then(|s| public_certificate_problem(&s, chrono::Utc::now())) {
+            server.hub.log(Level::Warning, Source::Security, "", format!("{why}. Sur le serveur : « sudo certbot renew --cert-name homesmart » dit pourquoi"));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
+    }
+}
+
+fn public_certificate_problem(s: &tls::PublicStatus, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    if let Some(e) = &s.error {
+        return Some(format!("Certificat de l'adresse publique pas servi ({e}) : les navigateurs la refusent"));
+    }
+    let left = s.until? - now;
+    if left < chrono::Duration::zero() {
+        return Some("Le certificat de l'adresse publique a expiré : les navigateurs la refusent".into());
+    }
+    (left < chrono::Duration::days(10)).then(|| format!("Le certificat de l'adresse publique expire dans {} jour(s) et n'a pas été renouvelé", left.num_days()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_certificate_that_is_not_renewed_is_said() {
+        let now = chrono::Utc::now();
+        let s = |days: i64| tls::PublicStatus { cert: "c".into(), until: Some(now + chrono::Duration::days(days)), error: None };
+        assert_eq!(public_certificate_problem(&s(29), now), None);
+        assert!(public_certificate_problem(&s(5), now).unwrap().contains("5 jour"));
+        assert!(public_certificate_problem(&s(-1), now).unwrap().contains("expiré"));
+        assert!(public_certificate_problem(&tls::PublicStatus { error: Some("absent".into()), ..s(50) }, now).unwrap().contains("absent"));
+    }
+
+    /// Certificat de `server.json` inutilisable : la maison tourne quand même, avec l'auto-signé, et le
+    /// journal le dit.
+    #[tokio::test]
+    async fn a_bad_certificate_does_not_stop_the_house() {
+        let dir = std::env::temp_dir().join(format!("hs-cert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = Hub::new(dir.join("homesmart.json")).unwrap();
+        let paths = ServerPaths { data: dir.clone(), settings: dir.join("server.json"), logs: dir.clone() };
+        let settings = ServerSettings { tls: tls::TlsSettings::Files { cert: dir.join("absent.pem"), key: dir.join("absent.key") }, ..Default::default() };
+        let server = Server::new(hub.clone(), settings, paths, false).unwrap();
+        assert_eq!(server.certs.mode(), "auto");
+        assert!(hub.alerts_after(0).iter().any(|e| e.level == Level::Warning && e.message.contains("absent.pem")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Réglages d'avant : sans certificat public. Avec : relus tels quels.
+    #[test]
+    fn public_certificate_is_optional_in_the_settings() {
+        let old: ServerSettings = serde_json::from_str(r#"{ "listen": ["0.0.0.0:8130"], "tls": { "mode": "auto" } }"#).unwrap();
+        assert_eq!(old.public_tls, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("public_tls"));
+        let new: ServerSettings = serde_json::from_str(r#"{ "tls": { "mode": "auto" }, "public_tls": { "cert": "/etc/homesmart/tls/fullchain.pem", "key": "/etc/homesmart/tls/privkey.pem" } }"#).unwrap();
+        assert_eq!(new.public_tls.unwrap().cert, Path::new("/etc/homesmart/tls/fullchain.pem"));
+    }
 
     /// Serveur relancé (`HOMESMART_WAIT_LOCK`) : il prend le verrou dès qu'il est libre, attend
     /// tant que l'ancien le tient, et un dossier vraiment occupé reste refusé sans attente.
     #[test]
     fn relaunched_server_takes_the_lock() {
-        let dir = std::env::temp_dir().join(format!("hs-lock-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hs-lock-wait-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let paths = ServerPaths { data: dir.clone(), settings: dir.join("server.json"), logs: dir.clone() };
-        std::env::set_var("HOMESMART_WAIT_LOCK", "1");
-        let first = paths.lock().expect("verrou libre, pris du premier coup");
+        let first = paths.lock_waiting(true).expect("verrou libre, pris du premier coup");
         let held = std::sync::Arc::new(std::sync::Mutex::new(Some(first)));
         let release = held.clone();
         let t = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(600));
             release.lock().unwrap().take();
         });
-        let second = paths.lock().expect("pris dès que l'ancien le rend");
+        let second = paths.lock_waiting(true).expect("pris dès que l'ancien le rend");
         t.join().unwrap();
-        std::env::remove_var("HOMESMART_WAIT_LOCK");
-        assert!(paths.lock().is_err(), "occupé, sans attente : refusé");
+        assert!(paths.lock_waiting(false).is_err(), "occupé, sans attente : refusé");
         drop(second);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -4,10 +4,11 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
+import '../platform/platform.dart';
+import 'alerts.dart';
 import 'connection.dart';
 import 'ha.dart';
 import 'models.dart';
@@ -62,25 +63,36 @@ class CallError implements Exception {
   String toString() => message;
 }
 
+/// Rien reçu à temps.
+class _NoAnswer extends CallError {
+  _NoAnswer() : super('Pas de réponse du serveur');
+}
+
 class _Pending {
   _Pending(this.completer, this.timer);
   final Completer<Object?> completer;
   final Timer timer;
 }
 
-class _Download {
-  _Download(this.file, this.path);
-  final RandomAccessFile file;
-  final File path;
+class _Incoming {
+  _Incoming(this.file);
+  final Download file;
   int? size;
   int received = 0;
-  final Completer<File> done = Completer<File>();
+  final Completer<void> done = Completer<void>();
 }
 
 class HomeSmartClient extends ChangeNotifier {
-  HomeSmartClient({required this.store, required this.clientName, this.pollEvery = const Duration(seconds: 1)});
+  HomeSmartClient({required this.store, required this.clientName, this.pollEvery = const Duration(seconds: 1), DeviceAlerts? alerts, this.closePage = pageLogout, this.closeAgainAfter = const Duration(seconds: 15)}) : alerts = alerts ?? deviceAlerts;
 
   final ProfileStore store;
+
+  /// Notifications de cet appareil.
+  final DeviceAlerts alerts;
+
+  /// Navigateur : ferme cette session, tenue par le cookie de la page (`false` : serveur injoignable).
+  final Future<bool> Function(String session) closePage;
+  final Duration closeAgainAfter;
 
   /// Nom présenté au serveur, noté au journal avec chaque action : « HomeSmart Mobile (…) ».
   final String clientName;
@@ -109,18 +121,19 @@ class HomeSmartClient extends ChangeNotifier {
   /// Code de double authentification à joindre à la prochaine connexion par mot de passe.
   String? _code;
   String? _token;
-  WebSocket? _ws;
+  ServerLink? _ws;
   StreamSubscription<dynamic>? _sub;
   bool _paused = false;
   bool _disposed = false;
   int _nextId = 1;
   int _generation = 0;
   final Map<int, _Pending> _pending = {};
-  final Map<int, _Download> _downloads = {};
+  final Map<int, _Incoming> _downloads = {};
   final Map<String, int> _hashes = {};
   Timer? _poll;
   Timer? _retry;
   Timer? _soon;
+  Timer? _closeAgain;
   Duration _backoff = const Duration(milliseconds: 500);
   bool _polling = false;
   bool _pollAgain = false;
@@ -135,6 +148,10 @@ class HomeSmartClient extends ChangeNotifier {
   Stream<AudioChunk> get audio => _audio.stream;
 
   Endpoint? get endpoint {
+    final page = pageEndpoint;
+    if (page != null) {
+      return page;
+    }
     try {
       return Endpoint.parse(profile.server);
     } on EndpointError {
@@ -169,6 +186,13 @@ class HomeSmartClient extends ChangeNotifier {
   /// Réseaux parlés par le serveur lui-même ; vide s'il est trop ancien.
   List<NetView> nets = const [];
 
+  /// Appareils prévenus app fermée (`null` : pas encore lu, ou serveur trop ancien).
+  AlertsView? alertsView;
+
+  /// Ce qui empêche les alertes sur cet appareil, une fois regardé (`alertsChecked`).
+  AlertsBlock? alertsBlock;
+  bool alertsChecked = false;
+
   int get unreadAlerts => journal.where((e) => e.important && e.id > alertsSeen).length;
 
   // ---- Session -----------------------------------------------------------------------------
@@ -176,6 +200,17 @@ class HomeSmartClient extends ChangeNotifier {
   Future<void> start() async {
     profile = await store.load();
     _token = await store.loadToken();
+    final unfinished = await store.loadUnfinishedLogout();
+    if (unfinished != null) {
+      final closed = await _finishLogout(unfinished);
+      // Une autre session, ouverte depuis dans un autre onglet, reste.
+      if (_token == null || _pageId == unfinished || _pageId.isEmpty) {
+        _token = null;
+        await store.saveToken('');
+        _setState(LinkState(LinkPhase.loggedOut, reason: closed ? null : unfinishedLogout));
+        return;
+      }
+    }
     if (_token != null && endpoint != null) {
       _connect();
     } else {
@@ -184,9 +219,10 @@ class HomeSmartClient extends ChangeNotifier {
     }
   }
 
-  /// Connexion par identifiant et mot de passe. Lance `EndpointError` si l'adresse est refusée.
+  /// Connexion par identifiant et mot de passe. Lance `EndpointError` si l'adresse est refusée
+  /// (dans un navigateur, c'est toujours celle de la page).
   Future<void> login({required String server, required String user, required String password, required bool remember}) async {
-    final ep = Endpoint.parse(server);
+    final ep = pageEndpoint ?? Endpoint.parse(server);
     profile
       ..server = ep.display
       ..user = user.trim()
@@ -233,10 +269,53 @@ class HomeSmartClient extends ChangeNotifier {
 
   /// Ferme la session : le jeton est révoqué sur le serveur.
   Future<void> logout() async {
+    final session = _pageId;
+    if (pageSession) {
+      // Noté en premier : la page peut être fermée avant la fin.
+      await store.saveUnfinishedLogout(session);
+    }
+    final reached = online;
+    // Sans session, plus d'alertes : le serveur oublie cet appareil, et le navigateur aussi.
+    await store.saveAlerts(null);
+    try {
+      await alerts.disable();
+    } catch (_) {
+      // Le serveur ne lui enverra plus rien de toute façon.
+    }
     if (online) {
       _sendJson(ClientMsg.logout());
     }
-    await _endSession(null);
+    final closed = await _finishLogout(session);
+    await _endSession(closed ? (pageSession || reached ? null : forgottenHere) : unfinishedLogout);
+  }
+
+  /// Navigateur : identifiant abrégé de la session de la page (vide : pas encore connu).
+  String get _pageId => switch (_token?.split(':')) { ['cookie', final id] => id, _ => '' };
+
+  static const forgottenHere = 'Serveur injoignable : cet appareil a oublié sa session, mais elle reste dans la liste du serveur jusqu\'à son expiration.';
+
+  static const unfinishedLogout = 'Serveur injoignable : ta session n\'est pas encore fermée. Laisse cette page ouverte, elle le sera dès qu\'il répondra.';
+
+  /// Navigateur : ferme la session de la page, et recommence tant que le serveur ne répond pas. Seul lui
+  /// peut effacer le cookie : sans cela, la personne suivante sur cet ordinateur pourrait la reprendre.
+  /// Seulement celle-là : une nouvelle a pu s'ouvrir entre-temps, ici ou dans un autre onglet.
+  Future<bool> _finishLogout(String session) async {
+    _closeAgain?.cancel();
+    await store.saveUnfinishedLogout(session);
+    if (await closePage(session)) {
+      if (await store.loadUnfinishedLogout() == session) {
+        await store.saveUnfinishedLogout(null);
+      }
+      if (!_disposed && state.phase == LinkPhase.loggedOut && state.reason == unfinishedLogout) {
+        _setState(const LinkState(LinkPhase.loggedOut));
+      }
+      return true;
+    }
+    if (!_disposed) {
+      _closeAgain?.cancel();
+      _closeAgain = Timer(closeAgainAfter, () => _finishLogout(session));
+    }
+    return false;
   }
 
   /// L'app passe en arrière-plan : la connexion est fermée (batterie), reprise au retour.
@@ -279,6 +358,7 @@ class HomeSmartClient extends ChangeNotifier {
     haDevices = const [];
     haSupported = false;
     nets = const [];
+    alertsView = null;
     journal.clear();
     journalLoaded = false;
     journalLastId = 0;
@@ -307,25 +387,37 @@ class HomeSmartClient extends ChangeNotifier {
     }
     () async {
       try {
-        final (ws, _) = await openSocket(ep, pin);
+        final login = password == null ? null : ClientMsg.login(profile.user, password, clientName, _remember, code: _code);
+        // Navigateur : le mot de passe passe par la page, qui reçoit la session dans un cookie ;
+        // le canal, ouvert ensuite, la reprend (jeton vide : celui du cookie).
+        final viaPage = pageSession && login != null;
+        var (msg, opened) = viaPage ? await pageLogin(login) : (null, '');
         if (gen != _generation || _disposed) {
-          await ws.close();
+          // Abandonnée pendant que le serveur l'acceptait : la session ouverte pour rien est fermée.
+          if (viaPage && msg == null && opened.isNotEmpty) {
+            unawaited(_finishLogout(opened));
+          }
           return;
         }
-        _ws = ws;
-        final first = Completer<Map<String, Object?>>();
-        _sub = ws.listen(
-          (data) => _onData(gen, data, first),
-          onDone: () => _onClosed(gen, first, ws.closeReason),
-          onError: (Object e) => _onClosed(gen, first, '$e'),
-          cancelOnError: true,
-        );
-        _sendJson(password != null
-            ? ClientMsg.login(profile.user, password, clientName, _remember, code: _code)
-            : ClientMsg.resume(token!, clientName));
-        final msg = await first.future.timeout(const Duration(seconds: 20));
-        if (gen != _generation) {
-          return;
+        if (msg == null) {
+          final ws = await openLink(ep, pin);
+          if (gen != _generation || _disposed) {
+            await ws.close();
+            return;
+          }
+          _ws = ws;
+          final first = Completer<Map<String, Object?>>();
+          _sub = ws.messages.listen(
+            (data) => _onData(gen, data, first),
+            onDone: () => _onClosed(gen, first, ws.closeReason),
+            onError: (Object e) => _onClosed(gen, first, '$e'),
+            cancelOnError: true,
+          );
+          _sendJson(!pageSession && login != null ? login : ClientMsg.resume(pageSession ? '' : token!, clientName));
+          msg = await first.future.timeout(const Duration(seconds: 20));
+          if (gen != _generation) {
+            return;
+          }
         }
         switch (msg['t']) {
           case 'welcome':
@@ -376,13 +468,15 @@ class HomeSmartClient extends ChangeNotifier {
 
   Future<void> _onWelcome(Welcome w, {required bool loggedIn}) async {
     welcome = w;
-    _token = w.token;
+    // Navigateur : le serveur ne remet pas le jeton ; ce mot dit seulement qu'une session existe.
+    final token = pageSession ? 'cookie:${w.session}' : w.token;
+    _token = token;
     _password = null;
     _code = null;
     _backoff = const Duration(milliseconds: 500);
     _hashes.clear();
     if (loggedIn) {
-      await store.saveToken(_remember ? w.token : '');
+      await store.saveToken(_remember || pageSession ? token : '');
     }
     _setState(const LinkState(LinkPhase.online));
     if (_watch.isNotEmpty) {
@@ -392,6 +486,7 @@ class HomeSmartClient extends ChangeNotifier {
     _poll = Timer.periodic(pollEvery, (_) => refresh());
     unawaited(refresh());
     unawaited(syncJournal());
+    unawaited(syncAlerts(loggedIn: loggedIn));
   }
 
   void _scheduleRetry() {
@@ -425,9 +520,6 @@ class HomeSmartClient extends ChangeNotifier {
     }
     _pending.clear();
     for (final d in _downloads.values) {
-      try {
-        d.file.closeSync();
-      } catch (_) {}
       if (!d.done.isCompleted) {
         d.done.completeError(CallError(why));
       }
@@ -445,6 +537,10 @@ class HomeSmartClient extends ChangeNotifier {
       first.completeError(NetworkFailure(why?.isNotEmpty == true ? why! : 'connexion fermée par le serveur'));
       return;
     }
+    _dropLink(why);
+  }
+
+  void _dropLink(String? why) {
     _closeSocket();
     if (_token != null && !_paused) {
       _setState(LinkState(LinkPhase.offline, reason: why?.isNotEmpty == true ? why : 'connexion perdue'));
@@ -546,7 +642,7 @@ class HomeSmartClient extends ChangeNotifier {
   void _sendJson(Map<String, Object?> msg) {
     final ws = _ws;
     if (ws != null) {
-      ws.add(jsonEncode(msg));
+      ws.send(jsonEncode(msg));
     }
   }
 
@@ -560,7 +656,7 @@ class HomeSmartClient extends ChangeNotifier {
       Timer(timeout, () {
         final p = _pending.remove(id);
         if (p != null && !p.completer.isCompleted) {
-          p.completer.completeError(CallError('Pas de réponse du serveur'));
+          p.completer.completeError(_NoAnswer());
         }
       }),
     );
@@ -584,6 +680,7 @@ class HomeSmartClient extends ChangeNotifier {
       return;
     }
     _polling = true;
+    final gen = _generation;
     try {
       final keys = [
         for (final m in const ['devices_brief', 'cameras', 'session', 'freebox_paired', 'ha', 'ha_devices', 'native']) GetKey(m, const [], _hashes[m] ?? 0),
@@ -607,6 +704,11 @@ class HomeSmartClient extends ChangeNotifier {
       }
       if (changed) {
         _notify();
+      }
+    } on _NoAnswer {
+      // Canal mort sans être fermé (réseau changé, serveur figé) : un navigateur ne le dit pas.
+      if (gen == _generation) {
+        _dropLink('le serveur ne répond plus');
       }
     } catch (_) {
       // Connexion perdue : la reconnexion relira tout.
@@ -808,13 +910,13 @@ class HomeSmartClient extends ChangeNotifier {
   /// Son du direct, ou de la relecture (envoyé sur le canal tant qu'il est demandé).
   Future<void> listen(String id, bool on, {bool playback = false}) => call('listen', [id, playback, on]);
 
-  /// Capture prise par le serveur, téléchargée dans `dir`.
-  Future<File> snapshot(String id, Directory dir) async {
+  /// Capture prise par le serveur, puis téléchargée.
+  Future<SavedFile> snapshot(String id) async {
     final path = await call('camera_snapshot', [id], const Duration(seconds: 30));
     if (path is! String) {
       throw CallError('Capture impossible');
     }
-    return download(path, dir);
+    return download(path, 'captures');
   }
 
   // ---- Enregistrements ---------------------------------------------------------------------
@@ -853,34 +955,23 @@ class HomeSmartClient extends ChangeNotifier {
   // ---- Fichiers ----------------------------------------------------------------------------
 
   /// Télécharge un fichier du serveur (dossiers d'export et de capture seulement).
-  Future<File> download(String serverPath, Directory dir) async {
-    final name = serverPath.split(RegExp(r'[\\/]')).last;
-    await dir.create(recursive: true);
-    var file = File('${dir.path}${Platform.pathSeparator}$name');
-    for (var n = 2; await file.exists(); n++) {
-      final dot = name.lastIndexOf('.');
-      final stem = dot > 0 ? name.substring(0, dot) : name;
-      final ext = dot > 0 ? name.substring(dot) : '';
-      file = File('${dir.path}${Platform.pathSeparator}$stem ($n)$ext');
-    }
-    final raf = await file.open(mode: FileMode.write);
+  Future<SavedFile> download(String serverPath, String folder) async {
+    final file = await startDownload(folder, serverPath.split(RegExp(r'[\\/]')).last);
     // Le client choisit le numéro du transfert : ses morceaux peuvent arriver avant la réponse.
     final transfer = _nextId++;
-    final dl = _Download(raf, file);
+    final dl = _Incoming(file);
+    // Coupé avant la réponse du serveur, le transfert échoue sans que personne l'attende encore.
+    dl.done.future.ignore();
     _downloads[transfer] = dl;
     try {
       final r = await call('download', [serverPath, transfer], const Duration(seconds: 60));
       dl.size = r is Map && r['size'] is num ? (r['size'] as num).toInt() : 0;
       _checkDownload(transfer);
-      return await dl.done.future.timeout(const Duration(minutes: 3));
+      await dl.done.future.timeout(const Duration(minutes: 3));
+      return await file.finish();
     } catch (e) {
       _downloads.remove(transfer);
-      try {
-        raf.closeSync();
-      } catch (_) {}
-      if (await file.exists()) {
-        await file.delete();
-      }
+      await file.abandon();
       rethrow;
     }
   }
@@ -891,14 +982,12 @@ class HomeSmartClient extends ChangeNotifier {
       return;
     }
     try {
-      dl.file
-        ..setPositionSync(c.offset)
-        ..writeFromSync(c.data);
+      dl.file.write(c.offset, c.data);
       dl.received += c.data.length;
     } catch (e) {
       _downloads.remove(c.transfer);
       if (!dl.done.isCompleted) {
-        dl.done.completeError(CallError('Écriture de ${dl.path.path} impossible'));
+        dl.done.completeError(CallError('Fichier impossible à enregistrer sur cet appareil'));
       }
       return;
     }
@@ -912,8 +1001,94 @@ class HomeSmartClient extends ChangeNotifier {
       return;
     }
     _downloads.remove(transfer);
-    dl.file.closeSync();
-    dl.done.complete(dl.path);
+    dl.done.complete();
+  }
+
+  // ---- Alertes, app fermée -----------------------------------------------------------------
+
+  /// Relit l'état des alertes, et remet d'accord le navigateur et le serveur.
+  Future<void> syncAlerts({bool loggedIn = false}) async {
+    try {
+      final wish = await store.loadAlerts();
+      alertsBlock = await alerts.blocked();
+      alertsChecked = true;
+      final now = await alerts.current();
+      alertsView = AlertsView.of(await call('push_state', [now?.endpoint]));
+      _notify();
+      final view = alertsView;
+      if (wish == null || view == null || alertsBlock != null || view.current != null) {
+        return;
+      }
+      if (now?.endpoint != wish.endpoint || loggedIn) {
+        // Abonnement renouvelé par le navigateur, ou session rouverte par mot de passe (la
+        // précédente, fermée d'ailleurs, a emporté les alertes de cet appareil) : on les remet.
+        await _subscribe(AlertLevel.of(wish.level), await alerts.enable(view.key));
+      } else {
+        // Retiré depuis un autre appareil.
+        await store.saveAlerts(null);
+        await alerts.disable();
+      }
+    } on CallError {
+      // Serveur plus ancien, ou coupure : l'état sera relu.
+    } on AlertsFailure {
+      // Le navigateur ne veut plus : la page Alertes le montre.
+    }
+  }
+
+  Future<void> _subscribe(AlertLevel level, PushKeys k) async {
+    alertsView = AlertsView.of(await call('push_subscribe', [
+      {'endpoint': k.endpoint, 'p256dh': k.p256dh, 'auth': k.auth},
+      level.wire,
+    ]));
+    await store.saveAlerts(AlertsWish(k.endpoint, level.wire));
+    _notify();
+  }
+
+  /// Active les alertes sur cet appareil, ou change ce qu'il reçoit. À appeler depuis un appui.
+  Future<void> enableAlerts(AlertLevel level) async {
+    final key = alertsView?.key;
+    if (key == null) {
+      throw CallError('Pas connecté au serveur');
+    }
+    try {
+      await _subscribe(level, await alerts.enable(key));
+    } on AlertsFailure catch (e) {
+      alertsBlock = e.block ?? alertsBlock;
+      _notify();
+      rethrow;
+    }
+  }
+
+  Future<void> disableAlerts() async {
+    final mine = alertsView?.current;
+    if (mine != null) {
+      await removeAlertsDevice(mine.id);
+    }
+    await store.saveAlerts(null);
+    await alerts.disable();
+  }
+
+  Future<void> removeAlertsDevice(String id) async {
+    await call('push_remove', [id]);
+    alertsView = AlertsView.of(await call('push_state', [(await alerts.current())?.endpoint]));
+    _notify();
+  }
+
+  /// Une alerte pour cet appareil ; échoue si son service de notifications la refuse.
+  Future<void> testAlert() async {
+    final id = alertsView?.current?.id;
+    Future<void> send() => call('push_test', [alertsView?.current?.id], const Duration(seconds: 40));
+    try {
+      await send();
+    } on CallError {
+      // Abonnement mort (le navigateur l'avait rompu) : renouvelé si possible, sinon montré coupé.
+      await syncAlerts();
+      final now = alertsView?.current?.id;
+      if (now == null || now == id) {
+        rethrow;
+      }
+      await send();
+    }
   }
 
   // ---- Compte ------------------------------------------------------------------------------
@@ -943,6 +1118,7 @@ class HomeSmartClient extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _retry?.cancel();
+    _closeAgain?.cancel();
     _closeSocket();
     unawaited(_frames.close());
     unawaited(_audio.close());

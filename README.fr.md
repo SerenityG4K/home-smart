@@ -50,9 +50,12 @@ HomeSmart est un **serveur** et un **client léger** :
 - une page web d'administration est servie sur `https://<serveur>:8130/admin` ; elle guide la
   première configuration (ton mot de passe, **double authentification**, accès depuis Internet) ;
 - sous Linux, une seule commande installe le serveur en posant quelques questions, dont l'accès
-  depuis Internet par nginx ou Apache avec un certificat Let's Encrypt ;
+  depuis Internet en direct sur un seul port, ou par nginx ou Apache, avec un certificat Let's Encrypt ;
 - serveur et client se **mettent à jour** depuis les releases signées : la page d'administration
   (ou la nuit, si tu l'actives) pour le serveur, un bandeau pour le client ;
+- l'**app web**, à l'adresse même du serveur, est la même app dans n'importe quel navigateur : posée
+  sur l'écran d'accueil d'un iPhone ou d'un Android, elle te **prévient même fermée** (il faut un nom de
+  domaine avec un certificat reconnu) ;
 - l'**app mobile** (Android et iPhone, `mobile/`) est un deuxième client léger : appareils, caméras en
   direct, journal et alertes, mêmes comptes et même vérification du certificat. Voir
   **[mobile/README.md](mobile/README.md)** (en anglais).
@@ -74,7 +77,7 @@ curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/in
 ```
 
 Le script télécharge le serveur, vérifie son empreinte, puis pose ses questions (accès local ou
-Internet par nginx / Apache, FFmpeg, fail2ban, fuseau horaire de la maison si la machine est en
+Internet en direct ou par nginx / Apache, FFmpeg, fail2ban, fuseau horaire de la maison si la machine est en
 UTC…). À la fin, il vérifie que le serveur répond vraiment (sinon il dit pourquoi), puis affiche
 l'adresse de la page d'administration (`https://<serveur>:8130/admin`) et l'empreinte du certificat :
 connecte-toi avec admin / admin, la page te guide (ton mot de passe, la double authentification,
@@ -98,6 +101,23 @@ Au premier lancement, indique l'adresse du serveur et compare l'empreinte affich
 par l'installation. Quand une nouvelle version sort, un bandeau propose de l'installer : le client
 la vérifie (signature, empreinte), remplace ses programmes, redémarre le serveur de ce PC s'il en a
 un, puis se relance.
+
+### Sur le téléphone : l'app web
+
+Rien à télécharger, ni boutique ni compte développeur : ouvre l'adresse de ton serveur
+(`https://maison.example.com`) dans le navigateur du téléphone, puis
+
+- **iPhone, iPad** (iOS 16.4 ou plus récent) : Partager › **Sur l'écran d'accueil**, et ouvre HomeSmart
+  depuis là ;
+- **Android, PC** : menu du navigateur › **Installer l'application**.
+
+Connecte-toi là avec ton compte.
+
+Dans **Compte › Alertes**, « Prévenir cet appareil » active les notifications : urgences seulement
+(chute, appel à l'aide, garde-fou qui coupe…), ou les avertissements aussi. Elles arrivent app fermée.
+Apple, Google ou Mozilla les transporte, chiffrées de chez toi jusqu'au téléphone. Il faut pour ça un
+nom de domaine avec un certificat reconnu : voir
+[docs/SERVER.md](docs/SERVER.md#the-web-app-and-its-alerts).
 
 ### App Android
 

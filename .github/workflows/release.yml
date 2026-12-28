@@ -55,9 +55,33 @@ jobs:
             exit 1
           fi
 
+  # L'app web (le même code que l'app du téléphone), mise dans le serveur à la compilation.
+  web:
+    name: App web
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Flutter ${{ env.FLUTTER_VERSION }}
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$HOME/flutter"
+          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+          "$HOME/flutter/bin/flutter" --disable-analytics
+      - name: Compilation
+        run: |
+          (cd mobile && flutter pub get --enforce-lockfile)
+          bash mobile/tool/build-web.sh
+          tar -cf web-app.tar -C src/server/web/app .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: web
+          path: web-app.tar
+          if-no-files-found: error
+
   server:
     name: Serveur Linux ${{ matrix.arch }}
-    needs: check
+    needs: [check, web]
     strategy:
       # Une architecture qui échoue n'annule pas l'autre.
       fail-fast: false
@@ -69,14 +93,24 @@ jobs:
             runner: ubuntu-22.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    env:
+      HOMESMART_WEB_APP: required
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: web
+      - name: App web, à sa place
+        run: tar -xf web-app.tar -C src/server/web/app
       - name: "Rust (rustup des machines GitHub, sans cache : rien d'une exécution précédente)"
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: Outils de compilation, et FFmpeg pour les essais de relecture
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config ffmpeg
       - name: Tests du serveur
-        run: cargo test --release --no-default-features --features server --lib
+        run: |
+          cargo test --release --no-default-features --features server --lib
+          # Jeton Cloudflare et enregistrement DNS (faux Cloudflare local ; chiffrement systemd réel).
+          sudo python3 deploy/linux/tests/homesmart_dns.py
       # Hors de Windows, ONNX Runtime (la bibliothèque de calcul de l'IA) n'est pas dans le programme :
       # il la prend chez Microsoft au premier usage. Ici, en vrai : téléchargée, vérifiée, chargée, un
       # petit modèle calculé.
@@ -94,7 +128,7 @@ jobs:
           mkdir -p "$d"
           cp target/release/homesmart-server target/release/homesmart-cli "$d/"
           cp deploy/linux/install.sh deploy/linux/homesmart.service deploy/linux/homesmart-update.service \
-             deploy/linux/homesmart-update.path deploy/linux/homesmart-admin "$d/"
+             deploy/linux/homesmart-update.path deploy/linux/homesmart-admin deploy/linux/homesmart-dns "$d/"
           cp -r deploy/linux/logrotate deploy/linux/fail2ban "$d/"
           cp docs/SERVER.md LICENSE "$d/"
           chmod 0755 "$d/install.sh" "$d/homesmart-server" "$d/homesmart-cli"
@@ -128,11 +162,18 @@ jobs:
 
   windows:
     name: Client Windows
-    needs: check
+    needs: [check, web]
     runs-on: windows-latest
     timeout-minutes: 90
+    env:
+      HOMESMART_WEB_APP: required
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: web
+      - name: App web, à sa place
+        run: tar -xf web-app.tar -C src/server/web/app
       - name: "Rust (rustup des machines GitHub, sans cache : rien d'une exécution précédente)"
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - name: Compilation (client, serveur local, CLI)
@@ -243,7 +284,7 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           cp deploy/linux/get.sh dist/install-server.sh
-          rm -f dist/a-signer.apk
+          rm -f dist/a-signer.apk dist/web-app.tar
           mkdir tools
           tar -xzf dist/homesmart-server-linux-x86_64.tar.gz -C tools
           cd dist
@@ -314,6 +355,7 @@ jobs:
           . ./essai.sh
           installe --open-firewall --with-fail2ban
           page https://127.0.0.1:8130/admin
+          page https://127.0.0.1:8130/app/
           homesmart-server --version | grep -F "$VERSION" || rate "ce n'est pas la version $VERSION"
           systemctl is-active homesmart homesmart-update.path fail2ban || rate "un service ne tourne pas"
           grep -F "$(empreinte)" install.log || rate "l'empreinte affichée n'est pas celle du certificat"
@@ -394,8 +436,21 @@ jobs:
           sudo systemctl disable --now nginx
           installe --reconfigure --access apache --domain maison.example.com --agree-tos --no-lan
           page "${public[@]}"
+          # En direct sur le port 8130 : le certificat reconnu pour le nom public, celui de la maison sinon.
+          sudo systemctl disable --now apache2
+          empreinte() { openssl s_client -connect 127.0.0.1:8130 "$@" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256; }
+          maison="$(empreinte -noservername)"
+          installe --reconfigure --access direct --domain maison.example.com --agree-tos
+          sudo cat /etc/homesmart/test-cert/fullchain.pem > reconnu.pem
+          curl -fsS --max-time 10 --cacert reconnu.pem --resolve maison.example.com:8130:127.0.0.1 https://maison.example.com:8130/admin | grep -qi homesmart || rate "le nom public n'a pas son certificat"
+          [ "$(empreinte -noservername)" = "$maison" ] || rate "le certificat de la maison a changé"
+          [ "$(sudo stat -c '%U:%G %a' /etc/homesmart/tls-public/privkey.pem)" = "root:homesmart 640" ] || rate "droits de la clé publique"
+          # Une mise à jour garde l'accès direct ; un autre choix le retire.
+          installe
+          curl -fsS --max-time 10 --cacert reconnu.pem --resolve maison.example.com:8130:127.0.0.1 https://maison.example.com:8130/admin >/dev/null || rate "accès direct perdu à la mise à jour"
           installe --reconfigure --access lan
           page https://127.0.0.1:8130/admin
+          if sudo test -e /etc/homesmart/tls-public || test -e /usr/local/sbin/homesmart-dns; then rate "l'accès direct est resté"; fi
           if curl -fsSk --max-time 5 "${public[@]}" 2>/dev/null | grep -i homesmart; then rate "l'ancien accès par Apache est resté ouvert"; fi
 
   sign:
@@ -469,7 +524,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
         run: |
-          cat > notes.md <<EOF
+          # Nouveautés écrites pour cette version, s'il y en a ; puis comment l'installer.
+          if [ -f "docs/notes/$VERSION.md" ]; then { cat "docs/notes/$VERSION.md"; printf '\n## Installation\n\n'; } > notes.md; fi
+          cat >> notes.md <<EOF
           **Serveur (Linux, x86_64 ou ARM 64 bits)** — installation ou mise à jour en une commande :
 
           \`\`\`
@@ -481,6 +538,8 @@ jobs:
           **Client de bureau** : \`homesmart-windows-x86_64.zip\` (Windows, avec le serveur local) ou \`homesmart-client-linux-x86_64.tar.gz\`. Il signale lui-même les versions suivantes.
 
           **Ligne de commande** : \`homesmart-cli\` est dans \`homesmart-windows-x86_64.zip\` (Windows) et installée avec le serveur (Linux).
+
+          **App web** (iPhone, Android, ordinateur) : rien à installer, elle est dans le serveur, à l'adresse \`https://ADRESSE-DU-SERVEUR:8130/app/\`.
 
           **App Android** (Android 7 ou plus récent) : ouvre cette page sur le téléphone, télécharge \`homesmart-android.apk\` et ouvre-le ; Android demande une fois d'autoriser cette source. Les versions suivantes s'installent par-dessus, sans rien perdre.
 

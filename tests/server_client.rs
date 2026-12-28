@@ -198,6 +198,62 @@ async fn thin_client_drives_the_server() {
     remote.logout();
     until("déconnecté", 5, || matches!(remote.state(), LinkState::LoggedOut { .. }).then_some(())).await;
 
+    // Une requête dont la fin n'arrive jamais (lue plus bas).
+    let unfinished = tokio::spawn(never_finished(port, pin.clone()));
+
+    // App web : servie par le serveur, avec sa propre politique ; la session tient dans un cookie que
+    // la page ne lit pas, et n'ouvre ni la page d'administration, ni un canal venu d'ailleurs.
+    let app = https(port, pin.clone(), "GET", "/app/", &[], "").await;
+    assert!(app.contains("content-security-policy: default-src 'none'") || app.starts_with("HTTP/1.1 404"), "{}", &app[..app.len().min(600)]);
+    let ask = format!(r#"{{"t":"login","user":"maison","password":"Cheval-Batterie-42","client":"HomeSmart Web (essai)","remember":true,"protocol":{}}}"#, homesmart::api::PROTOCOL);
+    let refused = https(port, pin.clone(), "POST", "/api/app/login", &[("Origin", "https://pirate.example"), ("X-HomeSmart", "1")], &ask).await;
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    assert!(https(port, pin.clone(), "POST", "/api/app/login", &[], &ask).await.starts_with("HTTP/1.1 403"), "sans notre en-tête");
+    let ours = format!("https://127.0.0.1:{port}");
+    let said = https(port, pin.clone(), "POST", "/api/app/login", &[("Origin", &ours), ("X-HomeSmart", "1")], &ask).await;
+    assert!(said.starts_with("HTTP/1.1 200") && said.contains("HttpOnly") && said.contains("Max-Age=7776000"), "{said}");
+    let cookie = said.split("__Host-hs_app=").nth(1).and_then(|c| c.split(';').next()).map(|c| format!("__Host-hs_app={c}")).expect("cookie");
+    assert!(!said.split("\r\n\r\n").nth(1).unwrap().contains(cookie.split('=').nth(1).unwrap()), "le jeton n'est pas dans la réponse");
+    assert!(https(port, pin.clone(), "GET", "/api/auth/me", &[("Cookie", &cookie)], "").await.starts_with("HTTP/1.1 401"), "pas la page d'administration");
+    assert_eq!(resume_with(port, pin.clone(), Some(&ours), Some(&cookie)).await["t"], "welcome");
+    assert_eq!(resume_with(port, pin.clone(), Some(&ours), None).await["t"], "denied");
+    assert_eq!(resume_with(port, pin.clone(), None, Some(&cookie)).await["t"], "denied", "cookie sans page");
+    let said = https(port, pin.clone(), "POST", "/api/app/logout", &[("Origin", &ours), ("X-HomeSmart", "1"), ("Cookie", &cookie)], "").await;
+    assert!(said.starts_with("HTTP/1.1 200") && said.contains("Max-Age=0"), "{said}");
+    assert_eq!(resume_with(port, pin.clone(), Some(&ours), Some(&cookie)).await["t"], "denied", "session fermée");
+
+    // Déconnexion demandée hors ligne et finie plus tard : elle ne ferme que la session d'alors.
+    let session_of = |said: &str| serde_json::from_str::<serde_json::Value>(said.split("\r\n\r\n").nth(1).unwrap()).unwrap()["session"].as_str().unwrap().to_string();
+    let cookie_of = |said: &str| said.split("__Host-hs_app=").nth(1).and_then(|c| c.split(';').next()).map(|c| format!("__Host-hs_app={c}")).expect("cookie");
+    let app = [("Origin", ours.as_str()), ("X-HomeSmart", "1")];
+    let old = https(port, pin.clone(), "POST", "/api/app/login", &app, &ask).await;
+    let new = https(port, pin.clone(), "POST", "/api/app/login", &app, &ask).await;
+    let (old_cookie, new_cookie) = (cookie_of(&old), cookie_of(&new));
+    let late = https(port, pin.clone(), "POST", "/api/app/logout", &[app[0], app[1], ("Cookie", &new_cookie)], &format!(r#"{{"session":"{}"}}"#, session_of(&old))).await;
+    assert!(late.starts_with("HTTP/1.1 200") && !late.contains("set-cookie"), "{late}");
+    assert_eq!(resume_with(port, pin.clone(), Some(&ours), Some(&old_cookie)).await["t"], "denied");
+    assert_eq!(resume_with(port, pin.clone(), Some(&ours), Some(&new_cookie)).await["t"], "welcome");
+    let done = https(port, pin.clone(), "POST", "/api/app/logout", &[app[0], app[1], ("Cookie", &new_cookie)], &format!(r#"{{"session":"{}"}}"#, session_of(&new))).await;
+    assert!(done.contains("Max-Age=0"), "{done}");
+
+    // Le même jeton sous le nom du cookie de la page d'administration : refusé. Session révoquée : le
+    // canal ouvert se ferme aussitôt.
+    let said = https(port, pin.clone(), "POST", "/api/app/login", &[("Origin", &ours), ("X-HomeSmart", "1")], &ask).await;
+    let cookie = said.split("__Host-hs_app=").nth(1).and_then(|c| c.split(';').next()).map(|c| format!("__Host-hs_app={c}")).expect("cookie");
+    assert!(https(port, pin.clone(), "GET", "/api/auth/me", &[("Cookie", &cookie.replace("hs_app", "hs_session"))], "").await.starts_with("HTTP/1.1 401"));
+    let mut ws = open_with(port, pin.clone(), Some(&ours), Some(&cookie)).await;
+    let welcome = next_text(&mut ws).await;
+    assert_eq!(welcome["t"], "welcome");
+    let started = Instant::now();
+    server.auth.revoke("maison", welcome["session"].as_str().unwrap(), &homesmart::server::auth::Origin::local("essai")).unwrap();
+    while next_text(&mut ws).await["t"] != "closed" {}
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+
+    // Corps démesuré, ou jamais envoyé : la connexion n'est pas gardée.
+    let big = "x".repeat(70_000);
+    assert!(https(port, pin.clone(), "POST", "/api/app/login", &[("X-HomeSmart", "1")], &big).await.starts_with("HTTP/1.1 413"));
+    assert!(unfinished.await.unwrap().starts_with("HTTP/1.1 408"));
+
     // Double authentification activée (comme depuis la page web) : le client demande le code.
     use homesmart::server::totp;
     let g = server.auth.login("maison", "Cheval-Batterie-42", None, &homesmart::server::auth::Origin::local("page web"), false, true).await.unwrap();
@@ -227,6 +283,61 @@ fn tokio_tungstenite_request(port: u16) -> tokio_tungstenite::tungstenite::http:
 /// Ouvre le canal avec une requête choisie (en-têtes), certificat épinglé.
 async fn connect_with(req: tokio_tungstenite::tungstenite::http::Request<()>, pin: Option<String>) -> Result<(), String> {
     tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(tokio_tungstenite::Connector::Rustls(pinned(pin)))).await.map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Requête dont le corps annoncé n'arrive jamais : ce que le serveur finit par répondre.
+async fn never_finished(port: u16, pin: Option<String>) -> String {
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut s = tokio_rustls::TlsConnector::from(pinned(pin)).connect(name, tcp).await.unwrap();
+    s.write_all(b"POST /api/auth/login HTTP/1.1\r\nHost: x\r\nX-HomeSmart: 1\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{").await.unwrap();
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut answer)).await.expect("connexion gardée ouverte");
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn next_text(ws: &mut Ws) -> serde_json::Value {
+    use futures::StreamExt;
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(10), ws.next()).await.expect("réponse").expect("canal ouvert").unwrap();
+        if let tokio_tungstenite::tungstenite::Message::Text(t) = m {
+            return serde_json::from_str(&t).unwrap();
+        }
+    }
+}
+
+/// Reprise d'une session d'app web : le premier message reçu.
+async fn resume_with(port: u16, pin: Option<String>, origin: Option<&str>, cookie: Option<&str>) -> serde_json::Value {
+    next_text(&mut open_with(port, pin, origin, cookie).await).await
+}
+
+async fn open_with(port: u16, pin: Option<String>, origin: Option<&str>, cookie: Option<&str>) -> Ws {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let mut req = tokio_tungstenite_request(port);
+    for (name, value) in [("origin", origin), ("cookie", cookie)] {
+        if let Some(v) = value {
+            req.headers_mut().insert(name, v.parse().unwrap());
+        }
+    }
+    let (mut ws, _) = tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(tokio_tungstenite::Connector::Rustls(pinned(pin)))).await.unwrap();
+    ws.send(Message::Text(format!(r#"{{"t":"resume","token":"","client":"HomeSmart Web (essai)","protocol":{}}}"#, homesmart::api::PROTOCOL).into())).await.unwrap();
+    ws
+}
+
+/// Une requête HTTPS et sa réponse entière.
+async fn https(port: u16, pin: Option<String>, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> String {
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut s = tokio_rustls::TlsConnector::from(pinned(pin)).connect(name, tcp).await.unwrap();
+    let more: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{more}\r\n{body}", body.len());
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut answer)).await.expect("réponse");
+    String::from_utf8_lossy(&answer).into_owned()
 }
 
 /// Connexion admin/admin à la page web, écrite octet par octet comme par un proxy : aucune

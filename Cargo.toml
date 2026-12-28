@@ -52,6 +52,7 @@ assets = [
     ["deploy/linux/install.sh", "usr/share/homesmart/", "755"],
     ["deploy/linux/homesmart.service", "usr/share/homesmart/", "644"],
     ["deploy/linux/homesmart-admin", "usr/share/homesmart/", "644"],
+    ["deploy/linux/homesmart-dns", "usr/share/homesmart/", "644"],
     ["deploy/linux/logrotate/homesmart", "usr/share/homesmart/logrotate/", "644"],
     ["deploy/linux/fail2ban/filter.d/homesmart.conf", "usr/share/homesmart/fail2ban/filter.d/", "644"],
     ["deploy/linux/fail2ban/jail.d/homesmart.local", "usr/share/homesmart/fail2ban/jail.d/", "644"],
@@ -61,13 +62,14 @@ assets = [
 [package.metadata.generate-rpm]
 name = "homesmart-server"
 post_install_script = "/usr/share/homesmart/install.sh --package --yes"
-pre_uninstall_script = "if [ $1 -eq 0 ]; then systemctl disable --now homesmart.service >/dev/null 2>&1 || true; fi"
+pre_uninstall_script = "if [ $1 -eq 0 ]; then systemctl disable --now homesmart.service >/dev/null 2>&1 || true; if [ -x /usr/local/sbin/homesmart-dns ]; then /usr/local/sbin/homesmart-dns remove || true; fi; fi"
 assets = [
     { source = "target/release/homesmart-server", dest = "/usr/bin/homesmart-server", mode = "755" },
     { source = "target/release/homesmart-cli", dest = "/usr/bin/homesmart-cli", mode = "755" },
     { source = "deploy/linux/install.sh", dest = "/usr/share/homesmart/install.sh", mode = "755" },
     { source = "deploy/linux/homesmart.service", dest = "/usr/share/homesmart/homesmart.service", mode = "644" },
     { source = "deploy/linux/homesmart-admin", dest = "/usr/share/homesmart/homesmart-admin", mode = "644" },
+    { source = "deploy/linux/homesmart-dns", dest = "/usr/share/homesmart/homesmart-dns", mode = "644" },
     { source = "deploy/linux/logrotate/homesmart", dest = "/usr/share/homesmart/logrotate/homesmart", mode = "644" },
     { source = "deploy/linux/fail2ban/filter.d/homesmart.conf", dest = "/usr/share/homesmart/fail2ban/filter.d/homesmart.conf", mode = "644" },
     { source = "deploy/linux/fail2ban/jail.d/homesmart.local", dest = "/usr/share/homesmart/fail2ban/jail.d/homesmart.local", mode = "644" },
@@ -85,7 +87,7 @@ gui = ["client", "dep:egui", "dep:eframe", "dep:cpal", "dep:notify-rust"]
 # Connexion au serveur (WebSocket TLS) : sans interface, pour le client et les tests.
 client = ["dep:tokio-tungstenite"]
 # Serveur HTTPS : comptes, sessions, page d'administration, images des caméras en JPEG.
-server = ["dep:axum", "dep:hyper", "dep:hyper-util", "dep:tokio-rustls", "dep:rcgen", "dep:argon2", "dep:jpeg-encoder", "dep:tower", "dep:rpassword"]
+server = ["dep:flate2", "dep:axum", "dep:hyper", "dep:hyper-util", "dep:tokio-rustls", "dep:rcgen", "dep:argon2", "dep:jpeg-encoder", "dep:tower", "dep:rpassword"]
 
 [dependencies]
 # Polices d'icônes (emoji monochromes) embarquées : rendu identique sous Windows et Linux.
@@ -180,6 +182,10 @@ rpassword = { version = "7", optional = true }
 [[test]]
 name = "server_client"
 required-features = ["client", "server"]
+
+[build-dependencies]
+# App web mise dans le serveur, déjà compressée (`build.rs`). MIT / Apache-2.0.
+flate2 = { version = "1", optional = true }
 
 [dev-dependencies]
 # Tests : une vraie API de caméra HomeSmart, démarrée dans le test.

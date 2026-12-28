@@ -7,12 +7,16 @@
 #                                                                   (the package itself adds --yes)
 # Options (each one answers a question; --yes takes the default for the others):
 #   --access MODE      lan    : the home network, https://<this machine>:8130 (default)
+#                      direct : the Internet too, straight on port 8130, no web server: a single port to
+#                               forward; Let's Encrypt checks the domain by its DNS (Cloudflare)
 #                      nginx  : the Internet too, through nginx and a Let's Encrypt certificate
 #                      apache : the same with Apache
 #                      proxy  : 127.0.0.1:8130 only, behind a proxy you run yourself
-#   --domain NAME      public name for nginx / Apache (e.g. maison.example.com)
+#   --domain NAME      public name for direct / nginx / Apache (e.g. maison.example.com)
+#   --dns-token-file F Cloudflare API token for direct (Zone / DNS / Edit on the domain's zone); without
+#                      it, asked in the terminal; stored encrypted
 #   --email ADDRESS    for Let's Encrypt expiry notices (optional)
-#   --agree-tos        you accept the Let's Encrypt terms (needed with --yes and nginx / apache)
+#   --agree-tos        you accept the Let's Encrypt terms (needed with --yes and direct / nginx / apache)
 #   --lan-too / --no-lan   behind nginx / Apache: also reachable directly on the home network (default yes)
 #   --listen ADDR      listening address, overrides --access (e.g. 127.0.0.1:8130)
 #   --with-ffmpeg      install FFmpeg (H.265 cameras, recordings export)
@@ -167,6 +171,13 @@ ask() {
     fi
     printf -v "$__var" '%s' "${__ans:-$__def}"
 }
+# ask_secret VAR "question": what is typed does not show.
+ask_secret() {
+    local __ans=""
+    read -r -s -p "$2 " __ans || true
+    echo
+    printf -v "$1" '%s' "$__ans"
+}
 # ask_yn VAR "question" y|n: yes / no, stored as 1 / 0.
 ask_yn() {
     local __var="$1" __q="$2" __def="$3" __ans="" __hint
@@ -204,13 +215,14 @@ command -v systemctl >/dev/null || die "$(t "systemd is required" "systemd est n
 # --- Options -------------------------------------------------------------------------------------
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SERVER_SRC="" CLI_SRC="" PACKAGE=0 YES=0 RECONFIGURE=0
-ACCESS="" DOMAIN="" EMAIL="" AGREE_TOS=0 LAN_TOO="" LISTEN_OPT=""
+ACCESS="" DOMAIN="" EMAIL="" AGREE_TOS=0 LAN_TOO="" LISTEN_OPT="" DNS_TOKEN="" DNS_TOKEN_FILE=""
 WITH_FFMPEG="" WITH_F2B="" OPEN_FW="" IMPORT="" RECORDINGS="" ZONE="" PLAIN=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --access) ACCESS="$2"; shift ;;
         --domain) DOMAIN="$2"; shift ;;
         --email) EMAIL="$2"; shift ;;
+        --dns-token-file) DNS_TOKEN="$(cat -- "$2")" || die "$2"; DNS_TOKEN_FILE="$2"; shift ;;
         --agree-tos) AGREE_TOS=1 ;;
         --lan-too) LAN_TOO=1 ;;
         --no-lan) LAN_TOO=0 ;;
@@ -228,13 +240,13 @@ while [ $# -gt 0 ]; do
         --lang=*) ;;
         --yes|-y) YES=1 ;;
         --package) PACKAGE=1 ;;
-        -h|--help) sed -n '2,39p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,43p' "$0"; exit 0 ;;
         -*) die "$(t "unknown option" "option inconnue") $1" ;;
         *) if [ -z "$SERVER_SRC" ]; then SERVER_SRC="$1"; else CLI_SRC="$1"; fi ;;
     esac
     shift
 done
-case "$ACCESS" in ""|lan|nginx|apache|proxy) ;; *) die "--access lan|nginx|apache|proxy" ;; esac
+case "$ACCESS" in ""|lan|direct|nginx|apache|proxy) ;; *) die "--access lan|direct|nginx|apache|proxy" ;; esac
 if [ "$YES" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then INTERACTIVE=1; fi
 
 if [ "$PACKAGE" -eq 1 ]; then
@@ -290,11 +302,12 @@ fi
 if [ "$EXISTING" -eq 1 ] && [ "$RECONFIGURE" -eq 0 ] && [ -z "$ACCESS" ] && [ -z "$LISTEN_OPT" ]; then
     choose MODE "$(t "HomeSmart is already installed here (its data and accounts are kept in any case):" "HomeSmart est déjà installé ici (ses données et ses comptes sont gardés dans tous les cas) :")" 1 \
         "update|$(t "Update: keep the settings (listening address, proxy, certificate)" "Mettre à jour : garder les réglages (écoute, proxy, certificat)")" \
-        "reconfigure|$(t "Reconfigure the access (home network, Internet through nginx or Apache…)" "Reconfigurer l'accès (réseau local, Internet par nginx ou Apache…)")"
+        "reconfigure|$(t "Reconfigure the access (home network, Internet directly, through nginx or Apache…)" "Reconfigurer l'accès (réseau local, Internet en direct, par nginx ou Apache…)")"
     [ "$MODE" = update ] && CONFIGURE_ACCESS=0
 fi
 
-LISTEN="0.0.0.0:8130" PUBLIC_URL="" PROXY=""
+LISTEN="0.0.0.0:8130" PUBLIC_URL="" PROXY="" DIRECT=0
+TEST_CERT="${HOMESMART_INSTALL_TEST_CERT:-0}"
 if [ "$CONFIGURE_ACCESS" -eq 1 ]; then
     if [ -z "$ACCESS" ]; then
         if [ -n "$LISTEN_OPT" ]; then ACCESS=custom
@@ -302,6 +315,7 @@ if [ "$CONFIGURE_ACCESS" -eq 1 ]; then
             [ "$INTERACTIVE" -eq 1 ] && echo
             choose ACCESS "$(t "Where should HomeSmart be reachable from?" "D'où HomeSmart doit-il être joignable ?")" 1 \
                 "lan|$(t "The home network only (https://<this machine>:8130)" "Le réseau de la maison seulement (https://<cette machine>:8130)")" \
+                "direct|$(t "The Internet too, straight on port 8130 (one port to forward, domain at Cloudflare)" "Internet aussi, en direct sur le port 8130 (un seul port à rediriger, domaine chez Cloudflare)")" \
                 "nginx|$(t "The Internet too, through nginx with a Let's Encrypt certificate" "Internet aussi, par nginx avec un certificat Let's Encrypt")" \
                 "apache|$(t "The Internet too, through Apache with a Let's Encrypt certificate" "Internet aussi, par Apache avec un certificat Let's Encrypt")" \
                 "proxy|$(t "Behind a proxy I already run (127.0.0.1:8130 only)" "Derrière un proxy que j'ai déjà (127.0.0.1:8130 seulement)")"
@@ -312,8 +326,9 @@ if [ "$CONFIGURE_ACCESS" -eq 1 ]; then
         proxy)
             LISTEN="127.0.0.1:8130"
             ask PUBLIC_URL "$(t "Public address of your proxy (e.g. https://maison.example.com, empty: none):" "Adresse publique de ton proxy (ex. https://maison.exemple.fr, vide : aucune) :")" "" ;;
-        nginx|apache)
-            PROXY="$ACCESS"
+        direct|nginx|apache)
+            NEEDED="$(t "ports 80 and 443" "les ports 80 et 443")"
+            if [ "$ACCESS" = direct ]; then DIRECT=1 NEEDED="$(t "port 8130 (TCP)" "le port 8130 (TCP)")"; else PROXY="$ACCESS"; fi
             while [ -z "$DOMAIN" ]; do
                 ask DOMAIN "$(t "Public name of the house (its DNS must point to your Internet box):" "Nom public de la maison (son DNS doit pointer vers ta box Internet) :")" ""
                 [ "$INTERACTIVE" -eq 1 ] || [ -n "$DOMAIN" ] || die "--domain $(t "is needed with --access" "est nécessaire avec --access") $ACCESS"
@@ -327,7 +342,7 @@ if [ "$CONFIGURE_ACCESS" -eq 1 ]; then
                     warn "$(t "$DOMAIN does not resolve yet: Let's Encrypt will fail until its DNS points to your box." "$DOMAIN ne se résout pas encore : Let's Encrypt échouera tant que son DNS ne pointe pas vers ta box.")"
                 else
                     note "$DOMAIN → $RESOLVED"
-                    note "$(t "Check it is the public address of your box, and that the box forwards ports 80 and 443 to this machine." "Vérifie que c'est l'adresse publique de ta box, et que la box redirige les ports 80 et 443 vers cette machine.")"
+                    note "$(t "Check it is the public address of your box, and that the box forwards $NEEDED to this machine." "Vérifie que c'est l'adresse publique de ta box, et que la box redirige $NEEDED vers cette machine.")"
                 fi
             fi
             ask EMAIL "$(t "E-mail for Let's Encrypt expiry notices (optional):" "E-mail pour les avis d'expiration de Let's Encrypt (facultatif) :")" "$EMAIL"
@@ -336,6 +351,20 @@ if [ "$CONFIGURE_ACCESS" -eq 1 ]; then
                 note "$(t "Let's Encrypt terms (Subscriber Agreement):" "Conditions de Let's Encrypt (Subscriber Agreement) :") https://letsencrypt.org/repository/"
                 ask_yn AGREE_TOS "$(t "Do you accept them?" "Les acceptes-tu ?")" n
                 [ "$AGREE_TOS" -eq 1 ] || die "$(t "no certificate without accepting the terms: rerun and choose another access" "pas de certificat sans accepter les conditions : relance et choisis un autre accès")"
+            fi
+            if [ "$DIRECT" -eq 1 ]; then
+                if [ -z "$DNS_TOKEN" ] && [ "$TEST_CERT" != 1 ]; then
+                    HAVE_TOKEN=0
+                    if [ -e /etc/homesmart/cloudflare.cred ] || [ -e /etc/homesmart/cloudflare.token ]; then HAVE_TOKEN=1; fi
+                    [ "$INTERACTIVE" -eq 1 ] || [ "$HAVE_TOKEN" -eq 1 ] || die "--dns-token-file $(t "is needed with --access" "est nécessaire avec --access") direct"
+                    note "$(t "Let's Encrypt will check $DOMAIN by a DNS record, added then removed at Cloudflare. Create a token there:" "Let's Encrypt vérifiera $DOMAIN par un enregistrement DNS, ajouté puis retiré chez Cloudflare. Crée un jeton là-bas :")"
+                    note "https://dash.cloudflare.com/profile/api-tokens › $(t "Create Token › \"Edit zone DNS\" › this domain only." "Create Token › « Edit zone DNS » › ce domaine seulement.")"
+                    while [ "$INTERACTIVE" -eq 1 ] && [ -z "$DNS_TOKEN" ]; do
+                        ask_secret DNS_TOKEN "$(t "Cloudflare token (nothing shows while you paste it)" "Jeton Cloudflare (rien ne s'affiche pendant que tu le colles)")$([ "$HAVE_TOKEN" -eq 1 ] && t ", empty: keep the stored one" ", vide : garder celui déjà enregistré") :"
+                        [ "$HAVE_TOKEN" -eq 0 ] || break
+                    done
+                fi
+                LAN_TOO=1
             fi
             if [ -z "$LAN_TOO" ]; then
                 ask_yn LAN_TOO "$(t "Also reachable directly on the home network (port 8130, handy when the box cannot loop back)?" "Joignable aussi directement sur le réseau de la maison (port 8130, pratique si la box ne sait pas reboucler) ?")" y
@@ -348,6 +377,10 @@ if [ "$CONFIGURE_ACCESS" -eq 1 ]; then
     [[ "$LISTEN" =~ ^([0-9.]+|\[[0-9A-Fa-f:.]+\]):[0-9]{1,5}$ ]] || die "$(t "listening address must be address:port (e.g. 0.0.0.0:8130 or [::]:8130)" "l'adresse d'écoute doit être adresse:port (ex. 0.0.0.0:8130 ou [::]:8130)") : $LISTEN"
     PUBLIC_URL="${PUBLIC_URL%/}"
     [ -n "$PUBLIC_URL" ] && [[ "$PUBLIC_URL" != *://* ]] && PUBLIC_URL="https://$PUBLIC_URL"
+    if [ "$DIRECT" -eq 1 ]; then
+        [[ "$LISTEN" != 127.* && "$LISTEN" != "[::1]"* ]] || die "$(t "direct access needs an address the box can reach" "l'accès direct demande une adresse que la box peut joindre") : $LISTEN"
+        [ "${LISTEN##*:}" = 443 ] || PUBLIC_URL="$PUBLIC_URL:${LISTEN##*:}"
+    fi
     [ -z "$PUBLIC_URL" ] || [[ "$PUBLIC_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] || die "$(t "public address must be https://name or https://name:port" "l'adresse publique doit être https://nom ou https://nom:port") : $PUBLIC_URL"
 fi
 
@@ -359,7 +392,7 @@ if [ -z "$WITH_F2B" ] && [ "$F2B_HERE" -eq 1 ]; then
     if [ -f /etc/fail2ban/jail.d/homesmart.local ]; then WITH_F2B=1
     else ask_yn WITH_F2B "$(t "fail2ban is already here: add a HomeSmart rule to it (bans the addresses that keep failing to log in)?" "fail2ban est déjà là : lui ajouter une règle HomeSmart (bannit les adresses qui ratent leurs connexions en série) ?")" "$([ "$EXISTING" -eq 1 ] && echo n || echo y)"; fi
 fi
-if [ -z "$WITH_F2B" ]; then ask_yn WITH_F2B "$(t "Install fail2ban (firewall ban of addresses that keep failing to log in)?" "Installer fail2ban (blocage par le pare-feu des adresses qui ratent leurs connexions en série) ?")" "$([ -n "$PROXY" ] && [ "$INTERACTIVE" -eq 1 ] && echo y || echo n)"; fi
+if [ -z "$WITH_F2B" ]; then ask_yn WITH_F2B "$(t "Install fail2ban (firewall ban of addresses that keep failing to log in)?" "Installer fail2ban (blocage par le pare-feu des adresses qui ratent leurs connexions en série) ?")" "$([ -n "$PROXY$DOMAIN" ] && [ "$INTERACTIVE" -eq 1 ] && echo y || echo n)"; fi
 
 FIREWALL=""
 # In English whatever the system's language; "Status: inactive" is not "active".
@@ -490,7 +523,7 @@ say "$(t "Summary" "Récapitulatif")"
 if [ "$CONFIGURE_ACCESS" -eq 1 ]; then
     note "$(t "Listening" "Écoute") :            $LISTEN (HTTPS)"
     [ -n "$PROXY" ] && note "$(t "Web server" "Serveur web") :        $PROXY, https://$DOMAIN ($(t "Let's Encrypt certificate" "certificat Let's Encrypt"))"
-    [ -n "$PUBLIC_URL" ] && note "$(t "Public address" "Adresse publique") :   $PUBLIC_URL"
+    [ -n "$PUBLIC_URL" ] && note "$(t "Public address" "Adresse publique") :   $PUBLIC_URL$([ "$DIRECT" -eq 0 ] || t " (direct, Let's Encrypt certificate checked by DNS)" " (en direct, certificat Let's Encrypt vérifié par DNS)")"
 else
     note "$(t "Settings" "Réglages") :           $(t "kept" "gardés") (/etc/homesmart/server.json)"
 fi
@@ -535,12 +568,19 @@ case "$PROXY:$PM" in
     apache:dnf) pkgs+=(httpd mod_ssl certbot openssl) ;;
     apache:pacman) pkgs+=(apache certbot openssl) ;;
 esac
+# certbot is itself in Python: homesmart-dns needs nothing more.
+if [ "$DIRECT" -eq 1 ]; then
+    command -v certbot >/dev/null || pkgs+=(certbot)
+    command -v openssl >/dev/null || pkgs+=(openssl)
+    if ! command -v python3 >/dev/null; then if [ "$PM" = pacman ]; then pkgs+=(python); else pkgs+=(python3); fi; fi
+fi
 # Weight of each step, roughly the seconds it takes: packages count most when there are any to install.
 W_PKG=6
 [ "$PM" = package ] && W_PKG=1
 [ "${#pkgs[@]}" -gt 1 ] && [ "$PM" != package ] && W_PKG=60
 W_PROXY=0
 [ -n "$PROXY" ] && [ "$CONFIGURE_ACCESS" -eq 1 ] && W_PROXY=20
+[ "$DIRECT" -eq 1 ] && W_PROXY=35
 W_IMPORT=0
 [ -n "$IMPORT" ] && W_IMPORT=5
 gauge_start $((W_PKG + 4 + 6 + W_IMPORT + 8 + W_PROXY + 3))
@@ -565,7 +605,7 @@ case "$PM" in
             warn "$(t "ffmpeg is not in the enabled repositories: enable RPM Fusion (Fedora) or EPEL + RPM Fusion (RHEL/Rocky/Alma), then rerun" "ffmpeg n'est pas dans les dépôts activés : active RPM Fusion (Fedora) ou EPEL + RPM Fusion (RHEL/Rocky/Alma), puis relance")"
             keep=(); for p in "${pkgs[@]}"; do [ "$p" = ffmpeg ] || keep+=("$p"); done; pkgs=("${keep[@]}")
         fi
-        if [ -n "$PROXY" ] && ! dnf -q list certbot >/dev/null 2>&1; then
+        if [ -n "$PROXY$DOMAIN" ] && ! dnf -q list certbot >/dev/null 2>&1; then
             say "EPEL (certbot)"
             busy dnf install -y epel-release || warn "$(t "EPEL could not be enabled: install certbot yourself" "EPEL n'a pas pu être activé : installe certbot toi-même")"
         fi
@@ -624,6 +664,9 @@ if [ "$CONFIGURE_ACCESS" -eq 1 ] || [ ! -f /etc/homesmart/server.json ]; then
         echo "{"
         echo "  \"listen\": [\"$LISTEN\"],"
         echo "  \"tls\": { \"mode\": \"auto\" },"
+        # Direct access: the recognised certificate for those who ask for the public name; at home, by the
+        # local address, the clients keep the one they know.
+        [ "$DIRECT" -eq 0 ] || echo "  \"public_tls\": { \"cert\": \"/etc/homesmart/tls-public/fullchain.pem\", \"key\": \"/etc/homesmart/tls-public/privkey.pem\" },"
         if [ -n "$PUBLIC_URL" ]; then
             echo "  \"trusted_proxies\": [\"127.0.0.1\", \"::1\"],"
             echo "  \"public_url\": \"$PUBLIC_URL\""
@@ -645,6 +688,62 @@ if [ "$CONFIGURE_ACCESS" -eq 1 ] || [ ! -f /etc/homesmart/server.json ]; then
 fi
 chown root:homesmart /etc/homesmart/server.json
 chmod 0640 /etc/homesmart/server.json
+
+# --- Access given up ------------------------------------------------------------------------------
+# Before the service starts again: if it does not, this script stops there, and what was given up must
+# not stay reachable from the Internet.
+# Our virtual host for the web server not (or no longer) chosen: removed, so that changing the
+# access really closes the old way in.
+remove_proxy_conf() {
+    case "$1" in
+        nginx)
+            local found=0
+            for f in /etc/nginx/sites-enabled/homesmart.conf /etc/nginx/sites-available/homesmart.conf /etc/nginx/conf.d/homesmart.conf; do
+                [ -e "$f" ] && { rm -f "$f"; found=1; }
+            done
+            if [ "$found" -eq 1 ]; then
+                say "nginx : $(t "HomeSmart virtual host removed" "hôte virtuel HomeSmart retiré")"
+                close_old_way nginx
+            fi ;;
+        apache)
+            local found=0 f
+            # The link too: left alone, it would stop Apache from reading its configuration.
+            if [ -e /etc/apache2/sites-enabled/homesmart.conf ]; then a2dissite -q homesmart >/dev/null || true; rm -f /etc/apache2/sites-enabled/homesmart.conf; found=1; fi
+            for f in /etc/apache2/sites-available/homesmart.conf /etc/httpd/conf.d/homesmart.conf /etc/httpd/conf/extra/homesmart.conf; do
+                [ -e "$f" ] && { rm -f "$f"; found=1; }
+            done
+            [ -f /etc/httpd/conf/httpd.conf ] && sed -i '/^Include conf\/extra\/homesmart.conf$/d' /etc/httpd/conf/httpd.conf
+            if [ "$found" -eq 1 ]; then
+                say "Apache : $(t "HomeSmart virtual host removed" "hôte virtuel HomeSmart retiré")"
+                for u in apache2 httpd; do close_old_way "$u"; done
+            fi ;;
+    esac
+    return 0
+}
+# The web server closes the old way in when it reads its configuration again. If it refuses (a mistake in
+# another site), HomeSmart is still served from the Internet: said, and tried again by every run.
+RELOAD_NEEDED=/etc/homesmart/reload-needed
+close_old_way() {
+    rm -f "$RELOAD_NEEDED.$1"
+    systemctl is-active --quiet "$1" || return 0
+    if { [ "$1" != nginx ] || nginx -t >/dev/null 2>&1; } && systemctl reload "$1"; then return 0; fi
+    : > "$RELOAD_NEEDED.$1"
+    warn "$(t "$1 did not read its configuration again: HomeSmart still answers through it. Fix its configuration, then: sudo systemctl reload $1" "$1 n'a pas relu sa configuration : HomeSmart répond encore à travers lui. Corrige sa configuration, puis : sudo systemctl reload $1")"
+}
+
+if [ "$CONFIGURE_ACCESS" -eq 1 ]; then
+    [ "$PROXY" = nginx ] || remove_proxy_conf nginx
+    [ "$PROXY" = apache ] || remove_proxy_conf apache
+fi
+for u in nginx apache2 httpd; do [ ! -e "$RELOAD_NEEDED.$u" ] || close_old_way "$u"; done
+# Read in the settings: a removal that failed is tried again by any later run.
+DIRECT_SET=0
+if grep -q '"public_tls"' /etc/homesmart/server.json; then DIRECT_SET=1; fi
+if [ "$DIRECT_SET" -eq 0 ] && [ -e /usr/local/sbin/homesmart-dns ]; then
+    if /usr/local/sbin/homesmart-dns remove 2>&"$ERR"; then say "$(t "direct access removed (certificate, Cloudflare token)" "accès direct retiré (certificat, jeton Cloudflare)")"; fi
+    warn "$(t "two things only you can do: remove the forwarding of port 8130 in your Internet box (otherwise the login page still answers from the Internet), and revoke the token at https://dash.cloudflare.com/profile/api-tokens" "deux choses que toi seul peux faire : supprimer la redirection du port 8130 dans ta box (sinon la page de connexion répond encore depuis Internet), et révoquer le jeton sur https://dash.cloudflare.com/profile/api-tokens")"
+fi
+
 LISTEN_NOW="$(tr -d '\n' < /etc/homesmart/server.json | grep -oE '"listen"[^]]*' | grep -oE '"[^"]+"' | sed -n '2p' | tr -d '"' || true)"
 LISTEN_NOW="${LISTEN_NOW:-$LISTEN}"
 # Listening address changed from the web page (applied over server.json by the server). That file
@@ -693,6 +792,9 @@ sed -e "s|@BIN@|$BIN|g" -e "s|@CREDENTIAL@|$CREDENTIAL|g" "$TEMPLATES/homesmart.
 chmod 0644 /etc/systemd/system/homesmart.service
 sed -e "s|@BIN@|$BIN|g" -e "s|@CREDENTIAL@|$CREDENTIAL|g" "$TEMPLATES/homesmart-admin" > /usr/local/sbin/homesmart-admin
 chmod 0755 /usr/local/sbin/homesmart-admin
+if [ "$DIRECT_SET" -eq 1 ]; then
+    install -m 0755 "$TEMPLATES/homesmart-dns" /usr/local/sbin/homesmart-dns
+fi
 install -D -m 0644 "$TEMPLATES/logrotate/homesmart" /etc/logrotate.d/homesmart
 if [ "$RECORDINGS" = default ]; then
     if [ -f "$REC_DROPIN" ]; then
@@ -824,7 +926,21 @@ fi
 # --- nginx / Apache and the Let's Encrypt certificate --------------------------------------------
 ACME=/var/www/homesmart-acme
 # Tests without a real domain (HOMESMART_INSTALL_TEST_CERT=1): local certificate instead of Let's Encrypt.
-TEST_CERT="${HOMESMART_INSTALL_TEST_CERT:-0}"
+# test_cert FOLDER
+test_cert() {
+    warn "HOMESMART_INSTALL_TEST_CERT=1 : $(t "local test certificate instead of Let's Encrypt" "certificat local d'essai à la place de Let's Encrypt")"
+    install -d -m 0755 "$1"
+    [ -f "$1/fullchain.pem" ] || openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=$DOMAIN" -addext "subjectAltName=DNS:$DOMAIN" \
+        -keyout "$1/privkey.pem" -out "$1/fullchain.pem" 2>/dev/null
+}
+# certbot renews by a timer, that Debian and Ubuntu start by themselves, Fedora, RHEL and Arch do not.
+renew_on_its_own() {
+    local u
+    for u in certbot.timer certbot-renew.timer snap.certbot.renew.timer; do
+        if systemctl cat "$u" >/dev/null 2>&1; then systemctl enable --now "$u" >/dev/null 2>&1 && return 0; fi
+    done
+    warn "$(t "no certbot timer on this machine: run \"certbot renew\" every day (cron)" "pas de minuterie certbot sur cette machine : lance « certbot renew » chaque jour (cron)")"
+}
 
 selinux_proxy() {
     if command -v getenforce >/dev/null && [ "$(getenforce 2>/dev/null)" != Disabled ]; then
@@ -982,37 +1098,41 @@ EOF
     fi
 }
 
-# Our virtual host for the web server not (or no longer) chosen: removed, so that changing the
-# access really closes the old way in.
-remove_proxy_conf() {
-    case "$1" in
-        nginx)
-            local found=0
-            for f in /etc/nginx/sites-enabled/homesmart.conf /etc/nginx/sites-available/homesmart.conf /etc/nginx/conf.d/homesmart.conf; do
-                [ -e "$f" ] && { rm -f "$f"; found=1; }
-            done
-            if [ "$found" -eq 1 ]; then
-                say "nginx : $(t "HomeSmart virtual host removed" "hôte virtuel HomeSmart retiré")"
-                systemctl is-active --quiet nginx && { nginx -t >/dev/null 2>&1 && systemctl reload nginx || warn "nginx -t"; }
-            fi ;;
-        apache)
-            local found=0 f
-            if [ -e /etc/apache2/sites-enabled/homesmart.conf ]; then a2dissite -q homesmart >/dev/null; found=1; fi
-            for f in /etc/apache2/sites-available/homesmart.conf /etc/httpd/conf.d/homesmart.conf /etc/httpd/conf/extra/homesmart.conf; do
-                [ -e "$f" ] && { rm -f "$f"; found=1; }
-            done
-            [ -f /etc/httpd/conf/httpd.conf ] && sed -i '/^Include conf\/extra\/homesmart.conf$/d' /etc/httpd/conf/httpd.conf
-            if [ "$found" -eq 1 ]; then
-                say "Apache : $(t "HomeSmart virtual host removed" "hôte virtuel HomeSmart retiré")"
-                for u in apache2 httpd; do systemctl is-active --quiet "$u" && systemctl reload "$u"; done
-            fi ;;
-    esac
-    return 0
-}
+if [ "$DIRECT" -eq 1 ]; then
+    step "$W_PROXY" "$(t "certificate" "certificat") $DOMAIN"
+    DNS=/usr/local/sbin/homesmart-dns
+    if [ "$TEST_CERT" = 1 ]; then
+        test_cert /etc/homesmart/test-cert
+        RENEWED_LINEAGE=/etc/homesmart/test-cert "$DNS" deploy
+    elif ! command -v certbot >/dev/null || ! command -v python3 >/dev/null; then
+        warn "$(t "install certbot (and python3), then rerun with --reconfigure: no certificate for $DOMAIN until then" "installe certbot (et python3), puis relance avec --reconfigure : pas de certificat pour $DOMAIN d'ici là")"
+    else
+        say "Let's Encrypt : $DOMAIN ($(t "DNS check, about a minute" "vérification par DNS, environ une minute"))"
+        [ -z "$DNS_TOKEN" ] || printf '%s' "$DNS_TOKEN" | "$DNS" store || die "$(t "Cloudflare token not stored" "jeton Cloudflare pas enregistré")"
+        DNS_TOKEN=""
+        if [ -n "$DNS_TOKEN_FILE" ]; then
+            [ -z "$(find -L "$DNS_TOKEN_FILE" -perm /044 2>/dev/null)" ] || warn "$DNS_TOKEN_FILE : $(t "other users of this machine can read this token" "d'autres utilisateurs de cette machine peuvent lire ce jeton")"
+            if [ -e /etc/homesmart/cloudflare.cred ]; then note "$(t "The token is now stored encrypted: delete $DNS_TOKEN_FILE." "Le jeton est maintenant rangé chiffré : efface $DNS_TOKEN_FILE.")"
+            else note "$(t "The token is now stored in a file only root can read: delete $DNS_TOKEN_FILE." "Le jeton est maintenant rangé dans un fichier que seul root peut lire : efface $DNS_TOKEN_FILE.")"; fi
+        fi
+        mail=(--register-unsafely-without-email)
+        [ -n "$EMAIL" ] && mail=(--email "$EMAIL")
+        # The name "homesmart" is ours: certificates already on this machine are left alone.
+        if "$DNS" check "$DOMAIN" 2>&"$ERR" \
+            && busy certbot certonly --manual --preferred-challenges dns --manual-auth-hook "$DNS auth" --manual-cleanup-hook "$DNS cleanup" \
+                --deploy-hook "$DNS deploy" --cert-name homesmart -d "$DOMAIN" --renew-with-new-domains --non-interactive --agree-tos "${mail[@]}" \
+            && RENEWED_LINEAGE=/etc/letsencrypt/live/homesmart "$DNS" deploy; then
+            renew_on_its_own
+            say "$(t "certificate in place, renewed on its own" "certificat en place, renouvelé tout seul")"
+        else
+            warn "$(t "no certificate yet: HomeSmart works at home, not from the Internet. Check the Cloudflare token (Zone / DNS / Edit on this domain), then rerun with --reconfigure" "pas encore de certificat : HomeSmart marche à la maison, pas depuis Internet. Vérifie le jeton Cloudflare (Zone / DNS / Edit sur ce domaine), puis relance avec --reconfigure")"
+        fi
+    fi
+fi
 
-if [ "$CONFIGURE_ACCESS" -eq 1 ]; then
-    [ "$PROXY" = nginx ] || remove_proxy_conf nginx
-    [ "$PROXY" = apache ] || remove_proxy_conf apache
+# Update: hand the certificate over again, in case a copy was interrupted one day.
+if [ "$DIRECT_SET" -eq 1 ] && [ "$DIRECT" -eq 0 ] && [ -e /etc/letsencrypt/live/homesmart/fullchain.pem ]; then
+    RENEWED_LINEAGE=/etc/letsencrypt/live/homesmart /usr/local/sbin/homesmart-dns deploy 2>&"$ERR" || true
 fi
 
 if [ -n "$PROXY" ] && [ "$CONFIGURE_ACCESS" -eq 1 ]; then
@@ -1031,10 +1151,7 @@ if [ -n "$PROXY" ] && [ "$CONFIGURE_ACCESS" -eq 1 ]; then
     LE_DIR="/etc/letsencrypt/live/$DOMAIN"
     if [ "$TEST_CERT" = 1 ]; then
         LE_DIR="/etc/homesmart/test-cert"
-        warn "HOMESMART_INSTALL_TEST_CERT=1 : $(t "local test certificate instead of Let's Encrypt" "certificat local d'essai à la place de Let's Encrypt")"
-        install -d -m 0755 "$LE_DIR"
-        [ -f "$LE_DIR/fullchain.pem" ] || openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=$DOMAIN" -addext "subjectAltName=DNS:$DOMAIN" \
-            -keyout "$LE_DIR/privkey.pem" -out "$LE_DIR/fullchain.pem" 2>/dev/null
+        test_cert "$LE_DIR"
     fi
     if [ ! -f "$LE_DIR/fullchain.pem" ]; then
         "${PROXY}_write" "" ""
@@ -1050,6 +1167,7 @@ if [ -n "$PROXY" ] && [ "$CONFIGURE_ACCESS" -eq 1 ]; then
         fi
     fi
     if [ -n "$LE_DIR" ]; then
+        [ "$TEST_CERT" = 1 ] || renew_on_its_own
         "${PROXY}_write" "$LE_DIR/fullchain.pem" "$LE_DIR/privkey.pem"
         web_reload
     fi
@@ -1100,6 +1218,7 @@ if [[ "$LISTEN_NOW" != 127.* && "$LISTEN_NOW" != "[::1]"* ]]; then
     note "$(t "Administration" "Administration") :  https://${IP:-$(hostname)}:$PORT/admin   ($(t "home network" "réseau de la maison"))"
 fi
 [ -n "$PUBLIC_NOW" ] && note "$(t "Administration" "Administration") :  $PUBLIC_NOW/admin"
+[ "$DIRECT" -eq 1 ] && note "$(t "Internet box" "Box Internet") :      $(t "forward TCP port $PORT to ${IP:-this machine}, port $PORT; nothing else" "redirige le port TCP $PORT vers ${IP:-cette machine}, port $PORT ; rien d'autre")"
 if [[ "$LISTEN_NOW" == 127.* || "$LISTEN_NOW" == "[::1]"* ]] && [ -z "$PUBLIC_NOW" ]; then
     note "$(t "Administration" "Administration") :  $(t "from this machine only" "depuis cette machine seulement") : ssh -L $PORT:127.0.0.1:$PORT <$(t "server" "serveur")>, https://127.0.0.1:$PORT/admin"
 fi
@@ -1116,5 +1235,5 @@ if [ "$OPEN_FW" != 1 ] && [ -n "$PORTS" ]; then
 fi
 [ "$DEVICES_UNHEARD" = 1 ] && note "$(t "Devices" "Appareils") :           $(t "$FIREWALL does not let them be heard (UDP $DEVICE_PORTS): Tuya and Matter devices will not be found. See docs/SERVER.md, \"Firewall\"." "$FIREWALL ne les laisse pas se faire entendre (UDP $DEVICE_PORTS) : les appareils Tuya et Matter ne seront pas trouvés. Voir docs/SERVER.md, « Firewall ».")"
 [ "$ZONE_KNOWN" -eq 1 ] || note "$(t "Time" "Heure") :              $(t "this machine is on $ZONE time: the programmes would follow it. For the house's: sudo homesmart-admin timezone Europe/Paris" "cette machine est à l'heure $ZONE : les programmes la suivraient. Pour celle de la maison : sudo homesmart-admin timezone Europe/Paris")"
-[ "$PACKAGE" -eq 1 ] && [ "$INTERACTIVE" -eq 0 ] && note "$(t "Access (home network, Internet through nginx or Apache)" "Accès (réseau de la maison, Internet par nginx ou Apache)") : sudo /usr/share/homesmart/install.sh --package --reconfigure"
+[ "$PACKAGE" -eq 1 ] && [ "$INTERACTIVE" -eq 0 ] && note "$(t "Access (home network, Internet)" "Accès (réseau de la maison, Internet)") : sudo /usr/share/homesmart/install.sh --package --reconfigure"
 true

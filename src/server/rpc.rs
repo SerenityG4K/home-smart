@@ -46,7 +46,7 @@ fn perm_of(method: &str) -> Option<Perm> {
     Some(match method {
         // Lectures lentes (caméra interrogée) : appels, mais « Voir ».
         "camera_agent" | "camera_alarm" | "camera_auto_track" | "camera_encoders" | "camera_imaging" | "camera_recording_days" | "camera_tapo_sd" | "camera_thumbnail"
-        | "camera_scan_day" | "rec_days" | "rec_day" | "rec_thumbnail" | "download" | "change_credentials" | "sessions" | "revoke_session" | "logout_others" | "ha_catalog" | "ha_actions" => Perm::View,
+        | "camera_scan_day" | "rec_days" | "rec_day" | "rec_thumbnail" | "download" | "change_credentials" | "sessions" | "revoke_session" | "logout_others" | "push_state" | "push_subscribe" | "push_remove" | "push_test" | "ha_catalog" | "ha_actions" => Perm::View,
         "power" | "set_dps" | "set_countdown" | "refresh" | "vacuum_command" | "dismiss_problem" | "log" | "freebox_calls_read" | "ha_set" | "ha_power" | "ha_refresh"
         | "ha_run" => Perm::Control,
         "camera_want" | "camera_move" | "camera_home" | "camera_goto_preset" | "camera_save_preset" | "camera_remove_preset" | "camera_snapshot" | "camera_stop" | "camera_retry"
@@ -95,6 +95,9 @@ fn ok<T: Serialize>(v: T) -> Result<Value> {
 pub async fn call(server: &Arc<Server>, conn: &Arc<Conn>, id: u64, method: &str, a: Value) -> Result<Value> {
     let perm = perm_of(method).ok_or_else(|| anyhow!("méthode inconnue : {method}"))?;
     let g = conn.granted();
+    if conn.is_closed() {
+        bail!("session fermée");
+    }
     if !g.can(perm) {
         bail!("droit « {} » nécessaire", perm.label());
     }
@@ -281,6 +284,25 @@ async fn dispatch(server: &Arc<Server>, conn: &Arc<Conn>, call_id: u64, method: 
                 conn.set_granted(fresh);
             }
             ok(name)
+        }
+        // Alertes de l'app web, app fermée.
+        "push_state" => {
+            let (endpoint,): (Option<String>,) = args(a)?;
+            super::push::state(server, &conn.granted(), endpoint.as_deref())
+        }
+        "push_subscribe" => {
+            let (keys, level): (super::push::Keys, super::push::Wanted) = args(a)?;
+            super::push::subscribe(server, &conn.granted(), &conn.origin.client, keys, level)
+        }
+        "push_remove" => {
+            let (id,): (String,) = args(a)?;
+            super::push::remove(server, &conn.granted(), &id)?;
+            ok(())
+        }
+        "push_test" => {
+            let (id,): (String,) = args(a)?;
+            super::push::test(server, &conn.granted(), &id).await?;
+            ok(())
         }
         "security_info" => ok(server.security_info()),
         // Après la mise à jour des programmes par le client de bureau (serveur sur ce PC).

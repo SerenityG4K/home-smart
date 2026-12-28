@@ -1,0 +1,220 @@
+#!/usr/bin/python3 -I
+"""Certificate of the public address without opening port 80: Let's Encrypt reads a record of the
+domain instead of visiting it. Called by certbot, now and at each renewal (docs/SERVER.md).
+
+  homesmart-dns store           keep the Cloudflare API token read on the standard input
+  homesmart-dns check DOMAIN    does the token open the zone of this domain?
+  homesmart-dns auth            certbot hook: add the record it asks for
+  homesmart-dns cleanup         certbot hook: remove it
+  homesmart-dns deploy          certbot hook: give the certificate to the HomeSmart service
+  homesmart-dns remove          give up direct access: certificate, key, token, then this program
+
+The token only needs "Zone / DNS / Edit" on that zone. It is encrypted by systemd-creds (TPM2 if
+present, else the machine key) and never written on a command line. systemd older than 250: a file
+that only root can read, as for the data key.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API = "https://api.cloudflare.com/client/v4"
+SEALED = "/etc/homesmart/cloudflare.cred"
+PLAIN = "/etc/homesmart/cloudflare.token"
+NAME = "cloudflare.token"
+CERTS = "/etc/homesmart/tls-public"
+SETTINGS = "/etc/homesmart/server.json"
+RENEWAL = "/etc/letsencrypt/renewal/homesmart.conf"
+SELF = "/usr/local/sbin/homesmart-dns"
+SETTLE = 20  # seconds for Cloudflare's servers to all have the record
+
+
+class Refused(Exception):
+    pass
+
+
+def can_seal():
+    try:
+        out = subprocess.run(["systemctl", "--version"], capture_output=True, text=True, check=True).stdout
+        subprocess.run(["systemd-creds", "--version"], capture_output=True, check=True)
+        return int(out.split()[1].split(".")[0].split("~")[0]) >= 250
+    except (OSError, ValueError, IndexError, subprocess.CalledProcessError):
+        return False
+
+
+def write_root_only(path, data):
+    tmp = path + ".new"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def store(token):
+    token = token.strip()
+    if not token or not all(c.isascii() and (c.isalnum() or c in "-_") for c in token):
+        raise Refused("this is not a Cloudflare API token")
+    if can_seal():
+        sealed = subprocess.run(["systemd-creds", "encrypt", "--name=" + NAME, "-", "-"], input=token.encode(), capture_output=True, check=True).stdout
+        write_root_only(SEALED, sealed)
+        old = PLAIN
+    else:
+        write_root_only(PLAIN, token.encode())
+        old = SEALED
+    if os.path.lexists(old):
+        os.remove(old)
+
+
+def load():
+    if os.path.exists(SEALED):
+        return subprocess.run(["systemd-creds", "decrypt", "--name=" + NAME, SEALED, "-"], capture_output=True, check=True).stdout.decode().strip()
+    try:
+        with open(PLAIN, encoding="ascii") as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        raise Refused("no Cloudflare token stored: rerun the installer with --reconfigure") from None
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The token goes to Cloudflare, nowhere else."""
+
+    def redirect_request(self, *_):
+        return None
+
+
+def call(token, method, path, body=None):
+    req = urllib.request.Request(API + path, method=method, data=None if body is None else json.dumps(body).encode())
+    req.add_header("Authorization", "Bearer " + token)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("User-Agent", "HomeSmart")
+    try:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=30) as r:
+            answer = json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            said = "; ".join(str(x.get("message")) for x in json.load(e)["errors"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            said = ""
+        raise Refused("Cloudflare refused (%d%s)" % (e.code, ": " + said if said else "")) from None
+    except (OSError, ValueError) as e:
+        raise Refused("Cloudflare unreachable: %s" % e) from None
+    if not isinstance(answer, dict) or not answer.get("success"):
+        raise Refused("Cloudflare refused: %s" % (answer.get("errors") if isinstance(answer, dict) else answer))
+    return answer.get("result")
+
+
+def zone_of(token, domain):
+    labels = domain.lower().strip(".").split(".")
+    for i in range(len(labels) - 1):
+        name = ".".join(labels[i:])
+        found = call(token, "GET", "/zones?" + urllib.parse.urlencode({"name": name}))
+        if found:
+            return found[0]["id"]
+    raise Refused("this token does not open the zone of %s: it needs Zone / DNS / Edit on it" % domain)
+
+
+def auth(env):
+    token = load()
+    zone = zone_of(token, env["CERTBOT_DOMAIN"])
+    record = call(token, "POST", "/zones/%s/dns_records" % zone, {
+        "type": "TXT",
+        "name": "_acme-challenge." + env["CERTBOT_DOMAIN"],
+        "content": '"%s"' % env["CERTBOT_VALIDATION"],
+        "ttl": 60,
+        "comment": "HomeSmart: Let's Encrypt check, removed right after",
+    })
+    # certbot gives this line back to "cleanup".
+    print(zone, record["id"], flush=True)
+    time.sleep(SETTLE)
+
+
+def cleanup(env):
+    ids = env.get("CERTBOT_AUTH_OUTPUT", "").split()
+    if len(ids) != 2 or not all(i.isalnum() for i in ids):
+        return  # nothing was added
+    call(load(), "DELETE", "/zones/%s/dns_records/%s" % tuple(ids))
+
+
+def deploy(env):
+    lineage = env["RENEWED_LINEAGE"]
+    names = ("privkey.pem", "fullchain.pem")
+    subprocess.run(["install", "-d", "-m", "0750", "-o", "root", "-g", "homesmart", CERTS], check=True)
+    # Both written first (a full disk stops here), then both put in place. The server refuses a key that
+    # is not the certificate's, and keeps the previous pair.
+    for name in names:
+        subprocess.run(["install", "-m", "0640", "-o", "root", "-g", "homesmart", os.path.join(lineage, name), os.path.join(CERTS, name + ".new")], check=True)
+    for name in names:
+        os.replace(os.path.join(CERTS, name + ".new"), os.path.join(CERTS, name))
+    # Stopped: it reads them when it starts.
+    subprocess.run(["systemctl", "try-reload-or-restart", "homesmart"], check=True)
+
+
+def forget_settings():
+    """Removed with the package: installed again one day, HomeSmart must not open to the Internet by itself."""
+    try:
+        # Written in place: the file keeps its owner and rights.
+        with open(SETTINGS, "r+", encoding="utf-8") as f:
+            settings = json.load(f)
+            if not isinstance(settings, dict) or settings.pop("public_tls", None) is None:
+                return
+            settings.pop("public_url", None)
+            text = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+            f.seek(0)
+            f.write(text)
+            f.truncate()
+    except (OSError, ValueError):
+        pass
+
+
+def remove():
+    for path in (SEALED, PLAIN):
+        if os.path.lexists(path):
+            os.remove(path)
+    shutil.rmtree(CERTS, ignore_errors=True)
+    forget_settings()
+    if os.path.exists(RENEWAL):
+        try:
+            subprocess.run(["certbot", "delete", "--non-interactive", "--cert-name", "homesmart"], capture_output=True, check=True)
+        except (OSError, subprocess.CalledProcessError):
+            # This program stays, so that the next run of the installer tries again.
+            raise Refused("certbot did not delete the certificate: sudo certbot delete --cert-name homesmart") from None
+    if os.path.lexists(SELF):
+        os.remove(SELF)
+
+
+def main(args):
+    what = args[0] if args else ""
+    try:
+        if what == "store":
+            store(sys.stdin.read())
+        elif what == "check" and len(args) == 2:
+            zone_of(load(), args[1])
+        elif what == "auth":
+            auth(os.environ)
+        elif what == "cleanup":
+            cleanup(os.environ)
+        elif what == "deploy":
+            deploy(os.environ)
+        elif what == "remove":
+            remove()
+        else:
+            print(__doc__.strip(), file=sys.stderr)
+            return 2
+    except Refused as e:
+        print("homesmart-dns: %s" % e, file=sys.stderr)
+        return 1
+    except subprocess.CalledProcessError as e:
+        print("homesmart-dns: %s failed (%d) %s" % (e.cmd[0], e.returncode, (e.stderr or b"").decode(errors="replace").strip()), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -31,6 +31,10 @@ session.json
 *.mkv
 *.wav
 
+# App web compilée (mobile/tool/build-web.sh), mise dans le serveur par build.rs
+/src/server/web/app/*
+!/src/server/web/app/README.md
+
 # Outils locaux
 /.claude
 /graphify-out

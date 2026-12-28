@@ -2,18 +2,15 @@
 library;
 
 import 'dart:async';
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:share_plus/share_plus.dart';
 
 import '../api/client.dart';
 import '../api/models.dart';
 import '../api/protocol.dart';
 import '../api/recording.dart';
-import '../audio/pcm_player.dart';
+import '../platform/platform.dart';
 import 'camera_image.dart';
 import 'common.dart';
 import 'record_settings.dart';
@@ -212,6 +209,9 @@ class _RecordingsPageState extends State<RecordingsPage> {
 
   Future<void> _toggleSound() => _run(() async {
         final on = !_sound;
+        if (on) {
+          _player.prepare();
+        }
         await client.listen(id, on, playback: true);
         if (on) {
           _audio = client.audio.where((a) => a.cam == id && a.playback).listen((a) => unawaited(_player.play(a.rate, a.pcm)));
@@ -246,15 +246,12 @@ class _RecordingsPageState extends State<RecordingsPage> {
           if (done == null) {
             throw CallError(pb.exportError ?? 'Export impossible');
           }
-          final dir = Directory('${(await getTemporaryDirectory()).path}${Platform.pathSeparator}exports');
-          final file = await client.download(done, dir);
+          final file = await client.download(done, 'exports');
           if (!mounted) {
             return;
           }
           toast(context, 'Séquence exportée');
-          if (Platform.isAndroid || Platform.isIOS) {
-            await SharePlus.instance.share(ShareParams(files: [XFile(file.path)], text: camera?.name));
-          }
+          await file.offer(camera?.name);
         } finally {
           if (mounted) {
             setState(() => _exporting = false);
@@ -374,8 +371,9 @@ class _RecordingsPageState extends State<RecordingsPage> {
           const SizedBox(width: 8),
           IconButton.filledTonal(
             tooltip: _sound ? 'Couper le son' : 'Écouter',
+            style: _sound ? null : IconButton.styleFrom(backgroundColor: Palette.raised, foregroundColor: Palette.text),
             onPressed: clips.isEmpty || _pb.hasSound == false ? null : _toggleSound,
-            icon: Icon(_sound ? Icons.volume_up_rounded : Icons.volume_off_rounded, color: _sound ? Palette.accent : null),
+            icon: Icon(_sound ? Icons.volume_up_rounded : Icons.volume_off_rounded),
           ),
           const SizedBox(width: 12),
           Expanded(

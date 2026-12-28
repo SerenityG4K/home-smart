@@ -120,8 +120,12 @@ fn passphrase(confirm: bool) -> Result<String> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    // rustls recopie au journal chaque nom invalide demandé par un visiteur, jusqu'à 64 Ko, sans compte :
+    // de quoi en chasser tout le reste.
+    let wanted = std::env::var("RUST_LOG").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "info".into());
+    let wanted = if wanted.contains("rustls") { wanted } else { format!("{wanted},rustls=error") };
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")))
+        .with_env_filter(tracing_subscriber::EnvFilter::try_new(&wanted).unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,rustls=error")))
         .with_target(false)
         .init();
     let paths = paths(&args);
@@ -211,6 +215,8 @@ fn run(paths: ServerPaths, config_path: PathBuf, demo: bool, listen: Vec<String>
     let _lock = paths.lock()?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
+        // Écouté dès maintenant : un certificat renouvelé pendant le démarrage arrêterait le serveur.
+        let hangups = hangups()?;
         let mut settings = ServerSettings::effective(&paths)?;
         if !listen.is_empty() {
             settings.listen = listen;
@@ -242,7 +248,7 @@ fn run(paths: ServerPaths, config_path: PathBuf, demo: bool, listen: Vec<String>
         if info.default_credentials {
             println!("ATTENTION : identifiants par défaut admin / admin encore en service ; change-les depuis le client ou https://…/admin");
         }
-        tokio::spawn(signals(server.clone()));
+        tokio::spawn(signals(hangups, server.clone()));
         let serve = server.clone();
         tokio::select! {
             r = serve.serve() => {
@@ -257,19 +263,29 @@ fn run(paths: ServerPaths, config_path: PathBuf, demo: bool, listen: Vec<String>
     })
 }
 
-/// SIGHUP : relire le certificat (renouvellement Let's Encrypt).
-async fn signals(server: std::sync::Arc<homesmart::server::Server>) {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let Ok(mut hup) = signal(SignalKind::hangup()) else { return };
-        while hup.recv().await.is_some() {
-            server.reload_certificate();
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = server;
+#[cfg(unix)]
+type Hangups = tokio::signal::unix::Signal;
+#[cfg(not(unix))]
+type Hangups = ();
+
+#[cfg(unix)]
+fn hangups() -> Result<Hangups> {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).context("SIGHUP")
 }
+#[cfg(not(unix))]
+fn hangups() -> Result<Hangups> {
+    Ok(())
+}
+
+/// SIGHUP : relire le certificat (renouvellement Let's Encrypt).
+#[cfg(unix)]
+async fn signals(mut hangups: Hangups, server: std::sync::Arc<homesmart::server::Server>) {
+    while hangups.recv().await.is_some() {
+        server.reload_certificate();
+    }
+}
+#[cfg(not(unix))]
+async fn signals(_: Hangups, _: std::sync::Arc<homesmart::server::Server>) {}
 
 async fn shutdown_signal() {
     #[cfg(unix)]

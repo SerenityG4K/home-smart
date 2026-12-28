@@ -1,6 +1,7 @@
 /// Couleurs et thème : la palette sombre du client de bureau (`src/gui/theme.rs`).
 library;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 
 abstract final class Palette {
@@ -38,6 +39,8 @@ ThemeData buildTheme() {
     colorScheme: scheme,
     scaffoldBackgroundColor: Palette.bg,
     useMaterial3: true,
+    fontFamily: kIsWeb ? 'Roboto' : null,
+    fontFamilyFallback: kIsWeb ? const ['Symboles', 'Emoji'] : null,
     appBarTheme: const AppBarTheme(backgroundColor: Palette.bg, foregroundColor: Palette.text, elevation: 0, scrolledUnderElevation: 0, centerTitle: false),
     cardTheme: CardThemeData(
       color: Palette.surface,

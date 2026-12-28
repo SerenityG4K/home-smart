@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../api/client.dart';
 import '../api/protocol.dart';
+import '../platform/platform.dart';
 import 'common.dart';
 import 'theme.dart';
 
@@ -95,15 +96,18 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   List<Widget> _form(bool busy) => [
-        TextField(
-          key: const Key('server'),
-          controller: _server,
-          enabled: !busy,
-          keyboardType: TextInputType.url,
-          autocorrect: false,
-          decoration: const InputDecoration(labelText: 'Adresse du serveur', hintText: '192.168.1.10 ou https://maison.exemple.fr', prefixIcon: Icon(Icons.dns_rounded)),
-        ),
-        const SizedBox(height: 12),
+        // Dans un navigateur, l'app est une page du serveur : son adresse est connue.
+        if (pageEndpoint == null) ...[
+          TextField(
+            key: const Key('server'),
+            controller: _server,
+            enabled: !busy,
+            keyboardType: TextInputType.url,
+            autocorrect: false,
+            decoration: const InputDecoration(labelText: 'Adresse du serveur', hintText: '192.168.1.10 ou https://maison.exemple.fr', prefixIcon: Icon(Icons.dns_rounded)),
+          ),
+          const SizedBox(height: 12),
+        ],
         TextField(
           key: const Key('user'),
           controller: _user,

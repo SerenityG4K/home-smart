@@ -2684,6 +2684,7 @@ dependencies = [
  "crc32fast",
  "eframe",
  "egui",
+ "flate2",
  "futures",
  "hex",
  "hmac 0.12.1",

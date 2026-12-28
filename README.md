@@ -51,9 +51,12 @@ HomeSmart is a **server** and a **thin client**:
 - a web administration page is served at `https://<server>:8130/admin`; it guides the first
   configuration (your password, **two-factor authentication**, Internet access);
 - on Linux, a single command installs the server by asking a few questions, including Internet
-  access through nginx or Apache with a Let's Encrypt certificate;
+  access straight on one port, or through nginx or Apache, with a Let's Encrypt certificate;
 - server and client **update themselves** from the signed releases: from the administration page
   (or at night, if you turn it on) for the server, from a banner for the client;
+- the **web app**, at the server's own address, is the same app in any browser: put on the home screen
+  of an iPhone or an Android phone, it **notifies you even when it is closed** (needs a domain name with a
+  recognised certificate);
 - the **mobile app** (Android and iPhone, `mobile/`) is a second thin client: devices, live cameras,
   log and alerts, same accounts and same certificate check. See **[mobile/README.md](mobile/README.md)**.
 
@@ -74,7 +77,7 @@ curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/in
 ```
 
 The script downloads the server, checks its checksum, then asks its questions (home network only
-or Internet through nginx / Apache, FFmpeg, fail2ban, the house's time zone if the machine is in
+or Internet directly / through nginx / Apache, FFmpeg, fail2ban, the house's time zone if the machine is in
 UTC…). At the end it checks that the server really answers (if not, it says why), then prints the
 address of the administration page (`https://<server>:8130/admin`) and the certificate fingerprint:
 sign in with admin / admin, the page guides you (your password, two-factor authentication, Internet
@@ -99,6 +102,22 @@ On first start, give the server's address and compare the fingerprint shown with
 the installer. When a new version is out, a banner offers to install it: the client checks it
 (signature, checksum), replaces its programs, restarts the server of this PC if it has one, then
 starts again.
+
+### On the phone: the web app
+
+Nothing to download, no store and no developer account: open your server's address
+(`https://maison.example.com`) in the phone's browser, then
+
+- **iPhone, iPad** (iOS 16.4 or newer): Share › **Add to Home Screen**, and open HomeSmart from there;
+- **Android, PC**: the browser's menu › **Install app**.
+
+Sign in there with your account.
+
+In **Compte › Alertes** (Account › Alerts), « Prévenir cet appareil » (Notify this device) turns
+notifications on: emergencies only (a fall, a call for help, a safeguard that cuts…) or warnings too.
+They arrive with the app closed. Apple, Google or Mozilla carries them, encrypted from your house to
+the phone. This part needs a domain name with a recognised certificate: see
+[docs/SERVER.md](docs/SERVER.md#the-web-app-and-its-alerts).
 
 ### Android app
 

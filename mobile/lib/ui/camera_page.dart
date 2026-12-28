@@ -3,16 +3,13 @@
 library;
 
 import 'dart:async';
-import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:share_plus/share_plus.dart';
 
 import '../api/client.dart';
 import '../api/models.dart';
 import '../api/protocol.dart';
-import '../audio/pcm_player.dart';
+import '../platform/platform.dart';
 import 'camera_image.dart';
 import 'common.dart';
 import 'recordings_page.dart';
@@ -83,6 +80,9 @@ class _CameraPageState extends State<CameraPage> {
       return;
     }
     final on = !_sound;
+    if (on) {
+      _player.prepare();
+    }
     try {
       await client.listen(widget.cameraId, on);
     } on CallError catch (e) {
@@ -129,15 +129,12 @@ class _CameraPageState extends State<CameraPage> {
     }
     setState(() => _snapping = true);
     try {
-      final dir = Directory('${(await getTemporaryDirectory()).path}${Platform.pathSeparator}captures');
-      final file = await client.snapshot(widget.cameraId, dir);
+      final file = await client.snapshot(widget.cameraId);
       if (!mounted) {
         return;
       }
       toast(context, 'Capture enregistrée');
-      if (Platform.isAndroid || Platform.isIOS) {
-        await SharePlus.instance.share(ShareParams(files: [XFile(file.path)], text: camera?.name));
-      }
+      await file.offer(camera?.name);
     } on CallError catch (e) {
       if (mounted) {
         toast(context, e.message);
@@ -194,8 +191,9 @@ class _CameraPageState extends State<CameraPage> {
               IconButton.filledTonal(
                 key: const Key('sound'),
                 tooltip: _sound ? 'Couper le son' : 'Écouter',
+                style: _sound ? null : IconButton.styleFrom(backgroundColor: Palette.raised, foregroundColor: Palette.text),
                 onPressed: _toggleSound,
-                icon: Icon(_sound ? Icons.volume_up_rounded : Icons.volume_off_rounded, color: _sound ? Palette.accent : null),
+                icon: Icon(_sound ? Icons.volume_up_rounded : Icons.volume_off_rounded),
               ),
               const SizedBox(width: 8),
               IconButton.filledTonal(

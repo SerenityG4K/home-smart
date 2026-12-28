@@ -21,9 +21,13 @@ keeps no device, key or password: it signs in to your server and only displays a
 - **Account**: server, pinned certificate fingerprint, change identifier and password, sign out.
 - Red banner while **admin / admin** is still in use, as in the desktop client.
 
-Not in this version: notifications while the app is closed (they need a self-hosted relay on the
-server side, planned), playback of the camera's SD card, the other settings, a notice when a new
-version of the app is out.
+The same code also makes the **web app** that the server serves at `/app/`: it does everything above, and
+**notifies while it is closed** (Compte › Alertes), on iPhone too, without a store or a developer account.
+See [docs/SERVER.md](../docs/SERVER.md#the-web-app-and-its-alerts).
+
+Not in this version: notifications while the *installed* app (`.apk`, `.ipa`) is closed (use the web app
+for that; both can live on the same phone), playback of the camera's SD card, the other settings, a
+notice when a new version of the `.apk` is out.
 
 ## Security
 
@@ -93,9 +97,21 @@ built it: enough for your own phone. The one on the releases page is signed with
 ([docs/RELEASES.md](../docs/RELEASES.md#the-android-key-once)). Android never replaces an app by one
 signed with another key: uninstall the first before going from one to the other (you sign in again).
 
+### Web
+
+```bash
+bash mobile/tool/build-web.sh                 # puts the app in src/server/web/app
+cargo build --release --bin homesmart-server  # which compiles it into the server
+```
+
+Everything comes from the server: Flutter's drawing engine (CanvasKit) and the fonts are part of the build,
+nothing is fetched from Google. `web/sw.js` shows the notifications and keeps the last version of the
+files for when the network is away. The icons of the three versions are drawn by `tool/icons.py`.
+
 ### iPhone
 
-No Mac needed: the **[App mobile](../.github/workflows/mobile.yml)** workflow runs on GitHub's macOS
+The simplest on an iPhone is the web app: it stays installed, and it notifies. For the native app, no Mac
+needed: the **[App mobile](../.github/workflows/mobile.yml)** workflow runs on GitHub's macOS
 machines (free for a public repository). It builds a demo HomeSmart server, runs the tests, drives the
 app on an iPhone simulator against that server, and uploads the screenshots and an **unsigned
 `.ipa`**.
@@ -116,7 +132,8 @@ module needs Visual Studio's ATL), so the session is not kept between launches t
 
 ## Tests
 
-- `flutter test`: protocol (addresses, fingerprints, certificate rule, binary messages, models).
+- `flutter test`: protocol (addresses, fingerprints, certificate rule, binary messages, models), alerts
+  (agreement between the browser's subscription and the server's list, alerts page).
 - Against a real server, demo mode:
 
   ```bash
@@ -140,7 +157,10 @@ module needs Visual Studio's ATL), so the session is not kept between launches t
 
 - `lib/api/`: protocol (mirror of `src/api.rs`), TLS connection and certificate rule, client
   (session, calls, grouped reads, log, camera images and sound, downloads, reconnection), profile.
-- `lib/ui/`: screens. `lib/audio/`: camera sound through a small native channel (`MainActivity.kt`:
-  AudioTrack; `AppDelegate.swift`: AVAudioEngine).
+- `lib/platform/`: what depends on where the app runs, in two versions: phone (`platform_io.dart`: TLS and
+  the certificate rule, files, camera sound through a small native channel, `MainActivity.kt`: AudioTrack,
+  `AppDelegate.swift`: AVAudioEngine) and browser (`platform_web.dart`: session cookie, sharing, Web Audio,
+  notifications).
+- `lib/ui/`: screens.
 - The server computes the devices' state for the app (`devices_brief`, `src/hub/brief.rs`): the Tuya
   data points knowledge stays in one place.

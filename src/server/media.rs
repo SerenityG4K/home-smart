@@ -11,6 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use axum::extract::ws::Message;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
@@ -49,6 +50,8 @@ impl Media {
     pub fn listen(&self, hub: &Arc<Hub>, conn: &Conn, cam: &str, playback: bool, on: bool) -> Result<()> {
         let key = (cam.to_string(), playback);
         let mut map = self.audio.lock().unwrap();
+        // Regardé sous ce verrou : `disconnect` passe après `close`, donc après tout ajout.
+        let on = on && !conn.is_closed();
         let list = map.entry(key.clone()).or_default().clone();
         let mut l = list.lock().unwrap();
         let was_empty = l.is_empty();
@@ -134,6 +137,8 @@ fn audio_sink(cam: &str, playback: bool, listeners: Listeners) -> AudioSink {
 pub struct Conn {
     pub id: u64,
     tx: mpsc::Sender<Message>,
+    /// Canal fermé : ce qui est déjà lancé (appel, téléchargement) s'arrête aussi.
+    closed: AtomicBool,
     granted: Mutex<Granted>,
     pub origin: Origin,
     watch: Mutex<Vec<WatchCam>>,
@@ -146,7 +151,15 @@ pub struct Conn {
 
 impl Conn {
     pub fn new(id: u64, tx: mpsc::Sender<Message>, granted: Granted, origin: Origin) -> Conn {
-        Conn { id, tx, granted: Mutex::new(granted), origin, watch: Mutex::default(), watch_changed: Notify::new(), inflight: Mutex::default(), cloud: Mutex::default() }
+        Conn { id, tx, closed: AtomicBool::new(false), granted: Mutex::new(granted), origin, watch: Mutex::default(), watch_changed: Notify::new(), inflight: Mutex::default(), cloud: Mutex::default() }
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     pub fn granted(&self) -> Granted {
@@ -346,33 +359,62 @@ pub fn start_download(conn: &Arc<Conn>, path: &Path, transfer: u64) -> Result<(u
     let size = std::fs::metadata(&real)?.len();
     let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let conn = conn.clone();
-    tokio::spawn(async move {
-        use tokio::io::AsyncReadExt;
-        let Ok(mut f) = tokio::fs::File::open(&real).await else { return };
-        let mut offset = 0u64;
-        let mut buf = vec![0u8; CHUNK];
-        loop {
-            let n = match f.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            let mut b = Vec::with_capacity(n + 17);
-            b.push(binary::FILE_CHUNK);
-            b.extend_from_slice(&transfer.to_le_bytes());
-            b.extend_from_slice(&offset.to_le_bytes());
-            b.extend_from_slice(&buf[..n]);
-            if conn.tx.send(Message::Binary(b.into())).await.is_err() {
-                break;
-            }
-            offset += n as u64;
-        }
-    });
+    tokio::spawn(async move { send_file(&conn, &real, transfer).await });
     Ok((size, name))
+}
+
+/// Le fichier, morceau par morceau, tant que le canal est ouvert.
+async fn send_file(conn: &Conn, real: &Path, transfer: u64) {
+    use tokio::io::AsyncReadExt;
+    let Ok(mut f) = tokio::fs::File::open(real).await else { return };
+    let mut offset = 0u64;
+    let mut buf = vec![0u8; CHUNK];
+    while !conn.is_closed() {
+        let n = match f.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let mut b = Vec::with_capacity(n + 17);
+        b.push(binary::FILE_CHUNK);
+        b.extend_from_slice(&transfer.to_le_bytes());
+        b.extend_from_slice(&offset.to_le_bytes());
+        b.extend_from_slice(&buf[..n]);
+        if conn.tx.send(Message::Binary(b.into())).await.is_err() {
+            break;
+        }
+        offset += n as u64;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Session révoquée : le téléchargement s'arrête en route, et le son ne se rebranche pas.
+    #[tokio::test]
+    async fn a_closed_channel_gets_nothing_more() {
+        let dir = std::env::temp_dir().join(format!("hs-media-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("video.mp4");
+        std::fs::write(&file, vec![7u8; CHUNK * 20]).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let g = Granted { user: "a".into(), perms: vec![], default_credentials: false, mfa: true, token: String::new(), session_hash: "0123456789".into() };
+        let conn = Arc::new(Conn::new(1, tx, g, Origin::local("essai")));
+        let c = conn.clone();
+        let sending = tokio::spawn(async move { send_file(&c, &file, 1).await });
+        assert!(rx.recv().await.is_some());
+        conn.close();
+        let mut late = 0;
+        while !sending.is_finished() || !rx.is_empty() {
+            late += usize::from(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_ok());
+        }
+        assert!(late <= 2, "{late} morceaux après la fermeture");
+        let hub = Hub::new(dir.join("homesmart.json")).unwrap();
+        let media = Media::new(&hub);
+        media.listen(&hub, &conn, "cam", false, true).unwrap();
+        assert!(media.audio.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_path_from_elsewhere_is_refused_before_being_opened() {

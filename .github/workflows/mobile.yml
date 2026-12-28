@@ -32,6 +32,10 @@ jobs:
           "$HOME/flutter/bin/flutter" --disable-analytics
           "$HOME/flutter/bin/flutter" precache --ios
 
+      # Les enregistrements (vignettes, relecture, export) en ont besoin ; les Mac de GitHub ne l'ont pas.
+      - name: FFmpeg
+        run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ffmpeg
+
       - name: Serveur HomeSmart de démonstration (compilé sur macOS)
         run: |
           rustup update stable --no-self-update
@@ -135,6 +139,12 @@ jobs:
           flutter pub get
           flutter build apk --release
           cp build/app/outputs/flutter-apk/app-release.apk "$RUNNER_TEMP/HomeSmart.apk"
+
+      - name: "App web, et ses essais dans le serveur (servie, session, alertes chiffrées)"
+        run: |
+          bash mobile/tool/build-web.sh
+          rustup update stable --no-self-update
+          HOMESMART_WEB_APP=required cargo test --no-default-features --features server --lib server::
 
       - uses: actions/upload-artifact@v4
         with:

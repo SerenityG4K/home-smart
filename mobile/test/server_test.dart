@@ -18,6 +18,7 @@ import 'package:homesmart_mobile/api/native.dart';
 import 'package:homesmart_mobile/api/profile.dart';
 import 'package:homesmart_mobile/api/protocol.dart';
 import 'package:homesmart_mobile/api/recording.dart';
+import 'package:homesmart_mobile/platform/platform_io.dart' show downloadsDir;
 
 Future<void> until(String what, bool Function() ok, {Duration timeout = const Duration(seconds: 20)}) async {
   final end = DateTime.now().add(timeout);
@@ -127,11 +128,13 @@ void main() {
     // Capture prise par le serveur, téléchargée.
     final dir = await Directory.systemTemp.createTemp('homesmart-test');
     addTearDown(() => dir.delete(recursive: true));
-    final shot = await client.snapshot(cam.id, dir);
-    final bytes = await shot.readAsBytes();
+    downloadsDir = dir;
+    addTearDown(() => downloadsDir = null);
+    final shot = await client.snapshot(cam.id);
+    final bytes = await shot.read();
     expect(bytes.length, greaterThan(1000));
     expect(bytes.sublist(0, 2), anyOf(equals([0xff, 0xd8]), equals([0x89, 0x50])), reason: 'image JPEG ou PNG');
-    expect(bytes.length, await shot.length());
+    expect(shot.name, endsWith(bytes.first == 0xff ? '.jpg' : '.png'));
 
     // Enregistrements gardés par HomeSmart : la caméra « Salon » de la démo enregistre en continu.
     CameraInfo salon() => client.cameras.firstWhere((c) => c.name == 'Salon');
@@ -160,8 +163,8 @@ void main() {
       export = await client.playback(salon().id);
     }
     expect(export.exportDone, isNotNull, reason: export.exportError);
-    final video = await client.download(export.exportDone!, dir);
-    expect(String.fromCharCodes((await video.readAsBytes()).sublist(4, 8)), 'ftyp');
+    final video = await client.download(export.exportDone!, 'exports');
+    expect(String.fromCharCodes((await video.read()).sublist(4, 8)), 'ftyp');
     // Réglages : place commune, et caméra arrêtée puis remise en route.
     final place = await client.recording();
     expect((place.limitGb, place.used > 0, place.perCamera.keys.single), (1, true, salon().id));

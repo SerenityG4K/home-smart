@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 /// Délai pour s'authentifier après l'ouverture du canal.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
-/// La session est revérifiée (révocation, expiration) à ce rythme.
+/// La session est revérifiée (expiration) à ce rythme ; une révocation, elle, est vue tout de suite.
 const RECHECK: Duration = Duration::from_secs(30);
 /// Messages en attente d'envoi vers un client lent.
 const OUTBOX: usize = 512;
@@ -24,9 +24,11 @@ fn text(m: &ServerMsg) -> Message {
     Message::Text(serde_json::to_string(m).unwrap_or_default().into())
 }
 
-/// Une connexion, du premier message à la fermeture.
-pub async fn session(server: Arc<Server>, socket: WebSocket, mut from: Origin, preauth: super::http::PreAuth) {
+/// Une connexion, du premier message à la fermeture. `page_token` : session de l'app web (cookie),
+/// reprise par un jeton vide.
+pub async fn session(server: Arc<Server>, socket: WebSocket, mut from: Origin, preauth: super::http::PreAuth, page_token: Option<String>) {
     let (mut sink, mut stream) = socket.split();
+    let mut changes = server.auth.changes();
     // 1. Authentification.
     let first = tokio::time::timeout(AUTH_TIMEOUT, stream.next()).await;
     let msg = match first {
@@ -48,7 +50,12 @@ pub async fn session(server: Arc<Server>, socket: WebSocket, mut from: Origin, p
                 let _ = sink.send(text(&ServerMsg::Denied { reason: version_mismatch(protocol), retry_after_s: None, need_code: false })).await;
                 return;
             }
-            server.auth.resume(&token, &from)
+            match (token.is_empty(), page_token) {
+                (false, _) => server.auth.resume(&token, &from),
+                (true, Some(t)) => server.auth.resume(&t, &from),
+                // Cookie effacé par le navigateur : pas un essai de jeton.
+                (true, None) => Err(super::auth::Denied::new("session fermée : reconnecte-toi")),
+            }
         }
         _ => {
             let _ = sink.send(text(&ServerMsg::Denied { reason: "authentification attendue".into(), retry_after_s: None, need_code: false })).await;
@@ -82,7 +89,7 @@ pub async fn session(server: Arc<Server>, socket: WebSocket, mut from: Origin, p
 
     // 2. Envois : une seule tâche écrit sur la socket.
     let (tx, mut rx) = mpsc::channel::<Message>(OUTBOX);
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
             if sink.send(m).await.is_err() {
                 break;
@@ -143,43 +150,56 @@ pub async fn session(server: Arc<Server>, socket: WebSocket, mut from: Origin, p
                     _ => {}
                 }
             }
-            _ = recheck.tick() => {
-                let g = conn.granted();
-                if !server.auth.still_valid(&g.session_hash) {
-                    let _ = tx.send(text(&ServerMsg::Closed { reason: "session révoquée ou expirée : reconnecte-toi".into() })).await;
-                    server.conns.record(ConnRecord::new(ConnEvent::SessionRevoked, from.ip).via(from.via).user(&g.user).client(&from.client).session(&g.short()).detail("canal fermé"));
-                    break "session révoquée".into();
-                }
-                // Droits et avertissement à jour (identifiants changés depuis une autre session).
-                if let Some(fresh) = server.auth.refresh(&g.session_hash) {
-                    // Double authentification désactivée (ou admin/admin remis) pendant la
-                    // connexion : depuis Internet, le canal se ferme, comme une nouvelle connexion
-                    // serait refusée.
-                    if !fresh.allowed_outside() && !from.home {
-                        let _ = tx.send(text(&ServerMsg::Closed { reason: "depuis Internet, ce compte doit d'abord activer la double authentification et ne plus être admin/admin".into() })).await;
-                        server.conns.record(ConnRecord::new(ConnEvent::MfaRequired, from.ip).via(from.via).user(&g.user).client(&from.client).session(&g.short()).detail("canal fermé : double authentification désactivée"));
-                        break "double authentification désactivée".into();
-                    }
-                    conn.set_granted(fresh);
-                }
-            }
+            _ = recheck.tick() => if let Some(why) = no_longer_welcome(&server, &conn, &from, &tx).await { break why },
+            Ok(()) = changes.changed() => if let Some(why) = no_longer_welcome(&server, &conn, &from, &tx).await { break why },
         }
     };
+    conn.close();
     events.abort();
     pump.abort();
     server.media.disconnect(&server.hub, &conn);
     drop(tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    // Le temps de dire pourquoi, puis plus rien ne part : un téléchargement en cours garde sinon le canal.
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer).await.is_err() {
+        writer.abort();
+    }
     let g = conn.granted();
     let secs = started.elapsed().as_secs();
     server.conns.record(ConnRecord::new(ConnEvent::WsClose, from.ip).via(from.via).user(&g.user).client(&from.client).session(&g.short()).detail(format!("{reason}, {} min {} s", secs / 60, secs % 60)));
 }
 
-fn clean(s: &str) -> String {
+/// La session tient-elle toujours ? Sinon, le client en est averti, et le canal se ferme pour cette
+/// raison.
+async fn no_longer_welcome(server: &Arc<Server>, conn: &Arc<Conn>, from: &Origin, tx: &mpsc::Sender<Message>) -> Option<String> {
+    let g = conn.granted();
+    let record = |ev: ConnEvent, why: &str| server.conns.record(ConnRecord::new(ev, from.ip).via(from.via).user(&g.user).client(&from.client).session(&g.short()).detail(why));
+    // Un client qui ne lit plus ne retarde pas la fermeture.
+    let tell = |reason: &str| {
+        let _ = tx.try_send(text(&ServerMsg::Closed { reason: reason.into() }));
+    };
+    if !server.auth.still_valid(&g.session_hash) {
+        tell("session révoquée ou expirée : reconnecte-toi");
+        record(ConnEvent::SessionRevoked, "canal fermé");
+        return Some("session révoquée".into());
+    }
+    // Droits et avertissement à jour (identifiants changés depuis une autre session).
+    let fresh = server.auth.refresh(&g.session_hash)?;
+    // Double authentification désactivée (ou admin/admin remis) pendant la connexion : depuis Internet,
+    // le canal se ferme, comme une nouvelle connexion serait refusée.
+    if !fresh.allowed_outside() && !from.home {
+        tell("depuis Internet, ce compte doit d'abord activer la double authentification et ne plus être admin/admin");
+        record(ConnEvent::MfaRequired, "canal fermé : double authentification désactivée");
+        return Some("double authentification désactivée".into());
+    }
+    conn.set_granted(fresh);
+    None
+}
+
+pub(super) fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(80).collect()
 }
 
-fn version_mismatch(theirs: u32) -> String {
+pub(super) fn version_mismatch(theirs: u32) -> String {
     format!("version du client incompatible (protocole {theirs}, serveur {PROTOCOL}) : mets à jour HomeSmart")
 }
 

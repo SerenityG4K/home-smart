@@ -4,6 +4,8 @@ library;
 import 'package:material_ui/material_ui.dart';
 
 import '../api/client.dart';
+import '../platform/platform.dart';
+import 'alerts_page.dart';
 import 'common.dart';
 import 'theme.dart';
 
@@ -51,6 +53,23 @@ class AccountPage extends StatelessWidget {
           ],
         ]),
       ),
+      if (client.alertsView != null) ...[
+        const SizedBox(height: 14),
+        Card(
+          clipBehavior: Clip.antiAlias,
+          child: ListTile(
+            key: const Key('alerts'),
+            leading: Icon(client.alertsView!.current == null ? Icons.notifications_none_rounded : Icons.notifications_active_rounded,
+                color: client.alertsView!.current == null ? Palette.muted : Palette.accent),
+            title: const Text('Alertes'),
+            subtitle: Text(client.alertsView!.current == null
+                ? (client.alertsBlock == AlertsBlock.native ? 'Être prévenu quand l\'app est fermée' : 'Cet appareil n\'est pas prévenu quand l\'app est fermée')
+                : 'Cet appareil est prévenu : ${client.alertsView!.current!.level.label.toLowerCase()}'),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: () => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => AlertsPage(client: client))),
+          ),
+        ),
+      ],
       const SizedBox(height: 14),
       FilledButton.tonalIcon(
         key: const Key('change-credentials'),
@@ -64,7 +83,7 @@ class AccountPage extends StatelessWidget {
         key: const Key('logout'),
         style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48), foregroundColor: Palette.crit, side: const BorderSide(color: Palette.line)),
         onPressed: () async {
-          if (await confirm(context, title: 'Se déconnecter ?', message: 'La session de ce téléphone est fermée sur le serveur.', action: 'Se déconnecter')) {
+          if (await confirm(context, title: 'Se déconnecter ?', message: 'La session de cet appareil est fermée sur le serveur, et il ne reçoit plus d\'alertes.', action: 'Se déconnecter')) {
             await client.logout();
           }
         },

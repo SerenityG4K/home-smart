@@ -10,6 +10,10 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
+/// Entier de 64 bits petit-boutiste. Lu en deux moitiés : `getUint64` n'existe pas dans un
+/// navigateur, où les entiers sont exacts jusqu'à 2^53 (le serveur ne dépasse pas).
+int _u64(ByteData d, int at) => d.getUint32(at + 4, Endian.little) * 0x100000000 + d.getUint32(at, Endian.little);
+
 /// Version du protocole, comparée par le serveur à la connexion.
 const int protocolVersion = 1;
 
@@ -143,7 +147,7 @@ class CameraFrame {
     return CameraFrame(
       cam: h.cam,
       playback: h.kind == BinaryKind.playbackFrame,
-      seq: d.getUint64(0, Endian.little),
+      seq: _u64(d, 0),
       width: d.getUint16(8, Endian.little),
       height: d.getUint16(10, Endian.little),
       jpeg: Uint8List.sublistView(h.rest, 12),
@@ -184,7 +188,7 @@ class FileChunk {
       return null;
     }
     final d = ByteData.sublistView(b);
-    return FileChunk(d.getUint64(1, Endian.little), d.getUint64(9, Endian.little), Uint8List.sublistView(b, 17));
+    return FileChunk(_u64(d, 1), _u64(d, 9), Uint8List.sublistView(b, 17));
   }
 }
 

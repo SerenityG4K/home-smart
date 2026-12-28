@@ -23,6 +23,8 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Nom du cookie de session de la page web (`__Host-` : le navigateur ne l'accepte que sécurisé,
 /// pour ce seul nom de machine et sans sous-domaine qui puisse l'écraser).
 const COOKIE: &str = "__Host-hs_session";
+/// Celui de l'app web (`/app/`) : une autre session que la page d'administration.
+const APP_COOKIE: &str = "__Host-hs_app";
 /// En-tête exigé sur toute requête qui modifie quelque chose (protection CSRF).
 const CSRF_HEADER: &str = "x-homesmart";
 
@@ -32,19 +34,31 @@ pub struct Peer(pub SocketAddr);
 
 /// Connexions en cours (de l'arrivée à la fin de la requête, ou au passage en WebSocket).
 const MAX_CONNS: usize = 2048;
+/// Dont venues d'Internet : le reste est gardé pour la maison, que personne ne peut ainsi mettre dehors.
+const MAX_CONNS_OUTSIDE: usize = 1536;
 /// Par adresse (sauf les proxys de confiance, par où passent tous leurs clients).
 const MAX_CONNS_PER_IP: u32 = 64;
 /// Canaux temps réel pas encore authentifiés (le premier message peut peser 16 Mo) : au total, et
 /// par adresse réelle du client.
 const MAX_PREAUTH: usize = 32;
+const MAX_PREAUTH_OUTSIDE: usize = 24;
 const MAX_PREAUTH_PER_IP: u32 = 4;
+/// Corps d'une requête : de petits formulaires, envoyés d'un coup. Sans ce délai, un inconnu
+/// occuperait des connexions en n'envoyant jamais la fin.
+const MAX_BODY: usize = 64 * 1024;
+const BODY_TIME: Duration = Duration::from_secs(10);
+/// Durée d'une connexion (hors WebSocket) ; la requête en cours a encore `LAST_REQUEST` pour finir.
+const CONN_LIFE: Duration = Duration::from_secs(300);
+const LAST_REQUEST: Duration = Duration::from_secs(60);
 
 /// Plafonds de connexions : sans compte, personne ne doit pouvoir épuiser la mémoire ni les
 /// descripteurs de fichiers du serveur.
 pub struct Limits {
     conns: Arc<tokio::sync::Semaphore>,
+    conns_outside: Arc<tokio::sync::Semaphore>,
     conns_by_ip: Arc<Counter>,
     preauth: Arc<tokio::sync::Semaphore>,
+    preauth_outside: Arc<tokio::sync::Semaphore>,
     preauth_by_ip: Arc<Counter>,
     /// Dernière fois qu'un dépassement a été noté, par adresse (une ligne par minute au plus).
     noted: std::sync::Mutex<std::collections::HashMap<IpAddr, std::time::Instant>>,
@@ -54,8 +68,10 @@ impl Default for Limits {
     fn default() -> Self {
         Limits {
             conns: Arc::new(tokio::sync::Semaphore::new(MAX_CONNS)),
+            conns_outside: Arc::new(tokio::sync::Semaphore::new(MAX_CONNS_OUTSIDE)),
             conns_by_ip: Arc::default(),
             preauth: Arc::new(tokio::sync::Semaphore::new(MAX_PREAUTH)),
+            preauth_outside: Arc::new(tokio::sync::Semaphore::new(MAX_PREAUTH_OUTSIDE)),
             preauth_by_ip: Arc::default(),
             noted: Default::default(),
         }
@@ -68,6 +84,7 @@ impl Limits {
     fn note(&self, server: &Server, ip: IpAddr, what: &str) {
         let now = std::time::Instant::now();
         {
+            let ip = super::auth::subscriber(canonical(ip));
             let mut noted = self.noted.lock().unwrap();
             if noted.get(&ip).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60)) {
                 return;
@@ -90,6 +107,7 @@ pub struct Slot(Arc<Counter>, IpAddr);
 
 impl Counter {
     fn take(self: &Arc<Self>, ip: IpAddr, cap: u32) -> Option<Slot> {
+        let ip = super::auth::subscriber(ip);
         let mut m = self.0.lock().unwrap();
         let n = m.entry(ip).or_insert(0);
         if *n >= cap {
@@ -112,12 +130,20 @@ impl Drop for Slot {
     }
 }
 
-/// Place d'un canal temps réel en attente d'authentification.
-pub struct PreAuth(#[allow(dead_code)] tokio::sync::OwnedSemaphorePermit, #[allow(dead_code)] Slot);
+/// Une place parmi celles de tous, et une parmi celles d'Internet si la connexion en vient.
+pub struct Place(#[allow(dead_code)] tokio::sync::OwnedSemaphorePermit, #[allow(dead_code)] Option<tokio::sync::OwnedSemaphorePermit>);
 
-/// Accepte les connexions : TLS obligatoire.
-pub async fn accept_loop(server: Arc<Server>, listener: TcpListener, tls: Arc<rustls::ServerConfig>) -> anyhow::Result<()> {
-    let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+fn place(all: &Arc<tokio::sync::Semaphore>, outside: &Arc<tokio::sync::Semaphore>, home: bool) -> Option<Place> {
+    let from_outside = if home { None } else { Some(outside.clone().try_acquire_owned().ok()?) };
+    Some(Place(all.clone().try_acquire_owned().ok()?, from_outside))
+}
+
+/// Place d'un canal temps réel en attente d'authentification.
+pub struct PreAuth(#[allow(dead_code)] Place, #[allow(dead_code)] Slot);
+
+/// Accepte les connexions : TLS obligatoire. `outside` : réglages TLS de celles venues d'Internet.
+pub async fn accept_loop(server: Arc<Server>, listener: TcpListener, tls: Arc<rustls::ServerConfig>, outside: Arc<rustls::ServerConfig>) -> anyhow::Result<()> {
+    let (inside, outside) = (tokio_rustls::TlsAcceptor::from(tls), tokio_rustls::TlsAcceptor::from(outside));
     let app = router(server.clone());
     loop {
         let (tcp, peer) = match listener.accept().await {
@@ -129,8 +155,9 @@ pub async fn accept_loop(server: Arc<Server>, listener: TcpListener, tls: Arc<ru
             }
         };
         // Plafonds : au-delà, la connexion est fermée tout de suite.
-        let Ok(permit) = server.limits.conns.clone().try_acquire_owned() else {
-            server.limits.note(&server, peer.ip(), &format!("serveur saturé ({MAX_CONNS} connexions en cours) : connexion fermée"));
+        let home = super::lan::is_home(peer.ip(), false);
+        let Some(permit) = place(&server.limits.conns, &server.limits.conns_outside, home) else {
+            server.limits.note(&server, peer.ip(), &format!("serveur saturé ({} connexions en cours) : connexion fermée", if home { MAX_CONNS } else { MAX_CONNS_OUTSIDE }));
             continue;
         };
         let trusted = server.access().trusted_proxies.iter().any(|t| canonical(*t) == canonical(peer.ip()));
@@ -143,7 +170,7 @@ pub async fn accept_loop(server: Arc<Server>, listener: TcpListener, tls: Arc<ru
                 }
             }
         };
-        let (server, acceptor, app) = (server.clone(), acceptor.clone(), app.clone());
+        let (server, acceptor, app) = (server.clone(), if home { &inside } else { &outside }.clone(), app.clone());
         tokio::spawn(async move {
             let _held = (permit, slot);
             if !is_tls(&server, &tcp, peer).await {
@@ -163,7 +190,16 @@ pub async fn accept_loop(server: Arc<Server>, listener: TcpListener, tls: Arc<ru
                 .header_read_timeout(Duration::from_secs(20))
                 .serve_connection(TokioIo::new(stream), service)
                 .with_upgrades();
-            if let Err(e) = conn.await {
+            // Devenue un WebSocket, la connexion HTTP est finie : ce délai ne le concerne pas.
+            let mut conn = std::pin::pin!(conn);
+            let ended = match tokio::time::timeout(CONN_LIFE, conn.as_mut()).await {
+                Ok(r) => r,
+                Err(_) => {
+                    conn.as_mut().graceful_shutdown();
+                    tokio::time::timeout(LAST_REQUEST, conn).await.unwrap_or(Ok(()))
+                }
+            };
+            if let Err(e) = ended {
                 tracing::debug!("connexion HTTPS {peer} : {e}");
             }
         });
@@ -211,13 +247,24 @@ fn router(server: Arc<Server>) -> Router {
         .route("/api/update/check", post(web_update_check))
         .route("/api/update/install", post(web_update_install))
         .route("/api/update/auto", post(web_update_auto))
-        .route("/", get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/admin")]) }))
+        .route("/api/app/login", post(app_login))
+        .route("/api/app/logout", post(app_logout))
+        .route("/", get(home))
+        .route("/app", get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/app/")]) }))
+        .route("/app/", get(super::webapp::index))
+        .route("/app/{*path}", get(super::webapp::file))
         .route("/admin", get(|| async { page("text/html; charset=utf-8", include_str!("web/index.html")) }))
         .route("/admin/app.js", get(|| async { page("text/javascript; charset=utf-8", include_str!("web/app.js")) }))
         .route("/admin/app.css", get(|| async { page("text/css; charset=utf-8", include_str!("web/app.css")) }))
         .fallback(|| async { (StatusCode::NOT_FOUND, "introuvable") })
         .layer(middleware::from_fn_with_state(server.clone(), security_headers))
         .with_state(server)
+}
+
+/// L'adresse seule mène à l'app ; à la page d'administration tant que le serveur n'est pas réglé.
+async fn home(State(server): State<Arc<Server>>) -> Response {
+    let to = if super::webapp::embedded() && server.setup_done() { "/app/" } else { "/admin" };
+    (StatusCode::FOUND, [(header::LOCATION, to)]).into_response()
 }
 
 /// Fichiers de la page, jamais gardés tels quels par le navigateur : après une mise à jour du
@@ -228,9 +275,10 @@ fn page(kind: &'static str, body: &'static str) -> Response {
 
 /// En-têtes de sécurité sur toutes les réponses ; CSRF : toute modification exige notre en-tête
 /// et, si le navigateur en donne une, une origine qui est la nôtre.
-async fn security_headers(State(server): State<Arc<Server>>, req: Request<Body>, next: Next) -> Response {
+async fn security_headers(State(server): State<Arc<Server>>, mut req: Request<Body>, next: Next) -> Response {
     let path = req.uri().path().to_string();
-    if req.method() != Method::GET && req.method() != Method::HEAD && path.starts_with("/api/") {
+    let changes = req.method() != Method::GET && req.method() != Method::HEAD && path.starts_with("/api/");
+    if changes {
         let has_csrf = req.headers().get(CSRF_HEADER).is_some();
         let origin_ok = origin_header(req.headers()).is_none_or(|o| same_origin(&server, req.headers(), o));
         if !has_csrf || !origin_ok {
@@ -239,9 +287,9 @@ async fn security_headers(State(server): State<Arc<Server>>, req: Request<Body>,
     }
     // Comme à la connexion : sans double authentification (ou avec admin/admin), une session de
     // la page n'est pas utilisable depuis Internet (même ouverte à la maison avant).
-    if path.starts_with("/api/") && path != "/api/auth/login" && path != "/api/auth/logout" {
-        if let (Some(token), Some(Peer(peer))) = (cookie_token(req.headers()), req.extensions().get::<Peer>().copied()) {
-            if let Some(g) = server.auth.by_token(&token) {
+    if path.starts_with("/api/") && !["/api/auth/login", "/api/auth/logout", "/api/app/login", "/api/app/logout"].contains(&path.as_str()) {
+        if let (Some(token), Some(Peer(peer))) = (cookie_token(req.headers(), COOKIE), req.extensions().get::<Peer>().copied()) {
+            if let Some(g) = server.auth.by_token(&token, true) {
                 let from = origin_of(&server, peer, req.headers(), "");
                 if !g.allowed_outside() && !from.home {
                     return (
@@ -253,6 +301,14 @@ async fn security_headers(State(server): State<Arc<Server>>, req: Request<Body>,
             }
         }
     }
+    if changes {
+        let (head, body) = req.into_parts();
+        req = match tokio::time::timeout(BODY_TIME, axum::body::to_bytes(body, MAX_BODY)).await {
+            Ok(Ok(b)) => Request::from_parts(head, Body::from(b)),
+            Ok(Err(_)) => return denied(StatusCode::PAYLOAD_TOO_LARGE, "requête trop longue, ou coupée"),
+            Err(_) => return denied(StatusCode::REQUEST_TIMEOUT, "requête trop lente"),
+        };
+    }
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     let set = |h: &mut HeaderMap, k: &'static str, v: &'static str| {
@@ -263,7 +319,11 @@ async fn security_headers(State(server): State<Arc<Server>>, req: Request<Body>,
     set(h, "x-frame-options", "DENY");
     set(h, "referrer-policy", "no-referrer");
     set(h, "permissions-policy", "camera=(), microphone=(), geolocation=()");
-    set(h, "content-security-policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    // L'app web a la sienne (`webapp::policy`).
+    let own = !h.contains_key("content-security-policy");
+    if own {
+        set(h, "content-security-policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    }
     if path.starts_with("/api/") {
         set(h, "cache-control", "no-store");
     }
@@ -291,6 +351,8 @@ struct Client {
     via: Option<IpAddr>,
     /// Cette adresse relaie quelqu'un d'autre sans être un proxy déclaré : le vrai client est derrière.
     relays: bool,
+    /// Tous les proxys de confiance traversés.
+    chain: Vec<IpAddr>,
 }
 
 /// Adresse réelle du client : celle de la connexion, ou celle donnée par un proxy de confiance
@@ -307,26 +369,32 @@ fn client_of(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr]) -> Client {
     let peer = canonical(peer);
     let is_proxy = |ip: IpAddr| trusted.iter().any(|t| canonical(*t) == ip);
     if !is_proxy(peer) {
-        return Client { ip: peer, via: None, relays: relayed(headers) };
+        return Client { ip: peer, via: None, relays: relayed(headers), chain: Vec::new() };
     }
     // Un programme de cette machine, sans aucun en-tête de proxy : elle-même.
     if peer.is_loopback() && !relayed(headers) {
-        return Client { ip: peer, via: None, relays: false };
+        return Client { ip: peer, via: None, relays: false, chain: Vec::new() };
     }
     // En octets : un seul caractère non ASCII rendrait tout l'en-tête illisible en texte.
     let hops: Vec<&[u8]> = headers.get_all("x-forwarded-for").iter().flat_map(|v| v.as_bytes().split(|b| *b == b',')).collect();
     let mut through_loopback = false;
+    let mut chain = vec![peer];
     for (i, hop) in hops.iter().enumerate().rev() {
         match forwarded_ip(hop) {
-            Some(ip) if is_proxy(ip) => through_loopback |= ip.is_loopback(),
+            Some(ip) if is_proxy(ip) => {
+                through_loopback |= ip.is_loopback();
+                if !chain.contains(&ip) {
+                    chain.push(ip);
+                }
+            }
             Some(ip) if ip.is_loopback() => break,
             // Un tunnel qui relaie sans rien ajouter laisse passer ce que son visiteur a écrit.
             Some(ip) if through_loopback && super::auth::is_local(ip) => break,
-            Some(ip) => return Client { ip, via: Some(peer), relays: i > 0 || names_another(headers, ip) },
+            Some(ip) => return Client { ip, via: Some(peer), relays: i > 0 || names_another(headers, ip), chain },
             None => break,
         }
     }
-    Client { ip: UNKNOWN, via: Some(peer), relays: false }
+    Client { ip: UNKNOWN, via: Some(peer), relays: false, chain }
 }
 
 /// Un élément de `X-Forwarded-For` : une adresse, avec ou sans port (`203.0.113.7:4455`,
@@ -365,16 +433,33 @@ fn names_another(headers: &HeaderMap, ip: IpAddr) -> bool {
 /// D'où vient une demande : adresse réelle, proxy de confiance, et maison ou Internet (`lan`).
 pub fn origin_of(server: &Server, peer: SocketAddr, headers: &HeaderMap, client: &str) -> Origin {
     let trusted = server.access().trusted_proxies;
-    let Client { ip, via, relays } = client_of(peer.ip(), headers, &trusted);
+    let Client { ip, via, relays, chain } = client_of(peer.ip(), headers, &trusted);
     let verdict = if ip == UNKNOWN { Err(super::lan::Outside::SilentProxy) } else { super::lan::classify(ip, relays) };
-    let home = match verdict {
+    let boxed = through_the_box(&chain, verdict, &super::lan::gateways());
+    let home = match boxed.map_err(|(why, _)| why) {
         Ok(home) => home,
         Err(why) => {
-            server.note_outside(if ip == UNKNOWN { canonical(peer.ip()) } else { ip }, why);
+            let at = match boxed {
+                Err((_, Some(gateway))) => gateway,
+                _ if ip == UNKNOWN => canonical(peer.ip()),
+                _ => ip,
+            };
+            server.note_outside(at, why);
             false
         }
     };
     Origin { ip, via, client: client.chars().filter(|c| !c.is_control()).take(80).collect(), home }
+}
+
+/// La box déclarée proxy de confiance : si elle réécrit l'adresse des connexions qu'elle redirige, un
+/// visiteur d'Internet arrive comme elle, avec l'en-tête `X-Forwarded-For` de son choix. Personne n'est
+/// donc « à la maison » à travers elle, même avec notre nginx entre elle et nous. Rend aussi son adresse.
+fn through_the_box(chain: &[IpAddr], verdict: Result<bool, super::lan::Outside>, gateways: &[IpAddr]) -> Result<bool, (super::lan::Outside, Option<IpAddr>)> {
+    let gateway = chain.iter().find(|v| !v.is_loopback() && gateways.contains(v));
+    match (verdict, gateway) {
+        (Ok(true), Some(g)) => Err((super::lan::Outside::GatewayProxy, Some(*g))),
+        (v, _) => v.map_err(|why| (why, None)),
+    }
 }
 
 fn user_agent(headers: &HeaderMap) -> String {
@@ -387,8 +472,12 @@ fn user_agent(headers: &HeaderMap) -> String {
 /// envoie pas).
 async fn ws_upgrade(State(server): State<Arc<Server>>, Extension(Peer(peer)): Extension<Peer>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
     let from = origin_of(&server, peer, &headers, "");
+    // Session de l'app web : son cookie, seulement pour une page de ce serveur.
+    let mut page_token = None;
     if let Some(o) = origin_header(&headers) {
-        if !same_origin(&server, &headers, o) {
+        if same_origin(&server, &headers, o) {
+            page_token = cookie_token(&headers, APP_COOKIE);
+        } else {
             server.conns.record(ConnRecord::new(ConnEvent::OriginRefused, from.ip).via(from.via).detail(format!("origine {o}")));
             return (StatusCode::FORBIDDEN, "origine refusée").into_response();
         }
@@ -400,24 +489,24 @@ async fn ws_upgrade(State(server): State<Arc<Server>>, Extension(Peer(peer)): Ex
         server.limits.note(&server, from.ip, &format!("plus de {MAX_PREAUTH_PER_IP} canaux non authentifiés depuis cette adresse"));
         return busy();
     };
-    let Ok(permit) = server.limits.preauth.clone().try_acquire_owned() else {
+    let Some(permit) = place(&server.limits.preauth, &server.limits.preauth_outside, from.home) else {
         server.limits.note(&server, from.ip, &format!("{MAX_PREAUTH} canaux non authentifiés en cours : refusé"));
         return busy();
     };
     let preauth = PreAuth(permit, slot);
-    ws.max_message_size(16 << 20).max_frame_size(16 << 20).on_upgrade(move |socket| super::ws::session(server, socket, from, preauth))
+    ws.max_message_size(16 << 20).max_frame_size(16 << 20).on_upgrade(move |socket| super::ws::session(server, socket, from, preauth, page_token))
 }
 
 // ---------- Page web ----------
 
-fn cookie_token(headers: &HeaderMap) -> Option<String> {
+fn cookie_token(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|kv| kv.trim().split_once('='))
-        .find(|(k, _)| *k == COOKIE)
+        .find(|(k, _)| *k == name)
         .map(|(_, v)| v.to_string())
 }
 
@@ -432,8 +521,8 @@ fn denied(status: StatusCode, msg: impl Into<String>) -> Response {
 /// Session de la page web, ou 401.
 #[allow(clippy::result_large_err)]
 fn web_session(server: &Server, headers: &HeaderMap) -> Result<Granted, Response> {
-    let token = cookie_token(headers).ok_or_else(|| denied(StatusCode::UNAUTHORIZED, "non connecté"))?;
-    server.auth.by_token(&token).ok_or_else(|| denied(StatusCode::UNAUTHORIZED, "session expirée"))
+    let token = cookie_token(headers, COOKIE).ok_or_else(|| denied(StatusCode::UNAUTHORIZED, "non connecté"))?;
+    server.auth.by_token(&token, true).ok_or_else(|| denied(StatusCode::UNAUTHORIZED, "session expirée"))
 }
 
 #[derive(Deserialize)]
@@ -453,14 +542,67 @@ async fn web_login(State(server): State<Arc<Server>>, Extension(Peer(peer)): Ext
             res.headers_mut().insert(header::SET_COOKIE, session_cookie(&g.token, 12 * 3600));
             res
         }
-        Err(d) => {
-            let mut res = (StatusCode::UNAUTHORIZED, Json(json!({ "error": d.reason, "need_code": d.need_code }))).into_response();
-            if let Some(s) = d.retry_after {
-                res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(s.as_secs().max(1)));
-            }
+        Err(d) => login_refused(d),
+    }
+}
+
+fn login_refused(d: super::auth::Denied) -> Response {
+    let mut res = (StatusCode::UNAUTHORIZED, Json(json!({ "error": d.reason, "need_code": d.need_code }))).into_response();
+    if let Some(s) = d.retry_after {
+        res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(s.as_secs().max(1)));
+    }
+    res
+}
+
+/// Connexion de l'app web : mêmes règles que les autres clients, mais le jeton part dans un cookie que
+/// le code de la page ne peut pas lire. Le canal (`ws_upgrade`) le reprend.
+async fn app_login(State(server): State<Arc<Server>>, Extension(Peer(peer)): Extension<Peer>, headers: HeaderMap, Json(msg): Json<crate::api::ClientMsg>) -> Response {
+    let crate::api::ClientMsg::Login { user, password, client, remember, protocol, code } = msg else {
+        return denied(StatusCode::BAD_REQUEST, "connexion attendue");
+    };
+    if protocol != crate::api::PROTOCOL {
+        return denied(StatusCode::BAD_REQUEST, super::ws::version_mismatch(protocol));
+    }
+    let from = origin_of(&server, peer, &headers, &super::ws::clean(&client));
+    match server.auth.login(&user, &password, code.as_deref(), &from, remember, false).await {
+        Ok(g) => {
+            let mut res = Json(json!({ "user": g.user, "session": g.short() })).into_response();
+            res.headers_mut().insert(header::SET_COOKIE, app_cookie(&g.token, remember.then_some(super::auth::ABSOLUTE)));
             res
         }
+        Err(d) => login_refused(d),
     }
+}
+
+#[derive(Deserialize, Default)]
+struct LogoutForm {
+    /// La session à fermer (abrégée) ; sans elle, celle du cookie.
+    #[serde(default)]
+    session: String,
+}
+
+/// Déconnexion, peut-être demandée il y a longtemps (serveur injoignable alors) : si une autre session
+/// s'est ouverte depuis dans ce navigateur, elle reste, avec son cookie.
+async fn app_logout(State(server): State<Arc<Server>>, Extension(Peer(peer)): Extension<Peer>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let wanted = serde_json::from_slice::<LogoutForm>(&body).unwrap_or_default().session;
+    let mut res = Json(json!({ "ok": true })).into_response();
+    if let Some(g) = cookie_token(&headers, APP_COOKIE).and_then(|t| server.auth.by_token(&t, false)) {
+        let from = origin_of(&server, peer, &headers, "HomeSmart Web");
+        if !wanted.is_empty() && wanted != g.short() {
+            // Déjà fermée : rien à faire.
+            let _ = server.auth.revoke(&g.user, &wanted, &from);
+            return res;
+        }
+        server.auth.logout(&g.session_hash, &from);
+    }
+    res.headers_mut().insert(header::SET_COOKIE, app_cookie("", Some(0)));
+    res
+}
+
+/// Sans durée (« rester connecté » décoché) : effacé à la fermeture du navigateur.
+fn app_cookie(token: &str, max_age: Option<i64>) -> HeaderValue {
+    let age = max_age.map(|s| format!("; Max-Age={s}")).unwrap_or_default();
+    HeaderValue::from_str(&format!("{APP_COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict{age}")).unwrap_or(HeaderValue::from_static(""))
 }
 
 async fn web_logout(State(server): State<Arc<Server>>, Extension(Peer(peer)): Extension<Peer>, headers: HeaderMap) -> Response {
@@ -641,13 +783,14 @@ async fn web_access(State(server): State<Arc<Server>>, Extension(Peer(peer)): Ex
         "network_from_page": page_listen.is_some() || page_tls.is_some(),
         "proxy": proxy.map(|(name, port)| json!({ "name": name, "port": port })),
         "tls_mode": server.certs.mode(),
+        "public_certificate": server.certs.public_status(access.public_url.as_deref()),
         "fingerprint": server.certs.fingerprint(),
         "loopback_only": loopback_only,
         "via_proxy": from.via.is_some(),
         "client_ip": from.known().then(|| from.ip.to_string()),
         "client_local": from.home,
         // Adresses privées traitées comme Internet (la box, un proxy non déclaré).
-        "outside": server.outside_notes().iter().map(|n| json!({ "ip": n.ip.to_string(), "reason": n.why.describe(), "last": n.last })).collect::<Vec<_>>(),
+        "outside": server.outside_notes().iter().map(|n| json!({ "ip": n.ip.to_string(), "reason": n.why.describe(), "declare": n.why == super::lan::Outside::UndeclaredProxy, "last": n.last })).collect::<Vec<_>>(),
         "checks": {
             "default_credentials": server.auth.default_credentials(),
             "mfa": server.auth.mfa_status(&g.user).enabled,
@@ -1068,7 +1211,13 @@ mod tests {
     fn cookie_is_read() {
         let mut h = HeaderMap::new();
         h.insert(header::COOKIE, HeaderValue::from_static("a=1; __Host-hs_session=abc; b=2"));
-        assert_eq!(cookie_token(&h).as_deref(), Some("abc"));
+        assert_eq!(cookie_token(&h, COOKIE).as_deref(), Some("abc"));
+        assert_eq!(cookie_token(&h, APP_COOKIE), None, "la page d'administration n'ouvre pas l'app");
+        for (age, end) in [(None, "SameSite=Strict"), (Some(60), "; Max-Age=60")] {
+            let c = app_cookie("abc", age);
+            let c = c.to_str().unwrap();
+            assert!(c.starts_with("__Host-hs_app=abc; Path=/; Secure; HttpOnly;") && c.ends_with(end), "{c}");
+        }
         let c = session_cookie("abc", 60);
         let c = c.to_str().unwrap();
         assert!(c.contains("Secure") && c.contains("HttpOnly") && c.contains("SameSite=Strict"), "{c}");
@@ -1095,6 +1244,43 @@ mod tests {
         }
     }
 
+    /// Internet plein ne ferme pas la porte de la maison.
+    #[test]
+    fn places_are_kept_for_home() {
+        let (all, outside) = (Arc::new(tokio::sync::Semaphore::new(5)), Arc::new(tokio::sync::Semaphore::new(3)));
+        let held: Vec<Place> = (0..3).map(|_| place(&all, &outside, false).unwrap()).collect();
+        assert!(place(&all, &outside, false).is_none());
+        let home = (place(&all, &outside, true).unwrap(), place(&all, &outside, true).unwrap());
+        assert!(place(&all, &outside, true).is_none());
+        drop((held, home));
+        assert_eq!((all.available_permits(), outside.available_permits()), (5, 3));
+    }
+
+    /// La box déclarée proxy : ce qu'elle dit de son client ne le met jamais à la maison.
+    #[test]
+    fn nobody_is_home_through_the_box() {
+        use super::super::lan::Outside;
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let boxes = [ip("192.168.1.1")];
+        let refused = Err((Outside::GatewayProxy, Some(boxes[0])));
+        let trusted = [ip("127.0.0.1"), ip("192.168.1.1"), ip("192.168.1.2")];
+        let of = |peer: &str, forwarded: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert("x-forwarded-for", HeaderValue::from_static(forwarded));
+            let c = client_of(ip(peer), &h, &trusted);
+            through_the_box(&c.chain, if c.ip == UNKNOWN { Err(Outside::SilentProxy) } else { Ok(super::super::auth::is_local(c.ip) && !c.relays) }, &boxes)
+        };
+        assert_eq!(of("192.168.1.1", "192.168.1.50"), refused);
+        assert_eq!(of("::ffff:192.168.1.1", "192.168.1.50"), refused);
+        assert_eq!(of("127.0.0.1", "192.168.1.50, 192.168.1.1"), refused, "notre nginx, derrière la box");
+        assert_eq!(of("127.0.0.1", "192.168.1.50, 192.168.1.1, 192.168.1.2"), refused);
+        assert_eq!(of("192.168.1.1", "203.0.113.7"), Ok(false));
+        assert_eq!(of("127.0.0.1", "192.168.1.50"), Ok(true), "la maison, par notre nginx");
+        assert_eq!(of("127.0.0.1", "192.168.1.50, 192.168.1.2"), Ok(true), "un vrai proxy de la maison");
+        assert_eq!(through_the_box(&[ip("127.0.0.1")], Ok(true), &[ip("127.0.0.1")]), Ok(true));
+        assert_eq!(through_the_box(&[], Ok(true), &boxes), Ok(true));
+    }
+
     /// Plafonds par adresse : une place rendue se reprend.
     #[test]
     fn per_address_slots() {
@@ -1105,6 +1291,13 @@ mod tests {
         assert!(c.take("203.0.113.10".parse().unwrap(), 3).is_some());
         drop(held);
         assert!(c.take(ip, 3).is_some());
+        // Un abonné IPv6 change d'adresse à volonté dans son /64.
+        let v6 = |s: &str| s.parse::<IpAddr>().unwrap();
+        let _one = c.take(v6("2001:db8:1:2::1"), 1).unwrap();
+        assert!(c.take(v6("2001:db8:1:2:ffff::9"), 1).is_none());
+        assert!(c.take(v6("2001:db8:1:3::1"), 1).is_some());
+        assert!(c.take(v6("fe80::1"), 1).is_some() && c.take(v6("fd00::1"), 1).is_some());
+        drop(_one);
         assert!(c.0.lock().unwrap().is_empty(), "plus rien de compté une fois tout rendu");
     }
 }

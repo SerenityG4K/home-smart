@@ -8,7 +8,8 @@ HomeSmart is split in two:
 | `homesmart` | your PC (Windows / Linux) | nothing but display: it signs in to the server with an account, shows the house and sends your commands. No device, key or password is kept on it |
 
 The server speaks **HTTPS only** (a plain HTTP connection is cut without a reply, and logged), on port
-**8130** by default. It also serves a **web administration page** at `https://<server>:8130/admin`.
+**8130** by default. It also serves a **web administration page** at `https://<server>:8130/admin`, and
+the **web app** at `https://<server>:8130/app/` (`/` leads to it once the first configuration is done).
 
 First start: account **admin / admin**. Both the client and the web page show a permanent warning
 until you change it, and **admin / admin is refused from the Internet** (only accepted from your
@@ -71,7 +72,7 @@ encrypted copy of its data (`homesmart.integrations-before.json`).
 3. **Connect the clients** (desktop, mobile) with the same address and account; they ask for the
    6-digit code after the password.
 4. **Later**: the listening address, the port and the certificate can be changed in the page
-   (**Réseau**, applied by a restart of a few seconds); changing the web server (nginx / Apache), the
+   (**Réseau**, applied by a restart of a few seconds); changing the Internet access (direct, nginx, Apache), the
    domain, Let's Encrypt or the firewall is done by running the installer again, which offers to
    reconfigure.
 5. **Updates**: from the page (**Serveur** section), automatically at night if you turn it on, or
@@ -100,10 +101,13 @@ keeps the proposed answer):
 
 1. **Already installed?** Update (keep the settings) or reconfigure the access. Data and accounts are
    kept either way.
-2. **Access**: the home network only (`https://<machine>:8130`); the Internet too **through nginx** or
-   **through Apache** with a Let's Encrypt certificate; or behind a proxy you already run
+2. **Access**: the home network only (`https://<machine>:8130`); the Internet too **straight on
+   port 8130**, **through nginx** or **through Apache**, with a Let's Encrypt certificate; or behind a proxy you already run
    (`127.0.0.1:8130`).
-3. With nginx / Apache: the **domain name** (it shows where its DNS points: your box must forward
+3. With direct access: the **domain name** (its DNS at Cloudflare; your box must forward TCP port 8130 to
+   this machine, nothing else), your Cloudflare token, an optional e-mail, **your acceptance of the Let's
+   Encrypt terms**. See [Direct access](#direct-access-one-port-no-web-server).
+   With nginx / Apache: the **domain name** (it shows where its DNS points: your box must forward
    ports 80 and 443 to this machine), an optional e-mail for expiry notices, **your acceptance of the
    Let's Encrypt terms**, and whether the server stays reachable directly on the home network
    (port 8130, handy when the box cannot loop back to its own public address).
@@ -148,7 +152,7 @@ sudo deploy/linux/install.sh ./homesmart-server --yes --access nginx --domain ma
      --email me@example.com --agree-tos --with-fail2ban --open-firewall
 ```
 
-Options: `--access lan|nginx|apache|proxy`, `--domain`, `--email`, `--agree-tos`, `--lan-too` /
+Options: `--access lan|direct|nginx|apache|proxy`, `--domain`, `--dns-token-file`, `--email`, `--agree-tos`, `--lan-too` /
 `--no-lan`, `--listen ADDR`, `--with-ffmpeg`, `--with-fail2ban` / `--no-fail2ban`, `--open-firewall`,
 `--import FILE`, `--recordings DIR`, `--timezone ZONE`, `--reconfigure`, `--lang fr|en`, `--yes`, `--plain`, `--package` (`--help` lists them).
 
@@ -308,6 +312,45 @@ A client whose server runs on the same machine (`https://127.0.0.1:8130`) trusts
 without asking only if it is the one stored in that server's data folder (any program can listen on
 127.0.0.1), and starts `homesmart-server` itself if it is not running (Windows convenience).
 
+## The web app and its alerts
+
+The phone app also exists as a page of the server, `https://<server>/app/`: devices, cameras, recordings,
+log, Freebox, Zigbee… with the same account. On the home screen of a phone it opens like any app
+(iPhone: Share › Add to Home Screen; Android and PC: the browser's menu › Install app). It comes with the
+server and is updated with it; nothing is loaded from anywhere else.
+
+**Alerts with the app closed.** In Compte › Alertes, « Prévenir cet appareil » subscribes this device to
+emergencies (critical alerts of the log: a fall, a call for help, a tampered camera, a safeguard that
+cuts, a series of failed logins…), or to warnings as well. « Envoyer une alerte d'essai » checks the whole way.
+
+What it takes:
+
+| | |
+|---|---|
+| Certificate | a **recognised** one: a browser gives no notifications to a page whose certificate it does not know, even accepted by hand. In practice: a domain name and Let's Encrypt, which the installer sets up (`--access nginx` or `apache`), or a check by DNS, with [one port open](#direct-access-one-port-no-web-server) or [none](#lets-encrypt-certificate-by-hand-no-proxy) |
+| iPhone, iPad | iOS 16.4 or newer, and the app **opened from the home screen** |
+| Server | outgoing HTTPS (443) to the notification services; **nothing to open** |
+| Phone | an Internet connection. It does not have to reach the server: at home, away, server not exposed, the alert arrives (but opening the app needs access to the server: a VPN or the reverse proxy) |
+
+How it travels: the browser gives the server an address at its notification service (Apple, Google,
+Mozilla or Microsoft) and a key made on the device. The server encrypts each alert for that device
+(RFC 8291) and signs it with its own key (RFC 8292). The service sees that your server sends something to
+that device, when and whether it is urgent; not what it says, and messages all have the same size.
+
+- Up to three alerts at once are shown one by one; beyond, a single notification sums them up. When they keep
+  coming (10 in 10 minutes), they are grouped by the minute (every 10 s for emergencies).
+- A phone that is off receives them when it comes back: emergencies within a day, warnings within 4 hours.
+- Every sending, and every failure, is in the log. A device that signs out, is revoked, or whose
+  account changes password stops receiving at once (an alert already handed to Apple, Google or Mozilla may
+  still arrive), and so does one where "stay signed in" was unticked, once its session expires. A device kept
+  signed in goes on being warned until you remove it. 20 devices per account at most.
+- Repeated attacks on the sign-in page give one alert every quarter of an hour; the others are in the log only,
+  so that they never hide a fall or a break-in.
+- Signing out while the server does not answer: the page says so and finishes as soon as it does. On a shared
+  computer, wait for it.
+- The page is compiled into the server. From the sources: `bash mobile/tool/build-web.sh` (Flutter)
+  before `cargo build`; without it the server builds and works, and `/app/` says the app is not there.
+
 ## Administration
 
 ```bash
@@ -342,8 +385,9 @@ Settings, `/etc/homesmart/server.json`:
 |---|---|
 | `listen` | HTTPS listening addresses. `127.0.0.1:8130` behind a proxy on the same machine; `[::]:8130` for IPv6 |
 | `tls` | `{"mode": "auto"}`: self-signed certificate created on first start (pinned by the clients). `{"mode": "files", "cert": "…/fullchain.pem", "key": "…/privkey.pem"}`: your certificate |
-| `trusted_proxies` | the only addresses whose `X-Forwarded-For` is believed (real client address for the logs, the login throttling and the home network rule). On this machine or the home network only (a remote proxy: through a VPN) |
-| `public_url` | your public address, accepted as origin of the web page behind a proxy |
+| `public_tls` | direct access: `{"cert": …, "key": …}`, a recognised certificate shown only to those who ask for its name (`https://maison.example.com:8130`). By the local address, the clients keep seeing the certificate of `tls` they know, renewals included. Missing or damaged, the server starts all the same and the log says so |
+| `trusted_proxies` | the only addresses whose `X-Forwarded-For` is believed (real client address for the logs, the login throttling and the home network rule). On this machine or the home network only (a remote proxy: through a VPN). Nobody counts as "at home" through your box, even declared here: a visitor from the Internet may arrive with its address |
+| `public_url` | your public address, with its port if it is not 443: accepted as origin of the web page |
 
 Restart after editing: `sudo systemctl restart homesmart`.
 
@@ -362,6 +406,9 @@ over `server.json`.
 - If a setting made in the page cannot be used at start-up (address gone, certificate unreadable),
   the server falls back to `server.json` and says so in the log: the page stays reachable to fix it.
   "Revenir à ceux de l'installation" in the page, or rerunning the installer, removes them.
+- If the certificate of `server.json` itself cannot be used (missing, damaged, or not the one of its key), the
+  server starts with its self-signed certificate and warns in the log: the house's programmes and alarms do
+  not depend on it.
 
 ## Updates
 
@@ -404,7 +451,7 @@ How releases are made and signed: [RELEASES.md](RELEASES.md).
 
 ## Access from outside (like Home Assistant)
 
-`install.sh` sets up nginx or Apache with Let's Encrypt for you (answer "Internet too" to the access
+`install.sh` sets up direct access, nginx or Apache with Let's Encrypt for you (answer "Internet too" to the access
 question). The configurations below are what it writes, for reference or for a proxy you run
 yourself.
 
@@ -413,8 +460,8 @@ Two ways; in both cases **change admin / admin first** and **turn on two-factor 
 
 - **Reverse proxy (recommended)**: nginx or Apache on port 443 with a Let's Encrypt certificate,
   forwarding to the server over HTTPS on `127.0.0.1:8130`. Only 443 is open on your router.
-- **Direct**: forward port 8130 of your router to the server. The client pins the self-signed
-  certificate; a browser will warn about it (or use `"tls": {"mode": "files"}` with a real certificate).
+- **[Direct](#direct-access-one-port-no-web-server)**: forward port 8130 of your router to the server, which
+  shows a Let's Encrypt certificate itself. Simplest when 80 and 443 are already used.
 
 Even safer: a VPN (WireGuard) and no open port at all.
 
@@ -495,7 +542,49 @@ sudo certbot --apache -d maison.example.com
 
 Apache adds `X-Forwarded-For` by itself.
 
-### Let's Encrypt certificate directly on the server (no proxy)
+### Direct access (one port, no web server)
+
+For a machine whose ports 80 and 443 are taken or must stay closed: HomeSmart answers the Internet itself,
+on port 8130, with a recognised certificate.
+
+```bash
+curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh | sudo sh -s -- --reconfigure --access direct --domain maison.example.com
+```
+
+1. At your registrar or at Cloudflare, the name points to the public address of your box (Cloudflare: grey
+   cloud, « DNS only »; its proxy does not carry port 8130).
+2. In the box, forward TCP port 8130 to port 8130 of this machine. Nothing else.
+3. At Cloudflare, create an API token (My Profile › API Tokens › « Edit zone DNS », this domain only) and
+   paste it when the installer asks. Let's Encrypt normally visits port 80; here it reads a DNS record
+   that `homesmart-dns` adds, then removes a few seconds later. The token is encrypted by systemd-creds in
+   `/etc/homesmart/cloudflare.cred`, readable by root only: the HomeSmart service never sees it.
+4. The address is `https://maison.example.com:8130`.
+
+At home, `https://<machine>:8130` keeps its own certificate: clients already connected see no change, now
+or at the renewals. certbot renews by itself; when fewer than 10 days are left, the log raises a warning each
+day (Let's Encrypt no longer sends e-mails about it).
+
+From the Internet, the server answers only those who ask for its name: a connection by the public IP address
+gets no certificate, so the robots that try every address do not learn that there is a HomeSmart here. A VPN whose
+addresses are not private ones (Tailscale) counts as the Internet too: use the name there as well.
+
+**Check once**, from a phone on mobile data (Wi-Fi off): sign in, then look at **Connexions** in the web page.
+The address shown must be the phone's, not your box's. If it is your box's, or another machine of your network,
+this equipment rewrites the addresses. The box itself is always treated as the Internet; another router is not, so
+everyone behind it would count as "at home": turn on two-factor authentication on every account and change
+admin / admin, or do not open the port. fail2ban would also ban that single address for everyone.
+
+**Giving it up**: rerun the installer with another access. It deletes the certificate, its key and the token. Two
+things are left to you: remove the forwarding of port 8130 in the box (the login page would still answer), and
+revoke the token at Cloudflare (My Profile › API Tokens).
+
+Compared with nginx or Apache in front: no request filter or access log other than HomeSmart's own, and the
+address carries `:8130`, which some guest or company networks block. The login throttling, the two-factor
+rule and fail2ban apply in the same way. Only Cloudflare's DNS is handled; elsewhere, use the next section.
+Keep the name for HomeSmart alone: browsers send its session cookies to any other HTTPS service of the same name,
+whatever the port.
+
+### Let's Encrypt certificate by hand (no proxy)
 
 Let's Encrypt files are readable by root only: copy them for the service at each renewal.
 
@@ -511,6 +600,12 @@ sudo chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/homesmart.sh
 ```
 
 and `"tls": {"mode": "files", "cert": "/etc/homesmart/tls/fullchain.pem", "key": "/etc/homesmart/tls/privkey.pem"}`.
+
+**A recognised certificate with nothing open to the Internet** (for the web app's alerts, for instance):
+Let's Encrypt can check the domain through its DNS records instead of a visit. Use certbot's plugin for
+your registrar (`certbot certonly --dns-…`, renewed on its own), and point the name at the server's
+address in the house (`192.168.1.10`). Some routers drop such answers (« DNS rebinding » protection): add
+an exception for the name there.
 
 ### fail2ban
 
@@ -598,6 +693,11 @@ keeps its own (admin / admin until changed).
 - **Web page**: cookie `__Host-` prefixed, `Secure; HttpOnly; SameSite=Strict`, custom header required on every change
   (CSRF), strict Content-Security-Policy (no inline or external script), `X-Frame-Options: DENY`,
   HSTS. The real-time channel refuses pages from other sites (`Origin`).
+- **Web app**: its session is a cookie of its own (`__Host-`, `Secure; HttpOnly; SameSite=Strict`) that
+  the page's code cannot read and that does not open the administration page; same Content-Security-Policy,
+  plus WebAssembly (the drawing engine) and its own images. Alerts are only ever sent to the notification
+  services of Apple, Google, Mozilla and Microsoft, over HTTPS: a subscription naming any other address is
+  refused. Their signing key and the subscriptions are encrypted with the accounts.
 - **Reverse proxy**: `X-Forwarded-For` believed only from `trusted_proxies`, read from right to left
   (the last address is the one the proxy wrote, with or without a port). Reading stops at the first
   unreadable element: what stands further left may come from the client itself.
@@ -629,7 +729,9 @@ keeps its own (admin / admin until changed).
 - **Traceability**: every action of a client is written to the log with its account, address and
   client name; every connection, failure, logout, revocation, password change and refused attempt
   goes to `connections.log` (and journald), readable in the client and on the web page.
-- **Denial of service**: 2048 connections at most at once, 64 per address (trusted proxies apart),
+- **Denial of service**: 2048 connections at most at once, 512 of them kept for the home network, 64 per
+  address (an IPv6 subscriber's whole /64 counts as one; trusted proxies apart), 64 KB and 10 seconds for a
+  request to arrive,
   32 real-time channels waiting for their sign-in (4 per address); beyond, the connection is closed
   and `THROTTLED` is written to the connection log (fail2ban bans the address that insists). Sizes
   asked by a client are bounded (camera thumbnails up to 1920 × 1080, a month of recordings at most).
@@ -709,6 +811,18 @@ From 0.2.0 on, the release workflow installs each release for real before publis
 (x86-64 and ARM): the one-line installer with ufw and fail2ban active, the same again over it, then
 behind nginx and Apache (test certificate), then back to the home network.
 
-Not tested yet: the release workflow on GitHub with the real key, RHEL / Rocky / Fedora and Arch (`dnf` / `pacman` paths, nginx / Apache layouts
+On 2026-12-27, on Windows: the web app served by a demo server, in Chrome (sign-in, devices, live camera,
+sound, snapshot, recordings played and exported, reconnection after a frozen server), and an alert sent
+by the server through Google's notification service, decrypted and shown by Chrome with the app closed.
+
+Direct access, the same day: the two certificates served by name (a real handshake), the installer's
+questions and steps with simulated tools, `homesmart-dns` against a fake Cloudflare. Not yet with the real
+Cloudflare and Let's Encrypt.
+
+On 2026-12-28, a security review of direct access, the web app and its alerts (Hector, an agent driven by a
+language model; each finding checked in the code), then of the corrections themselves: nothing critical; what was
+confirmed is fixed. The removal steps of the installer were played with simulated tools only.
+
+Not tested yet: the web app on a real iPhone or Android phone (and Apple's and Mozilla's services), RHEL / Rocky / Fedora and Arch (`dnf` / `pacman` paths, nginx / Apache layouts
 there, `.rpm`, `PKGBUILD`), a TPM2 chip, Let's Encrypt itself (needs a public domain), a real
 exposure to the Internet: report what breaks.

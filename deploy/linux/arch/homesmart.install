@@ -8,4 +8,6 @@ post_upgrade() {
 }
 pre_remove() {
     systemctl disable --now homesmart.service >/dev/null 2>&1 || true
+    # Direct access: its certificate must not go on being renewed, nor the DNS token stay.
+    if [ -x /usr/local/sbin/homesmart-dns ]; then /usr/local/sbin/homesmart-dns remove || true; fi
 }

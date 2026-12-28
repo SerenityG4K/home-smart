@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- La maison de `tool/icons.py` (repère de 64 unités), dans le cercle central de 66 sur 108. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group android:translateX="22" android:translateY="22">
+        <path
+            android:fillColor="#F7F5F0"
+            android:pathData="M32,14 L52.7,32 L45,32 L45,50 L36,50 L36,38 L28,38 L28,50 L19,50 L19,32 L11.3,32 Z" />
+    </group>
+</vector>

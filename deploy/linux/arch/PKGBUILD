@@ -27,6 +27,7 @@ package() {
     install -Dm755 deploy/linux/install.sh "$pkgdir/usr/share/homesmart/install.sh"
     install -Dm644 deploy/linux/homesmart.service "$pkgdir/usr/share/homesmart/homesmart.service"
     install -Dm644 deploy/linux/homesmart-admin "$pkgdir/usr/share/homesmart/homesmart-admin"
+    install -Dm644 deploy/linux/homesmart-dns "$pkgdir/usr/share/homesmart/homesmart-dns"
     install -Dm644 deploy/linux/logrotate/homesmart "$pkgdir/usr/share/homesmart/logrotate/homesmart"
     install -Dm644 deploy/linux/fail2ban/filter.d/homesmart.conf "$pkgdir/usr/share/homesmart/fail2ban/filter.d/homesmart.conf"
     install -Dm644 deploy/linux/fail2ban/jail.d/homesmart.local "$pkgdir/usr/share/homesmart/fail2ban/jail.d/homesmart.local"
