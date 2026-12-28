@@ -135,6 +135,8 @@ void main() {
     await wait(const Duration(seconds: 1));
     await shot('9-reseau');
     await tester.tap(find.byKey(const Key('net-pair')));
+    // Ouvert d'abord : la page montre encore le résultat d'un ajout précédent, s'il y en a eu un.
+    await waitFor(find.byKey(const Key('net-stop')));
     await waitFor(find.textContaining('Prêt : Tuya'));
     await shot('9-reseau-ajout');
     await tester.tap(find.byKey(const Key('net-stop')));

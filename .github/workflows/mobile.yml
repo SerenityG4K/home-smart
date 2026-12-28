@@ -69,6 +69,13 @@ jobs:
                       print(d["udid"]); sys.exit()
           ')
           echo "simulateur : $UDID"
+          # Une maison toute neuve : les essais d'avant ont ajouté, retiré et réglé des appareils.
+          pkill -f 'homesmart-server --data' || true
+          sleep 2
+          ../target/debug/homesmart-server --data "$RUNNER_TEMP/demo-parcours" run --demo --listen 127.0.0.1:8131 > "$RUNNER_TEMP/server-parcours.log" 2>&1 &
+          for i in $(seq 1 60); do [ -f "$RUNNER_TEMP/demo-parcours/tls/cert.pem" ] && break; sleep 1; done
+          sleep 3
+          tail -n 5 "$RUNNER_TEMP/server-parcours.log"
           xcrun simctl boot "$UDID"
           xcrun simctl bootstatus "$UDID" -b
           echo "$UDID" > "$RUNNER_TEMP/simulator"
@@ -117,7 +124,7 @@ jobs:
           path: |
             ${{ runner.temp }}/screenshots
             ${{ runner.temp }}/ipa/HomeSmart-non-signe.ipa
-            ${{ runner.temp }}/server.log
+            ${{ runner.temp }}/server*.log
           if-no-files-found: warn
 
   android:
