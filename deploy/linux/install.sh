@@ -306,6 +306,11 @@ if [ "$EXISTING" -eq 1 ] && [ "$RECONFIGURE" -eq 0 ] && [ -z "$ACCESS" ] && [ -z
     [ "$MODE" = update ] && CONFIGURE_ACCESS=0
 fi
 
+# Who already answers on the web's ports: "caddy (80), caddy (443)".
+web_ports_held() {
+    { ss -ltnpH 2>/dev/null || true; } | sed -nE 's/^[^ ]+ +[0-9]+ +[0-9]+ +[^ ]*:(80|443) .*users:\(\("([^"]+)".*/\2 (\1)/p' | sort -u | paste -sd, - | sed 's/,/, /g'
+}
+
 LISTEN="0.0.0.0:8130" PUBLIC_URL="" PROXY="" DIRECT=0
 TEST_CERT="${HOMESMART_INSTALL_TEST_CERT:-0}"
 if [ "$CONFIGURE_ACCESS" -eq 1 ]; then
@@ -329,6 +334,11 @@ if [ "$CONFIGURE_ACCESS" -eq 1 ]; then
         direct|nginx|apache)
             NEEDED="$(t "ports 80 and 443" "les ports 80 et 443")"
             if [ "$ACCESS" = direct ]; then DIRECT=1 NEEDED="$(t "port 8130 (TCP)" "le port 8130 (TCP)")"; else PROXY="$ACCESS"; fi
+            # Before anything changes: the chosen web server could not start next to another one.
+            if [ -n "$PROXY" ]; then
+                HELD="$(web_ports_held | tr , '\n' | grep -vE "^ *$([ "$PROXY" = nginx ] && echo nginx || echo '(apache2|httpd)') " | xargs || true)"
+                [ -z "$HELD" ] || die "$(t "$PROXY could not start, this port is already used by" "$PROXY ne pourrait pas démarrer, ce port est déjà pris par") : $HELD. $(t "Stop that program, or choose another access: through that web server, straight on port 8130 (direct), or behind your own proxy (proxy)." "Arrête ce programme, ou choisis un autre accès : par ce serveur web, en direct sur le port 8130 (direct), ou derrière ton propre proxy (proxy).")"
+            fi
             while [ -z "$DOMAIN" ]; do
                 ask DOMAIN "$(t "Public name of the house (its DNS must point to your Internet box):" "Nom public de la maison (son DNS doit pointer vers ta box Internet) :")" ""
                 [ "$INTERACTIVE" -eq 1 ] || [ -n "$DOMAIN" ] || die "--domain $(t "is needed with --access" "est nécessaire avec --access") $ACCESS"
@@ -949,13 +959,14 @@ selinux_proxy() {
 }
 
 web_reload() {
-    case "$PROXY" in
-        nginx) nginx -t && { systemctl enable nginx >/dev/null 2>&1 || true; systemctl reload-or-restart nginx; } ;;
-        apache)
-            local ctl unit
-            ctl="$(command -v apache2ctl || command -v apachectl)"; unit="$WEB_UNIT"
-            "$ctl" configtest && { systemctl enable "$unit" >/dev/null 2>&1 || true; systemctl reload-or-restart "$unit"; } ;;
-    esac
+    local unit=nginx check=(nginx -t) held
+    if [ "$PROXY" = apache ]; then unit="$WEB_UNIT"; check=("$(command -v apache2ctl || command -v apachectl)" configtest); fi
+    "${check[@]}" || die "$(t "HomeSmart runs, but $unit refuses its configuration (just above): fix it, then rerun with --reconfigure" "HomeSmart tourne, mais $unit refuse sa configuration (juste au-dessus) : corrige-la, puis relance avec --reconfigure")"
+    systemctl enable "$unit" >/dev/null 2>&1 || true
+    systemctl reload-or-restart "$unit" && return 0
+    journalctl -u "$unit" -n 8 --no-pager -o cat 2>/dev/null | while IFS= read -r line; do note "$line"; done || true
+    held="$(web_ports_held)"
+    die "$(t "HomeSmart runs, but $unit does not start" "HomeSmart tourne, mais $unit ne démarre pas")${held:+ : $(t "ports already used by" "ports déjà pris par") $held}. $(t "Then rerun with --reconfigure." "Relance ensuite avec --reconfigure.")"
 }
 
 nginx_conf_path() {
