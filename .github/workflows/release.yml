@@ -355,7 +355,7 @@ jobs:
           . ./essai.sh
           installe --open-firewall --with-fail2ban
           page https://127.0.0.1:8130/admin
-          page https://127.0.0.1:8130/app/
+          page --compressed https://127.0.0.1:8130/app/   # toujours envoyée compressée
           homesmart-server --version | grep -F "$VERSION" || rate "ce n'est pas la version $VERSION"
           systemctl is-active homesmart homesmart-update.path fail2ban || rate "un service ne tourne pas"
           grep -F "$(empreinte)" install.log || rate "l'empreinte affichée n'est pas celle du certificat"
@@ -442,7 +442,7 @@ jobs:
           maison="$(empreinte -noservername)"
           installe --reconfigure --access direct --domain maison.example.com --agree-tos
           sudo cat /etc/homesmart/test-cert/fullchain.pem > reconnu.pem
-          curl -fsS --max-time 10 --cacert reconnu.pem --resolve maison.example.com:8130:127.0.0.1 https://maison.example.com:8130/admin | grep -qi homesmart || rate "le nom public n'a pas son certificat"
+          curl -fsS --max-time 10 --cacert reconnu.pem --resolve maison.example.com:8130:127.0.0.1 https://maison.example.com:8130/admin | grep -i homesmart >/dev/null || rate "le nom public n'a pas son certificat"
           [ "$(empreinte -noservername)" = "$maison" ] || rate "le certificat de la maison a changé"
           [ "$(sudo stat -c '%U:%G %a' /etc/homesmart/tls-public/privkey.pem)" = "root:homesmart 640" ] || rate "droits de la clé publique"
           # Une mise à jour garde l'accès direct ; un autre choix le retire.
