@@ -1,6 +1,6 @@
 # Arch Linux: makepkg -si (from this folder). Builds the server without the desktop client.
 pkgname=homesmart-server
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="HomeSmart server: local smart home (Tuya, TP-Link, cameras, local AI), HTTPS with accounts"
 arch=('x86_64' 'aarch64')
