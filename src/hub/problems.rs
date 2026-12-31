@@ -13,12 +13,14 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Délai avant de juger un changement fait hors de HomeSmart : la ligne de commande inscrit
 /// son action au journal juste après l'avoir faite.
 const EXTERNAL_VERDICT: Duration = Duration::from_secs(4);
+/// Une seule écriture de la marque de session à la fois : celle d'une fermeture propre est la dernière.
+static SESSION_WRITE: Mutex<()> = Mutex::new(());
 /// Puissance habituelle relue dans l'historique au plus toutes les 15 min.
 const TYPICAL_REFRESH: Duration = Duration::from_secs(15 * 60);
 
@@ -412,18 +414,24 @@ impl Hub {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                let st = {
+                // L'écriture attend le disque (elle doit survivre à une coupure de courant) : sur un fil
+                // à part, un disque lent ne retarde ni les images ni les commandes.
+                let hub = hub.clone();
+                let write = move || {
+                    let _one = SESSION_WRITE.lock().unwrap();
                     let mut st = hub.problems.lock().unwrap();
                     let mut traces: Vec<Trace> = st.traces.values().filter(|t| !t.samples.is_empty()).cloned().collect();
                     traces.sort_by(|a, b| a.name.cmp(&b.name));
-                    st.session.as_mut().filter(|(_, m)| !m.clean).map(|(p, m)| {
+                    let now = st.session.as_mut().filter(|(_, m)| !m.clean).map(|(p, m)| {
                         (m.alive, m.traces) = (Local::now(), traces);
                         (p.clone(), m.clone())
-                    })
+                    });
+                    drop(st);
+                    if let Some((path, mark)) = now {
+                        mark.save(&path);
+                    }
                 };
-                if let Some((path, mark)) = st {
-                    mark.save(&path);
-                }
+                let _ = tokio::task::spawn_blocking(write).await;
             }
         });
         // Même après une fermeture propre : ce PC a pu perdre son alimentation depuis, HomeSmart fermé.
@@ -438,6 +446,7 @@ impl Hub {
 
     /// Fermeture normale : la marque le dit.
     pub(super) fn end_session_watch(&self) {
+        let _one = SESSION_WRITE.lock().unwrap();
         let st = self.problems.lock().unwrap().session.as_mut().map(|(p, m)| {
             (m.alive, m.clean) = (Local::now(), true);
             (p.clone(), m.clone())

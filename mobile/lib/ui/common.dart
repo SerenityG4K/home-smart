@@ -1,10 +1,13 @@
 /// Éléments partagés : bandeaux, confirmations, formats français.
 library;
 
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../api/client.dart';
 import 'theme.dart';
+import 'watch.dart';
 
 /// Nombre à la française : « 125,3 ».
 String fr(num x, [int decimals = 1]) => x.toStringAsFixed(decimals).replaceAll('.', ',');
@@ -38,50 +41,155 @@ String fingerprintLines(String fp) {
   return '${parts.sublist(0, half).join(':')}\n${parts.sublist(half).join(':')}';
 }
 
-/// Bandeau en haut de l'écran.
-class StatusBanner extends StatelessWidget {
-  const StatusBanner({super.key, required this.color, required this.icon, required this.text});
-  final Color color;
-  final IconData icon;
+/// Titre d'une page de l'écran principal ; il défile avec elle. `sentence` : ce qui compte en
+/// premier, puis le reste, plus discret.
+class PageTitle extends StatelessWidget {
+  const PageTitle(this.text, {super.key, this.sentence});
   final String text;
+  final (String, String)? sentence;
 
   @override
-  Widget build(BuildContext context) => Container(
-        width: double.infinity,
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-        color: color.withValues(alpha: 0.16),
-        child: Row(children: [
-          Icon(icon, color: color, size: 20),
-          const SizedBox(width: 10),
-          Expanded(child: Text(text, style: TextStyle(color: color, fontSize: 13, fontWeight: FontWeight.w600))),
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.fromLTRB(20, 18, 20, 4),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Semantics(header: true, child: Text(text, style: const TextStyle(fontSize: 30, height: 1.15, fontWeight: FontWeight.w700))),
+          if (sentence case (final strong, final rest)?)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text.rich(
+                TextSpan(text: strong, style: const TextStyle(fontWeight: FontWeight.w600), children: [TextSpan(text: rest, style: const TextStyle(color: Palette.muted, fontWeight: FontWeight.w400))]),
+                style: const TextStyle(fontSize: 15, height: 1.35),
+              ),
+            ),
         ]),
       );
 }
 
-/// Bandeau rouge tant que admin/admin sert, et bandeau de reconnexion.
-class SessionBanners extends StatelessWidget {
-  const SessionBanners({super.key, required this.client});
-  final HomeSmartClient client;
+/// Intertitre d'une page.
+class SectionTitle extends StatelessWidget {
+  const SectionTitle(this.text, {super.key});
+  final String text;
 
   @override
-  Widget build(BuildContext context) {
-    final s = client.state;
-    return Column(mainAxisSize: MainAxisSize.min, children: [
-      if (client.welcome?.defaultCredentials ?? false)
-        const StatusBanner(
-          key: Key('default-credentials'),
-          color: Palette.crit,
-          icon: Icons.warning_amber_rounded,
-          text: 'Identifiants par défaut admin / admin encore en service : change-les (onglet Compte).',
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.fromLTRB(20, 22, 20, 10),
+        child: Semantics(header: true, child: Text(text, style: const TextStyle(fontSize: 15, color: Palette.muted, fontWeight: FontWeight.w700))),
+      );
+}
+
+/// Bandeau en haut de l'écran.
+class StatusBanner extends StatelessWidget {
+  const StatusBanner({super.key, required this.color, required this.icon, required this.text, this.onTap});
+  final Color color;
+  final IconData icon;
+  final String text;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+        child: Material(
+          color: color.withValues(alpha: 0.15),
+          borderRadius: BorderRadius.circular(14),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Row(children: [
+                Icon(icon, color: color, size: 20),
+                const SizedBox(width: 10),
+                Expanded(child: Text(text, style: TextStyle(color: color, fontSize: 13, fontWeight: FontWeight.w600))),
+                if (onTap != null) Icon(Icons.chevron_right_rounded, color: color, size: 20),
+              ]),
+            ),
+          ),
         ),
-      if (s.phase == LinkPhase.offline || (s.phase == LinkPhase.connecting && client.welcome != null))
-        StatusBanner(
-          color: Palette.warn,
-          icon: Icons.cloud_off_rounded,
-          text: s.reason == null || s.reason == 'en pause' ? 'Reconnexion au serveur…' : 'Reconnexion au serveur… (${s.reason})',
-        ),
-    ]);
+      );
+}
+
+/// Bandeau rouge tant que admin/admin sert, et bandeau de reconnexion. Une coupure très courte
+/// (retour dans l'app, borne Wi-Fi changée) ne montre rien : l'écran ne sursaute pas pour rien.
+class SessionBanners extends StatefulWidget {
+  const SessionBanners({super.key, required this.client, this.onCredentials});
+  final HomeSmartClient client;
+
+  /// Mène au changement des identifiants.
+  final VoidCallback? onCredentials;
+
+  @override
+  State<SessionBanners> createState() => _SessionBannersState();
+}
+
+class _SessionBannersState extends State<SessionBanners> {
+  static const _patience = Duration(milliseconds: 1500);
+  Timer? _timer;
+  bool _shown = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.client.addListener(_check);
+    _check();
   }
+
+  @override
+  void dispose() {
+    widget.client.removeListener(_check);
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  bool get _cut {
+    final c = widget.client;
+    return c.state.phase == LinkPhase.offline || (c.state.phase == LinkPhase.connecting && c.welcome != null);
+  }
+
+  void _check() {
+    if (!_cut) {
+      _timer?.cancel();
+      _timer = null;
+      _shown = false;
+    } else if (!_shown) {
+      _timer ??= Timer(_patience, () {
+        if (mounted) {
+          setState(() => _shown = true);
+        }
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Watch(
+        widget.client,
+        select: () => (widget.client.welcome?.defaultCredentials ?? false, widget.client.state.phase, widget.client.state.reason),
+        builder: (context, seen) {
+          final (byDefault, _, reason) = seen;
+          return AnimatedSize(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              if (byDefault)
+                StatusBanner(
+                  key: const Key('default-credentials'),
+                  color: Palette.crit,
+                  icon: Icons.warning_amber_rounded,
+                  text: widget.onCredentials == null ? 'Identifiants admin / admin encore en service : change-les dans Compte.' : 'Identifiants admin / admin encore en service : change-les.',
+                  onTap: widget.onCredentials,
+                ),
+              if (_shown && _cut)
+                StatusBanner(
+                  color: Palette.warn,
+                  icon: Icons.cloud_off_rounded,
+                  text: reason == null || reason == 'en pause' ? 'Reconnexion au serveur…' : 'Reconnexion au serveur… ($reason)',
+                ),
+              // L'écran défile sous le bandeau sans le toucher.
+              SizedBox(width: double.infinity, height: byDefault || (_shown && _cut) ? 8 : 0),
+            ]),
+          );
+        },
+      );
 }
 
 /// Demande de confirmation ; `true` si l'utilisateur accepte.
@@ -89,7 +197,6 @@ Future<bool> confirm(BuildContext context, {required String title, required Stri
   final ok = await showDialog<bool>(
     context: context,
     builder: (c) => AlertDialog(
-      backgroundColor: Palette.surface,
       title: Text(title),
       content: Text(message),
       actions: [

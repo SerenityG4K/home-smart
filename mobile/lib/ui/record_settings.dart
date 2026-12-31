@@ -141,7 +141,7 @@ class _RecordSettingsState extends State<RecordSettings> {
           const Text('La vidéo est gardée sur le disque de HomeSmart. Quand la place réservée est pleine, les plus anciennes s\'effacent.', style: TextStyle(color: Palette.muted, fontSize: 13)),
           const SizedBox(height: 16),
           SegmentedButton<RecordMode>(
-            segments: [for (final m in RecordMode.values) ButtonSegment(value: m, label: Text(m.label))],
+            segments: [for (final m in RecordMode.values) ButtonSegment(value: m, label: FittedBox(fit: BoxFit.scaleDown, child: Text(m.label, softWrap: false)))],
             selected: {rec.mode},
             showSelectedIcon: false,
             onSelectionChanged: allowed ? (s) => set('mode', s.first.name) : null,

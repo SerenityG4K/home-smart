@@ -224,8 +224,10 @@ dans `homesmart.secrets.json` (voir « Clés et mots de passe » plus bas).
   détectées automatiquement si l'appareil s'annonce sur le réseau.
 - Un appareil **détecté** mais pas encore configuré apparaît en bas du tableau de bord ; « Ajouter »
   pré-remplit son identifiant, son IP et sa version.
-- Clique sur une carte pour ouvrir ses commandes, la liste de tous ses DP et ses réglages
-  (renommer, pièce, IP fixe, version, clé, suppression).
+- Clique sur une tuile pour allumer ou éteindre l'appareil. « ⋯ » (ou un clic droit ; un appui long
+  sur le téléphone) ouvre ses commandes, et sur le bureau la liste de tous ses DP et ses réglages
+  (renommer, pièce, IP fixe, version, clé, suppression). Sur le téléphone, une multiprise s'ouvre
+  toujours : un appui ne coupe jamais toutes ses sorties à la fois.
 - Le petit « ⚡ 23 ms » sur une carte, c'est le temps mesuré entre ta commande et la confirmation de l'appareil.
 
 ### Protection des réglages de l'appareil
@@ -846,7 +848,7 @@ vérifié avec les certificats racines de Free. Rien ne passe par un cloud ni pa
 - **Attention au Wi-Fi** : une fois coupé, les prises, lampes, caméras et téléphones sans fil ne
   répondent plus. Il se rallume depuis un appareil branché à la box par câble. HomeSmart demande
   confirmation avant.
-- **Téléphone** : une carte Freebox au bas de l'onglet Appareils donne l'essentiel et les mêmes
+- **Téléphone** : la ligne Freebox au bas de l'onglet Maison donne l'essentiel et les mêmes
   commandes. L'association se fait depuis le client de bureau.
 - **Retrait** : au bas de la page. L'autorisation reste dans Freebox OS tant que tu ne l'y effaces pas.
 - **Pas pris en charge** : Freebox Home (alarme, capteurs, volets), RAID, ports réseau, contrôle
@@ -884,7 +886,7 @@ protections et les mêmes programmes que les autres. Tout commence par Maison �
 - **Clés de chiffrement** : rangées chiffrées, un fichier par protocole (`homesmart.zwave.json`,
   `homesmart.matter.json`…). Garde un export du serveur : sans ces clés, les appareils Z-Wave chiffrés
   et Matter sont à ajouter de nouveau.
-- **Téléphone** : les mêmes réseaux au bas de l'onglet Appareils, ajout compris.
+- **Téléphone** : les mêmes réseaux au bas de l'onglet Maison, ajout compris.
 - **Ce qui est vérifié** : les pilotes passent par leurs vrais octets contre des clés et des appareils
   simulés ; Matter, contre un appareil virtuel écrit avec une autre bibliothèque. **Aucune vraie clé
   ni aucun appareil du commerce n'a encore été essayé** : tes retours sont bienvenus.
@@ -920,7 +922,7 @@ ni port ouvert, et présente leurs appareils comme les siens.
 - **Accès enregistrés** : mots de passe et jetons sont chiffrés dans `homesmart.integrations.json`.
   Quelques intégrations écrivent en plus leur propre fichier (clé ou certificat d'appairage :
   Android TV, Harmony, HomeKit, KNX…) dans le dossier `integrations`, lisible par le seul compte du serveur.
-- **Téléphone** : les mêmes cartes, la même page et l'ajout ; les programmes restent sur le bureau.
+- **Téléphone** : les mêmes tuiles, la même page et l'ajout ; les programmes restent sur le bureau.
 - **Limites** : les intégrations qui renvoient vers un site pour s'autoriser (connexion OAuth) ne
   passent pas ; quelques-unes demandent un compilateur C pour s'installer (ESPHome, Xiaomi miIO sous
   Windows) ; les flux des caméras ne sont pas affichés ; sur un serveur Linux installé en service, le

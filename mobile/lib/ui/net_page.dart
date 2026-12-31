@@ -69,20 +69,19 @@ Future<void> forgetDevice(BuildContext context, HomeSmartClient client, HaDevice
   }
 }
 
-/// Carte de l'onglet Appareils : un réseau par ligne.
-class NetCard extends StatelessWidget {
-  const NetCard({super.key, required this.client});
+/// Au bas de l'onglet Maison : un réseau par ligne.
+class NetRows extends StatelessWidget {
+  const NetRows({super.key, required this.client});
   final HomeSmartClient client;
 
   @override
-  Widget build(BuildContext context) => Card(
-        child: Column(children: [
+  Widget build(BuildContext context) => Column(children: [
           for (final n in client.nets)
             if (n.state != 'absent' || client.can(Perm.settings))
               ListTile(
                 key: Key('net-${n.protocol.name}'),
                 leading: Icon(Icons.hub_rounded, color: n.state == 'absent' ? Palette.faint : Palette.accent),
-                title: Text(n.protocol.label, style: const TextStyle(fontWeight: FontWeight.w700)),
+                title: Text(n.protocol.label, style: const TextStyle(fontWeight: FontWeight.w600)),
                 subtitle: Text(
                   switch (n.state) {
                     'absent' => switch (n.protocol) {
@@ -99,8 +98,7 @@ class NetCard extends StatelessWidget {
                 trailing: const Icon(Icons.chevron_right_rounded, color: Palette.faint),
                 onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => NetPage(client: client, protocol: n.protocol))),
               ),
-        ]),
-      );
+      ]);
 }
 
 class NetPage extends StatefulWidget {

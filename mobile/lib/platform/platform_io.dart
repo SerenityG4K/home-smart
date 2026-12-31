@@ -6,6 +6,7 @@ library;
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/foundation.dart';
@@ -237,3 +238,11 @@ class _NoAlerts implements DeviceAlerts {
 }
 
 const DeviceAlerts deviceAlerts = _NoAlerts();
+
+/// Image d'une caméra, décodée par le système hors du fil de l'interface.
+Future<ui.Image> decodeJpeg(Uint8List bytes) async {
+  final codec = await ui.instantiateImageCodec(bytes);
+  final frame = await codec.getNextFrame();
+  codec.dispose();
+  return frame.image;
+}

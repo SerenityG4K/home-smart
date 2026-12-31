@@ -2,6 +2,7 @@
 //! recherche dans le catalogue, intégrations déjà ajoutées ; et les formulaires que chaque
 //! intégration demande de remplir, dessinés d'après la description de leurs champs.
 
+use super::fx;
 use super::ha_ui::{parse_number, pick, Do, News};
 use super::icons::{self, Icon};
 use super::{cloud_import, theme, widgets, App};
@@ -407,7 +408,7 @@ impl App {
         let Some(mut f) = self.ha.form.take() else { return };
         let form = f.form.clone().unwrap_or_default();
         let (mut close, mut send, mut open) = (false, None, None);
-        let modal = egui::Modal::new(Id::unique("ha-form")).backdrop_color(theme::scrim()).frame(window()).show(ctx, |ui| {
+        let modal = fx::modal(ctx, "ha-form", window(), |ui| {
             ui.set_width(460.0);
             tall(ctx, 190.0).id_salt(&form.flow).show(ui, |ui| {
                 if f.form.is_none() {
@@ -558,7 +559,7 @@ impl App {
                 self.ha_task(async move { News::Catalog(hub.ha_catalog().await.map_err(|e| format!("{e:#}"))) });
             }
         }
-        let modal = egui::Modal::new(Id::unique("ha-add")).backdrop_color(theme::scrim()).frame(window()).show(ctx, |ui| {
+        let modal = fx::modal(ctx, "ha-add", window(), |ui| {
             ui.set_width(520.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Intégrations Home Assistant").font(theme::bold(21.0)));

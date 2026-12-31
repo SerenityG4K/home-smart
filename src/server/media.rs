@@ -296,39 +296,56 @@ pub fn encode_jpeg(frame: &Frame, max_width: u32) -> Result<(Vec<u8>, usize, usi
     Ok((out, w, h))
 }
 
+/// Moyenne d'au plus quelques pixels par case (tous si la réduction est faible, sinon un sur
+/// `écart / 4`) : assez pour éviter le crénelage, sans coûter cher. Les colonnes sont calculées une
+/// fois, et les sommes faites ligne par ligne, dans l'ordre de la mémoire.
 fn downscale(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
-    let mut out = vec![0u8; dw * dh * 4];
-    for y in 0..dh {
-        let y0 = y * sh / dh;
-        let y1 = ((y + 1) * sh / dh).max(y0 + 1).min(sh);
-        for x in 0..dw {
+    let cols: Vec<(usize, usize, usize)> = (0..dw)
+        .map(|x| {
             let x0 = x * sw / dw;
             let x1 = ((x + 1) * sw / dw).max(x0 + 1).min(sw);
-            let mut acc = [0u32; 4];
-            // Au plus 4 × 4 échantillons : assez pour éviter le crénelage, sans coûter cher.
-            let sy = ((y1 - y0) / 4).max(1);
-            let sx = ((x1 - x0) / 4).max(1);
-            let mut n = 0u32;
-            let mut yy = y0;
-            while yy < y1 {
-                let mut xx = x0;
-                while xx < x1 {
-                    let i = (yy * sw + xx) * 4;
+            let step = ((x1 - x0) / 4).max(1);
+            (x0, step, (x1 - x0).div_ceil(step))
+        })
+        .collect();
+    let mut out = vec![0u8; dw * dh * 4];
+    let mut acc = vec![[0u32; 4]; dw];
+    for (y, line) in out.chunks_exact_mut(dw * 4).enumerate() {
+        let y0 = y * sh / dh;
+        let y1 = ((y + 1) * sh / dh).max(y0 + 1).min(sh);
+        let step = ((y1 - y0) / 4).max(1);
+        acc.fill([0; 4]);
+        for yy in (y0..y1).step_by(step) {
+            let row = src[yy * sw * 4..(yy + 1) * sw * 4].as_chunks::<4>().0;
+            for (a, &(x0, dx, n)) in acc.iter_mut().zip(&cols) {
+                let mut x = x0;
+                for _ in 0..n {
+                    let p = row[x];
                     for c in 0..4 {
-                        acc[c] += src[i + c] as u32;
+                        a[c] += p[c] as u32;
                     }
-                    n += 1;
-                    xx += sx;
+                    x += dx;
                 }
-                yy += sy;
             }
-            let o = (y * dw + x) * 4;
+        }
+        let rows = (y1 - y0).div_ceil(step);
+        for ((o, a), &(_, _, n)) in line.as_chunks_mut::<4>().0.iter_mut().zip(&acc).zip(&cols) {
+            let inv = inverse((rows * n) as u32);
             for c in 0..4 {
-                out[o + c] = (acc[c] / n.max(1)) as u8;
+                o[c] = mean(a[c], inv);
             }
         }
     }
     out
+}
+
+/// Division par `n` (49 pixels au plus) remplacée par une multiplication, au résultat identique.
+fn inverse(n: u32) -> u32 {
+    (1 << 22) / n + 1
+}
+
+fn mean(sum: u32, inverse: u32) -> u8 {
+    ((sum as u64 * inverse as u64) >> 22) as u8
 }
 
 /// Dossiers dont les fichiers peuvent être téléchargés : captures et enregistrements exportés.
@@ -389,6 +406,60 @@ async fn send_file(conn: &Conn, real: &Path, transfer: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// La réduction écrite simplement, case par case : la version rapide doit rendre les mêmes pixels.
+    fn reference(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+        let mut out = vec![0u8; dw * dh * 4];
+        for y in 0..dh {
+            let y0 = y * sh / dh;
+            let y1 = ((y + 1) * sh / dh).max(y0 + 1).min(sh);
+            for x in 0..dw {
+                let x0 = x * sw / dw;
+                let x1 = ((x + 1) * sw / dw).max(x0 + 1).min(sw);
+                let mut acc = [0u32; 4];
+                // Au plus 4 × 4 échantillons : assez pour éviter le crénelage, sans coûter cher.
+                let sy = ((y1 - y0) / 4).max(1);
+                let sx = ((x1 - x0) / 4).max(1);
+                let mut n = 0u32;
+                let mut yy = y0;
+                while yy < y1 {
+                    let mut xx = x0;
+                    while xx < x1 {
+                        let i = (yy * sw + xx) * 4;
+                        for c in 0..4 {
+                            acc[c] += src[i + c] as u32;
+                        }
+                        n += 1;
+                        xx += sx;
+                    }
+                    yy += sy;
+                }
+                let o = (y * dw + x) * 4;
+                for c in 0..4 {
+                    out[o + c] = (acc[c] / n.max(1)) as u8;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_fast_reduction_gives_the_very_same_pixels() {
+        for n in 1..=64u32 {
+            assert!((0..=n * 255).all(|sum| mean(sum, inverse(n)) == (sum / n) as u8), "division par {n}");
+        }
+        for (sw, sh, dw) in [(2304usize, 1296usize, 960usize), (640, 360, 390), (640, 480, 320), (1000, 562, 333), (1920, 1080, 90), (97, 55, 96), (64, 3, 7), (5, 5, 1)] {
+            let mut s = 7u32;
+            let src: Vec<u8> = (0..sw * sh * 4)
+                .map(|_| {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (s >> 24) as u8
+                })
+                .collect();
+            let (dw, dh) = scaled_size(sw, sh, dw as u32);
+            assert!(downscale(&src, sw, sh, dw, dh) == reference(&src, sw, sh, dw, dh), "{sw}×{sh} → {dw}×{dh}");
+        }
+    }
 
     /// Session révoquée : le téléchargement s'arrête en route, et le son ne se rebranche pas.
     #[tokio::test]

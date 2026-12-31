@@ -143,7 +143,7 @@ class HaDevice {
   /// Allumé ; une enceinte sans marche/arrêt l'est pendant la lecture.
   bool get lit => on ?? const ['playing', 'buffering'].contains(mainEntity?.state);
 
-  /// Un interrupteur a un sens sur sa carte.
+  /// Un appui sur sa tuile peut l'allumer ou l'éteindre.
   bool get canSwitch {
     final e = mainEntity;
     return e != null && (e.control('on') != null || ((e.kind == 'climate' || e.kind == 'water_heater') && e.control('mode') != null));

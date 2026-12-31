@@ -1,6 +1,7 @@
 //! Vision par IA dans la vue d'une caméra : réglages, état, personnes en vue (avec
 //! « Enregistrer ce visage »), visages connus, et dessin des détections sur la vidéo.
 
+use super::super::fx;
 use super::super::icons::{self, Icon};
 use super::super::{theme, widgets, App};
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, Painter, Rect, RichText, Stroke, StrokeKind, Ui};
@@ -305,8 +306,8 @@ impl App {
     pub(in crate::gui) fn photo_face_dialog(&mut self, ctx: &egui::Context) {
         let Some((path, mut name, mut error)) = self.photo_face.take() else { return };
         let mut keep = true;
-        let frame = egui::Frame::new().fill(theme::surface()).stroke(Stroke::new(1.0, theme::line())).corner_radius(CornerRadius::same(16)).inner_margin(egui::Margin::same(22));
-        let modal = egui::Modal::new(egui::Id::unique("photo-face")).frame(frame).show(ctx, |ui| {
+        let frame = egui::Frame::new().fill(theme::surface()).stroke(Stroke::new(1.0, theme::line())).corner_radius(CornerRadius::same(22)).inner_margin(egui::Margin::same(24));
+        let modal = fx::modal(ctx, "photo-face", frame, |ui| {
             ui.set_width(420.0);
             ui.label(RichText::new("Enregistrer un visage depuis une photo").size(18.0).strong());
             ui.add_space(4.0);

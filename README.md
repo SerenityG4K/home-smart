@@ -223,8 +223,10 @@ The keys are not written to the configuration file: they are kept apart, encrypt
   detected automatically if the device announces itself on the network.
 - A device that is **detected** but not yet configured appears at the bottom of the dashboard; « Ajouter » (Add)
   pre-fills its ID, its IP and its version.
-- Click a card to open its controls, the list of all its DPs and its settings
-  (rename, room, static IP, version, key, delete).
+- Click a tile to turn the device on or off. "⋯" (or a right click; a long press on the phone) opens
+  its controls and, on the desktop, the list of all its DPs and its settings (rename, room, static IP,
+  version, key, delete). On the phone, a power strip always opens: one tap never cuts all of its
+  outlets at once.
 - The small « ⚡ 23 ms » on a card is the time measured between your command and the device's confirmation.
 
 ### Protecting the device's settings
@@ -851,8 +853,8 @@ checked against Free's root certificates. Nothing goes through a cloud or a Free
   restarted, Wi-Fi changed outside HomeSmart, a device never seen before on the network.
 - **Beware of Wi-Fi**: once off, wireless plugs, lamps, cameras and phones stop responding. It is
   turned back on from a device wired to the box. HomeSmart asks for confirmation first.
-- **Phone**: a Freebox card at the bottom of the Appareils (Devices) tab gives the essentials and the
-  same commands. Pairing is done from the desktop client.
+- **Phone**: the Freebox row at the bottom of the Maison (Home) tab gives the essentials and the same
+  commands. Pairing is done from the desktop client.
 - **Removal**: at the bottom of the page. The authorization stays in Freebox OS until you delete it there.
 - **Not supported**: Freebox Home (alarm, sensors, shutters), RAID, network ports, parental control,
   Wake-on-LAN.
@@ -889,7 +891,7 @@ schedules as the others. It all starts at Maison › « + ».
 - **Encryption keys**: stored encrypted, one file per protocol (`homesmart.zwave.json`,
   `homesmart.matter.json`…). Keep an export of the server: without these keys, encrypted Z-Wave
   devices and Matter devices have to be added again.
-- **Phone**: the same networks at the bottom of the devices tab, adding included.
+- **Phone**: the same networks at the bottom of the Maison (Home) tab, adding included.
 - **What is verified**: the drivers go through their real bytes against simulated sticks and devices;
   Matter, against a virtual device written with another library. **No real stick and no commercial
   device has been tried yet**: feedback is welcome.
@@ -924,7 +926,7 @@ port, and shows their devices like its own.
 - **Saved credentials**: passwords and tokens are encrypted in `homesmart.integrations.json`. A few
   integrations also write a file of their own (pairing key or certificate: Android TV, Harmony,
   HomeKit, KNX…) in the `integrations` folder, readable by the server's account only.
-- **Phone**: the same cards, the same page, and adding; schedules stay on the desktop.
+- **Phone**: the same tiles, the same page, and adding; schedules stay on the desktop.
 - **Limits**: integrations that send you to a website to authorize them (OAuth) do not work; a few
   need a C compiler to install (ESPHome, Xiaomi miIO on Windows); camera streams are not shown; on a
   Linux server installed as a service, Bluetooth is closed by the service's hardening. No module on

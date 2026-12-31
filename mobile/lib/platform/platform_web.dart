@@ -8,6 +8,8 @@ import 'dart:convert';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
+import 'dart:ui_web' as ui_web;
 
 import 'package:web/web.dart' as web;
 
@@ -407,3 +409,10 @@ class _WebAlerts implements DeviceAlerts {
 }
 
 final DeviceAlerts deviceAlerts = _WebAlerts();
+
+/// Image d'une caméra, décodée par le navigateur hors du fil de la page. Le chemin général de Flutter
+/// (`instantiateImageCodec`) recrée un décodeur d'animations à chaque image.
+Future<ui.Image> decodeJpeg(Uint8List bytes) async {
+  final blob = web.Blob([bytes.toJS].toJS, web.BlobPropertyBag(type: 'image/jpeg'));
+  return ui_web.createImageFromImageBitmap(await web.window.createImageBitmap(blob).toDart);
+}

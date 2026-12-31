@@ -250,7 +250,7 @@ impl App {
     fn demo_faults(&mut self, ui: &mut Ui, devices: &[DeviceView]) {
         let by_name = |n: &str| devices.iter().find(|d| d.name == n).map(|d| d.id.clone());
         let (tv, heater) = (by_name("Prise TV"), by_name("Chauffage"));
-        let camera = self.hub.cameras().into_iter().find(|c| c.name == "Salon");
+        let camera = self.hub.cameras().iter().find(|c| c.name == "Salon").cloned();
         widgets::panel_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Simuler une panne (démo)").font(theme::bold(15.0)));
@@ -286,7 +286,7 @@ impl App {
                     what = Some(("flux de la caméra Salon coupé 40 s", "camera_down".into()));
                 }
                 // Aspirateurs simulés : brosse bloquée, robot coincé (réparés au bout de 40 s).
-                for v in self.hub.vacuums() {
+                for v in self.hub.vacuums().iter() {
                     for (label, action) in [("brosse bloquée", "vacuum_brush"), ("robot coincé", "vacuum_stuck")] {
                         if ui.button(format!("{} : {label} (40 s)", v.name)).clicked() {
                             what = Some((if action == "vacuum_brush" { "brosse de l'aspirateur bloquée" } else { "aspirateur coincé" }, format!("{action}:{}", v.id)));

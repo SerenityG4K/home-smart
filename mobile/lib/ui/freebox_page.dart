@@ -38,22 +38,19 @@ String freeboxSentence(FreeboxInfo f) {
   return f.up ? 'Connectée à Internet' : 'Internet est coupé';
 }
 
-/// Carte de l'onglet Appareils ; ouvre la page.
-class FreeboxCard extends StatelessWidget {
-  const FreeboxCard({super.key, required this.client});
+/// Ligne au bas de l'onglet Maison ; ouvre la page.
+class FreeboxRow extends StatelessWidget {
+  const FreeboxRow({super.key, required this.client});
   final HomeSmartClient client;
 
   @override
-  Widget build(BuildContext context) => Card(
-        margin: EdgeInsets.zero,
-        child: ListTile(
-          key: const Key('freebox-card'),
-          leading: const Icon(Icons.router_rounded, color: Palette.accent),
-          title: const Text('Freebox', style: TextStyle(fontWeight: FontWeight.w700)),
-          subtitle: const Text('Internet, Wi-Fi, appareils du réseau', style: TextStyle(color: Palette.muted)),
-          trailing: const Icon(Icons.chevron_right_rounded, color: Palette.faint),
-          onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => FreeboxPage(client: client))),
-        ),
+  Widget build(BuildContext context) => ListTile(
+        key: const Key('freebox-card'),
+        leading: const Icon(Icons.router_rounded, color: Palette.accent),
+        title: const Text('Freebox', style: TextStyle(fontWeight: FontWeight.w600)),
+        subtitle: const Text('Internet, Wi-Fi, appareils du réseau', style: TextStyle(color: Palette.muted)),
+        trailing: const Icon(Icons.chevron_right_rounded, color: Palette.faint),
+        onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => FreeboxPage(client: client))),
       );
 }
 

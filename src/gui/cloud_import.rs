@@ -3,8 +3,9 @@
 //! Tout se passe sur le serveur : il ouvre la session Smart Life, lit les clés locales et ajoute
 //! les appareils choisis. Ce client n'affiche que le QR code et la liste, sans aucune clé.
 
+use super::fx;
 use super::{theme, widgets, App};
-use eframe::egui::{self, vec2, Align, Color32, CornerRadius, Id, Layout, Margin, RichText, Sense, Stroke};
+use eframe::egui::{self, vec2, Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke};
 use homesmart::server_types::{CloudChoice, CloudStep};
 
 pub struct CloudImport {
@@ -71,7 +72,7 @@ impl App {
             .stroke(Stroke::new(1.0, theme::line()))
             .corner_radius(CornerRadius::same(16))
             .inner_margin(Margin::same(22));
-        let modal = egui::Modal::new(Id::unique("cloud-import")).frame(frame).show(ctx, |ui| {
+        let modal = fx::modal(ctx, "cloud-import", frame, |ui| {
             ui.set_width(480.0);
             ui.label(RichText::new("Importer depuis Smart Life").size(19.0).strong());
             ui.label(

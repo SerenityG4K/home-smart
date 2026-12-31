@@ -550,7 +550,14 @@ impl App {
         let image = color_image(&frame);
         let out = match self.cams.textures.get_mut(&key) {
             Some((tex, last)) => {
-                tex.set(image, egui::TextureOptions::LINEAR);
+                // Même taille : les pixels sont remplacés dans la texture en place, sans la recréer.
+                // Fenêtre masquée, rien n'est dessiné et les remplacements partiels s'empileraient en
+                // mémoire ; une image entière, elle, chasse la précédente.
+                if tex.size() == image.size && self.ctx.input(|i| i.viewport().visible().unwrap_or(true)) {
+                    tex.set_partial([0, 0], image, egui::TextureOptions::LINEAR);
+                } else {
+                    tex.set(image, egui::TextureOptions::LINEAR);
+                }
                 *last = frame;
                 (tex.id(), tex.size())
             }
@@ -1953,7 +1960,7 @@ impl App {
         let known = self.hub.cameras();
         let fresh: Vec<Found> = results.into_iter().filter(|r| !known.iter().any(|c| c.host == r.ip || (r.serial.is_some() && c.serial == r.serial))).collect();
         let frame = egui::Frame::new().fill(theme::surface()).corner_radius(CornerRadius::same(22)).inner_margin(Margin::same(24));
-        let modal = egui::Modal::new(Id::unique("add-camera")).backdrop_color(theme::scrim()).frame(frame).show(ctx, |ui| {
+        let modal = fx::modal(ctx, "add-camera", frame, |ui| {
             ui.set_width(470.0);
             ScrollArea::vertical().max_height(ctx.content_rect().height() - 140.0).show(ui, |ui| {
             ui.label(RichText::new("Ajouter une caméra").font(theme::bold(21.0)));

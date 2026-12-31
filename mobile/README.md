@@ -3,20 +3,21 @@
 Android and iPhone client of the HomeSmart server, built with Flutter. Like the desktop client it
 keeps no device, key or password: it signs in to your server and only displays and sends commands.
 
-- **Devices**, by room: on / off (each outlet of a power strip), power, voltage, today's
-  consumption, faults, timer, light brightness, blinds.
-- **Live cameras**: thumbnails (light stream), full screen (smooth or HD), pan / tilt (hold an
+- **Home**, in tiles by room, as on the desktop: a tap turns the device on or off, "…" or a long
+  press opens its details (each outlet of a power strip, power, voltage, today's consumption, faults,
+  timer, light brightness, blinds). A power strip always opens: one tap never cuts all its outlets.
+- **Live cameras**: thumbnails (light stream), full screen with the phone on its side, smooth or HD, pan / tilt (hold an
   arrow), saved positions, sound, snapshot to share.
 - **Recordings** kept by HomeSmart: days, playback with the timeline, export to share, recording
   settings and reserved space.
 - **Log and alerts**: every entry with who did it (« admin · 192.168.1.20 · HomeSmart Mobile
-  (Galaxy …) »), « alerts only » filter, badge for new alerts, live updates.
-- **Freebox** (card under the devices, when one is paired with the server): Internet and throughput,
+  (Galaxy …) »), « Tout / Alertes » (all / alerts) filter, badge for new alerts, live updates.
+- **Freebox** (row under the devices, when one is paired with the server): Internet and throughput,
   Wi-Fi switch, restart, connected devices, missed calls. Pairing is done from the desktop client.
-- **Zigbee, Z-Wave, Matter and MQTT** (cards under the devices): turning a network on, adding a device
-  with its progress or its code, the network's settings; each device has the same card and page as below.
+- **Zigbee, Z-Wave, Matter and MQTT** (rows under the devices): turning a network on, adding a device
+  with its progress or its code, the network's settings; each device has the same tile and page as below.
 - **Home Assistant integrations** (when the server has the module, or to install it): each device has
-  its card in its room and its page (every command, settings, readings, the integration's own actions,
+  its tile in its room and its page (every command, settings, readings, the integration's own actions,
   safeguards); adding one by search or among the devices found on the network.
 - **Account**: server, pinned certificate fingerprint, change identifier and password, sign out.
 - Red banner while **admin / admin** is still in use, as in the desktop client.

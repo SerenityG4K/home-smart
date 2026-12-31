@@ -146,8 +146,8 @@ pub fn segmented(ui: &mut Ui, options: &[&str], selected: Option<usize>, _accent
     let vis = ctx.animate_bool_with_time(id.with("vis"), selected.is_some(), 0.15);
     let knob = if theme::is_light() { Color32::WHITE } else { theme::raised_hi() };
     if let Some(sel) = selected.filter(|s| *s < widths.len()) {
-        let ax = ctx.animate_value_with_time(id.with("x"), xs[sel], 0.22);
-        let aw = ctx.animate_value_with_time(id.with("w"), widths[sel], 0.22);
+        let ax = fx::glide(&ctx, id.with("x"), xs[sel], 0.24);
+        let aw = fx::glide(&ctx, id.with("w"), widths[sel], 0.24);
         let r = Rect::from_min_size(rect.min + vec2(ax, pad), vec2(aw, rect.height() - pad * 2.0));
         if theme::is_light() {
             fx::shadow(p, r, 9, -0.6);

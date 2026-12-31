@@ -2,11 +2,12 @@
 //! avancement, liste des appareils et réglages du réseau. Les appareils ont la même tuile et le même
 //! panneau que ceux des intégrations (`ha_ui`).
 
+use super::fx;
 use super::ha_add::{line, tall, window};
 use super::ha_ui::{Ask, Do, News};
 use super::icons::{self, Icon};
 use super::{theme, widgets, App, View};
-use eframe::egui::{self, vec2, Align, CornerRadius, Id, Label, Layout, Margin, RichText, Sense, Ui};
+use eframe::egui::{self, vec2, Align, CornerRadius, Label, Layout, Margin, RichText, Sense, Ui};
 use homesmart::ha::{HaDevice, HaState};
 use homesmart::kinds::fmt_secs;
 use homesmart::native::{port::PortInfo, Access, NativeView, Pairing, Protocol, Setup, REGION};
@@ -117,7 +118,7 @@ impl App {
             self.ha_task(async move { News::Ports(hub.native_ports().await.map_err(|e| format!("{e:#}"))) });
         }
         let (mut close, mut open) = (false, None);
-        let modal = egui::Modal::new(Id::unique("native-net")).backdrop_color(theme::scrim()).frame(window()).show(ctx, |ui| {
+        let modal = fx::modal(ctx, "native-net", window(), |ui| {
             ui.set_width(520.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(n.protocol.name()).font(theme::bold(21.0)));

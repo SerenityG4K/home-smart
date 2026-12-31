@@ -89,14 +89,29 @@ void main() {
     expect(find.byKey(const Key('default-credentials')), findsOneWidget, reason: 'bandeau admin/admin');
     await shot('3-appareils');
 
-    // Appareil d'une intégration (simulée) : sa carte, puis sa page avec toutes ses commandes.
+    // Tuiles : une multiprise s'ouvre (un appui ne coupe jamais toutes ses sorties).
+    final strip = client.devices.firstWhere((d) => d.outputs.length > 1 && d.online);
+    await tester.tap(find.byKey(Key('device-${strip.id}')));
+    await waitFor(find.byKey(const Key('device-sheet')));
+    await wait(const Duration(milliseconds: 600));
+    await shot('3-multiprise');
+    await tester.tapAt(const Offset(200, 60));
+    await wait(const Duration(milliseconds: 600));
+
+    // Appareil d'une intégration (simulée) : un appui l'éteint, « … » ouvre toutes ses commandes.
     final list = find.descendant(of: find.byKey(const Key('devices-list')), matching: find.byType(Scrollable)).first;
-    final lamp = find.text('Ruban LED');
+    bool lampOn() => client.haDevices.firstWhere((d) => d.name == 'Ruban LED').lit;
+    final lampId = client.haDevices.firstWhere((d) => d.name == 'Ruban LED').id;
+    final lamp = find.byKey(Key('ha-$lampId'));
     await tester.scrollUntilVisible(lamp, 300, scrollable: list);
     await tester.ensureVisible(lamp);
     await wait(const Duration(milliseconds: 400));
-    await shot('9-integration-carte');
+    await shot('9-integration-tuile');
+    final before = lampOn();
     await tester.tap(lamp);
+    await wait(const Duration(seconds: 3));
+    expect(lampOn(), !before, reason: 'l\'appui commande la lampe');
+    await tester.tap(find.byKey(Key('ha-more-$lampId')));
     await waitFor(find.byKey(const Key('ha-device')));
     await wait(const Duration(seconds: 1));
     await shot('9-integration-appareil');
@@ -113,7 +128,7 @@ void main() {
 
     // Un chauffage : le serveur demande, on refuse, rien ne s'allume.
     final heater = client.haDevices.firstWhere((d) => d.name == 'Radiateur de la chambre');
-    final heat = find.byKey(Key('ha-switch-${heater.id}'));
+    final heat = find.byKey(Key('ha-${heater.id}'));
     // Sa pièce est plus haut dans la liste que celle du ruban.
     await tester.scrollUntilVisible(heat, -300, scrollable: list);
     await tester.ensureVisible(heat);
@@ -217,6 +232,14 @@ void main() {
     await tester.tap(find.descendant(of: find.byKey(const Key('cameras-grid')), matching: find.byType(InkWell)).first);
     await wait(const Duration(seconds: 5));
     await shot('5-camera');
+    if (!Platform.isAndroid && !Platform.isIOS) {
+      // Téléphone tourné : l'image seule, en plein écran.
+      tester.view.physicalSize = const Size(2280, 1080);
+      await wait(const Duration(seconds: 1));
+      await shot('5-camera-paysage');
+      tester.view.physicalSize = const Size(1080, 2280);
+      await wait(const Duration(seconds: 1));
+    }
     // Enregistrements gardés par HomeSmart : la journée, la relecture, les réglages.
     await tester.tap(find.byKey(const Key('recordings')));
     await waitFor(find.byIcon(Icons.ios_share_rounded));

@@ -1,10 +1,11 @@
 //! Vues globales (énergie, calendrier, alertes) et fenêtres annexes.
 
+use super::fx;
 use super::panel::{SchedForm, Target};
 use super::icons::Icon;
 use super::{autostart, one_line, theme, widgets, AddForm, App};
 use chrono::{Datelike, Local, Timelike};
-use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use homesmart::automation::{self, Action};
 use homesmart::hub::{DeviceView, Level, Source};
 use serde_json::{Map, Value};
@@ -434,7 +435,7 @@ impl App {
         }
         let mut prefs = self.hub.prefs();
         let frame = egui::Frame::new().fill(theme::surface()).corner_radius(CornerRadius::same(22)).inner_margin(Margin::same(24));
-        let modal = egui::Modal::new(Id::unique("prefs")).backdrop_color(theme::scrim()).frame(frame).show(ctx, |ui| {
+        let modal = fx::modal(ctx, "prefs", frame, |ui| {
             ui.set_width(480.0);
             ui.label(RichText::new("Préférences").font(theme::bold(21.0)));
             ui.add_space(14.0);
@@ -526,8 +527,8 @@ impl App {
         let Some((id, name, dps)) = self.confirm.take() else { return };
         let mut keep = true;
         let safety = self.hub.view(&id).map(|v| v.safety).unwrap_or_default();
-        let frame = egui::Frame::new().fill(theme::surface()).stroke(Stroke::new(1.0, theme::warn().gamma_multiply(0.6))).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(22));
-        let modal = egui::Modal::new(Id::unique("confirm-on")).frame(frame).show(ctx, |ui| {
+        let frame = egui::Frame::new().fill(theme::surface()).stroke(Stroke::new(1.0, theme::warn().gamma_multiply(0.6))).corner_radius(CornerRadius::same(22)).inner_margin(Margin::same(24));
+        let modal = fx::modal(ctx, "confirm-on", frame, |ui| {
             ui.set_width(400.0);
             ui.label(RichText::new(format!("Allumer « {name} » ?")).size(18.0).strong());
             ui.add_space(6.0);
@@ -574,8 +575,8 @@ impl App {
         if !self.close_dialog {
             return;
         }
-        let frame = egui::Frame::new().fill(theme::surface()).stroke(Stroke::new(1.0, theme::line())).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(22));
-        let modal = egui::Modal::new(Id::unique("close")).frame(frame).show(ctx, |ui| {
+        let frame = egui::Frame::new().fill(theme::surface()).stroke(Stroke::new(1.0, theme::line())).corner_radius(CornerRadius::same(22)).inner_margin(Margin::same(24));
+        let modal = fx::modal(ctx, "close", frame, |ui| {
             ui.set_width(420.0);
             ui.label(RichText::new("Garder HomeSmart actif ?").size(18.0).strong());
             ui.add_space(6.0);

@@ -1,4 +1,4 @@
-/// Un appareil venu d'une intégration Home Assistant : sa carte dans l'onglet Appareils, et sa page
+/// Un appareil venu d'une intégration Home Assistant (sa tuile est dans l'onglet Maison) : sa page
 /// de contrôle avec tout ce que l'intégration expose (commandes, réglages, mesures, actions, éléments
 /// masqués, protections). Les confirmations sont exigées par le serveur : il renvoie la question au
 /// lieu d'agir.
@@ -81,69 +81,6 @@ class HaSection extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(4, 18, 4, 8),
         child: Text(text, style: const TextStyle(color: Palette.muted, fontWeight: FontWeight.w600)),
       );
-}
-
-/// Carte de l'onglet Appareils ; l'ouvrir mène à la page de contrôle.
-class HaDeviceCard extends StatefulWidget {
-  const HaDeviceCard({super.key, required this.client, required this.device});
-  final HomeSmartClient client;
-  final HaDevice device;
-
-  @override
-  State<HaDeviceCard> createState() => _HaDeviceCardState();
-}
-
-class _HaDeviceCardState extends State<HaDeviceCard> {
-  bool? _pending;
-
-  Future<void> _power(bool on) async {
-    setState(() => _pending = on);
-    final ok = await haAsk(context, widget.client, (c) => widget.client.haPower(widget.device.id, on, confirmed: c));
-    if (ok) {
-      // L'état réel arrive avec la prochaine lecture ; la valeur demandée reste affichée d'ici là.
-      await Future<void>.delayed(const Duration(milliseconds: 900));
-    }
-    if (mounted) {
-      setState(() => _pending = null);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final d = widget.device;
-    final lit = d.online && d.lit;
-    return Card(
-      key: Key('ha-${d.id}'),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => HaDevicePage(client: widget.client, id: d.id))),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
-          child: Row(children: [
-            Container(
-              width: 42,
-              height: 42,
-              decoration: BoxDecoration(color: lit ? Palette.accent.withValues(alpha: 0.18) : Palette.raised, borderRadius: BorderRadius.circular(12)),
-              child: Icon(haIcon(d.kind), color: lit ? Palette.accent : Palette.muted),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(d.name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600), maxLines: 1, overflow: TextOverflow.ellipsis),
-                const SizedBox(height: 2),
-                Text(d.online ? (d.summary.isEmpty ? d.integration : d.summary) : 'Hors ligne',
-                    style: TextStyle(color: d.online ? Palette.muted : Palette.faint, fontSize: 13), maxLines: 1, overflow: TextOverflow.ellipsis),
-              ]),
-            ),
-            if (d.canSwitch)
-              Switch(key: Key('ha-switch-${d.id}'), value: _pending ?? d.lit, onChanged: d.online ? _power : null)
-            else
-              const Icon(Icons.chevron_right_rounded, color: Palette.faint),
-          ]),
-        ),
-      ),
-    );
-  }
 }
 
 /// Page qui suit un appareil : elle se ferme s'il disparaît.

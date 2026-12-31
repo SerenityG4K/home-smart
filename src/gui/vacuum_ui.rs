@@ -246,8 +246,9 @@ impl App {
         let active = v.online && v.status.activity.is_active();
         let (rect, resp) = ui.allocate_exact_size(vec2(w, TILE_H), Sense::click());
         let id = Id::unique(("vac-tile", &v.id));
-        let t = ui.ctx().animate_bool_with_time(id.with("on"), active, 0.2);
+        let t = fx::ease_out(ui.ctx().animate_bool_with_time(id.with("on"), active, 0.26));
         let h = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.12);
+        let rect = fx::pressed(ui, &resp, rect);
         let selected = self.selected.as_deref() == Some(v.id.as_str());
         let p = ui.painter();
         if v.online {
@@ -319,26 +320,14 @@ impl App {
 
     /// Panneau d'un aspirateur, posé à droite comme celui des autres appareils.
     pub(super) fn vacuum_sheet(&mut self, ctx: &egui::Context) {
-        let open = matches!(self.view, View::Devices | View::House) && self.selected.as_deref().is_some_and(|id| self.hub.is_vacuum(id));
-        let t = ctx.animate_bool_with_time(Id::unique("vac-sheet-open"), open, 0.18);
-        if !open {
+        let chosen = self.selected.clone().filter(|id| self.hub.is_vacuum(id));
+        let Some((id, t)) = self.sheet_of(ctx, "vac-sheet", chosen) else {
+            // Parti de l'écran : la prochaine ouverture repart des réglages enregistrés.
+            self.vac.form = None;
             return;
-        }
-        let Some(v) = self.selected.clone().and_then(|id| self.hub.vacuum(&id)) else { return };
-        let screen = ctx.content_rect();
-        let width = if screen.width() < 720.0 { screen.width() - 24.0 } else { 400.0 };
-        let height = screen.height() - 24.0;
-        let area = egui::Modal::default_area(Id::unique("vac-sheet")).anchor(Align2::RIGHT_TOP, vec2(-12.0 + (1.0 - t) * 48.0, 12.0));
-        let mut frame = egui::Frame::new().fill(theme::surface()).corner_radius(CornerRadius::same(26)).inner_margin(Margin::symmetric(24, 22));
-        frame = frame.shadow(egui::epaint::Shadow { offset: [-12, 0], blur: 48, spread: 0, color: Color32::from_black_alpha(if theme::is_light() { 40 } else { 120 }) });
-        if !theme::is_light() {
-            frame = frame.stroke(Stroke::new(1.0, theme::line()));
-        }
-        let modal = egui::Modal::new(Id::unique("vac-sheet")).area(area).backdrop_color(theme::scrim()).frame(frame).show(ctx, |ui| {
-            ui.set_opacity(0.4 + 0.6 * t);
-            ui.set_width(width - 48.0);
-            ui.set_max_width(width - 48.0);
-            ui.set_height(height - 44.0);
+        };
+        let Some(v) = self.hub.vacuum(&id) else { return };
+        let modal = fx::sheet(ctx, "vac-sheet", t, 400.0, |ui| {
             ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| match self.tab {
                 panel::PanelTab::Control => self.vacuum_main(ui, &v),
                 _ => self.vacuum_page(ui, &v),
@@ -352,7 +341,6 @@ impl App {
                 self.tab = panel::PanelTab::Control;
             } else {
                 self.selected = None;
-                self.vac.form = None;
             }
         }
     }
@@ -766,7 +754,7 @@ impl App {
             f.testing = false;
         }
         let frame = egui::Frame::new().fill(theme::surface()).corner_radius(CornerRadius::same(22)).inner_margin(Margin::same(24));
-        let modal = egui::Modal::new(Id::unique("add-vacuum")).backdrop_color(theme::scrim()).frame(frame).show(ctx, |ui| {
+        let modal = fx::modal(ctx, "add-vacuum", frame, |ui| {
             ui.set_width(480.0);
             ScrollArea::vertical().max_height(ctx.content_rect().height() - 140.0).show(ui, |ui| {
                 ui.label(RichText::new("Ajouter un aspirateur robot").font(theme::bold(21.0)));

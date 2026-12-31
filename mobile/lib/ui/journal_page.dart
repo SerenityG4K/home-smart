@@ -1,4 +1,4 @@
-/// Journal : entrées avec leur auteur, filtre « alertes seulement », mise à jour en direct.
+/// Journal : entrées avec leur auteur, filtre « Alertes », mise à jour en direct.
 library;
 
 import 'package:material_ui/material_ui.dart';
@@ -35,7 +35,8 @@ class _JournalPageState extends State<JournalPage> {
     if (diff == 1) {
       return 'Hier';
     }
-    final label = '${_days[d.weekday - 1]} ${d.day} ${_months[d.month - 1]}';
+    final weekday = _days[d.weekday - 1];
+    final label = '${weekday[0].toUpperCase()}${weekday.substring(1)} ${d.day} ${_months[d.month - 1]}';
     return d.year == now.year ? label : '$label ${d.year}';
   }
 
@@ -46,71 +47,88 @@ class _JournalPageState extends State<JournalPage> {
     if (!client.journalLoaded) {
       return const Waiting('Lecture du journal…');
     }
-    final entries = _alertsOnly ? client.journal.where((e) => e.important).toList() : client.journal;
-    final rows = <Widget>[];
-    String? lastDay;
-    for (final e in entries) {
-      final day = _day(e.at);
-      if (day != lastDay) {
-        rows.add(Padding(
-          padding: const EdgeInsets.fromLTRB(18, 16, 18, 6),
-          child: Text(day[0].toUpperCase() + day.substring(1), style: const TextStyle(color: Palette.muted, fontWeight: FontWeight.w600)),
-        ));
-        lastDay = day;
-      }
-      rows.add(_row(e));
-    }
-    return Column(children: [
-      Padding(
-        padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
-        child: Row(children: [
-          FilterChip(
-            key: const Key('alerts-only'),
-            label: const Text('Alertes seulement'),
-            selected: _alertsOnly,
-            onSelected: (v) => setState(() => _alertsOnly = v),
+    // Une copie : les lignes sont fabriquées au fil du défilement, et le client modifie sa liste.
+    final entries = [for (final e in client.journal) if (!_alertsOnly || e.important) e];
+    return RefreshIndicator(
+      onRefresh: client.syncJournal,
+      child: CustomScrollView(
+        key: const Key('journal-list'),
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: [
+          const SliverToBoxAdapter(child: PageTitle('Journal')),
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 20, 0),
+              child: Row(children: [
+                SegmentedButton<bool>(
+                  key: const Key('alerts-only'),
+                  showSelectedIcon: false,
+                  segments: const [ButtonSegment(value: false, label: Text('Tout')), ButtonSegment(value: true, label: Text('Alertes'))],
+                  selected: {_alertsOnly},
+                  onSelectionChanged: (s) => setState(() => _alertsOnly = s.first),
+                ),
+                const Spacer(),
+                Text('${entries.length} entrée${entries.length > 1 ? 's' : ''}', style: const TextStyle(color: Palette.faint, fontSize: 13)),
+              ]),
+            ),
           ),
-          const Spacer(),
-          Text('${entries.length} entrée${entries.length > 1 ? 's' : ''}', style: const TextStyle(color: Palette.faint, fontSize: 12)),
-        ]),
+          if (entries.isEmpty)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.only(top: 96),
+                child: Text(_alertsOnly ? 'Aucune alerte' : 'Rien à afficher', textAlign: TextAlign.center, style: const TextStyle(color: Palette.muted)),
+              ),
+            ),
+          // Seules les lignes à l'écran sont fabriquées ; le jour s'écrit au-dessus de sa première.
+          SliverList.builder(
+            itemCount: entries.length,
+            itemBuilder: (_, i) {
+              final first = i == 0 || !_sameDay(entries[i].at, entries[i - 1].at);
+              return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                if (first) SectionTitle(_day(entries[i].at)),
+                _row(entries[i], line: i + 1 < entries.length && _sameDay(entries[i].at, entries[i + 1].at)),
+              ]);
+            },
+          ),
+          const SliverPadding(padding: EdgeInsets.only(bottom: 28)),
+        ],
       ),
-      Expanded(
-        child: RefreshIndicator(
-          onRefresh: client.syncJournal,
-          child: entries.isEmpty
-              ? ListView(children: const [SizedBox(height: 120), Center(child: Text('Rien à afficher', style: TextStyle(color: Palette.muted)))])
-              : ListView(key: const Key('journal-list'), padding: const EdgeInsets.only(bottom: 24), children: rows),
-        ),
-      ),
-    ]);
+    );
   }
 
-  Widget _row(JournalEntry e) {
+  static bool _sameDay(DateTime a, DateTime b) => a.year == b.year && a.month == b.month && a.day == b.day;
+
+  /// Une entrée : une ligne simple ; une alerte ressort sur un fond de sa couleur.
+  Widget _row(JournalEntry e, {required bool line}) {
     final color = switch (e.level) {
       Level.critical => Palette.crit,
       Level.warning => Palette.warn,
       Level.info => Palette.faint,
     };
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-        decoration: BoxDecoration(
-          color: e.important ? color.withValues(alpha: 0.08) : Palette.surface,
-          borderRadius: BorderRadius.circular(12),
-          border: Border(left: BorderSide(color: color, width: 3)),
-        ),
-        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          SizedBox(width: 44, child: Text('${two(e.at.hour)}:${two(e.at.minute)}', style: const TextStyle(color: Palette.muted, fontSize: 13, fontFeatures: [FontFeature.tabularFigures()]))),
-          Expanded(
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(e.deviceName.isEmpty ? e.shown : '${e.deviceName} — ${e.shown}', style: const TextStyle(fontSize: 14)),
-              const SizedBox(height: 3),
-              Text(e.who, style: const TextStyle(color: Palette.faint, fontSize: 12)),
-            ]),
-          ),
-        ]),
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 12),
+      padding: const EdgeInsets.fromLTRB(8, 11, 8, 11),
+      decoration: BoxDecoration(
+        color: e.important ? color.withValues(alpha: 0.1) : null,
+        borderRadius: e.important ? BorderRadius.circular(12) : null,
+        border: !e.important && line ? const Border(bottom: BorderSide(color: Palette.line)) : null,
       ),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        SizedBox(width: 48, child: Text('${two(e.at.hour)}:${two(e.at.minute)}', style: const TextStyle(color: Palette.muted, fontSize: 13, height: 1.5, fontFeatures: [FontFeature.tabularFigures()]))),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text.rich(
+              TextSpan(children: [
+                if (e.deviceName.isNotEmpty) TextSpan(text: '${e.deviceName}  ', style: TextStyle(fontWeight: FontWeight.w700, color: e.important ? color : null)),
+                TextSpan(text: e.shown),
+              ]),
+              style: const TextStyle(fontSize: 14.5, height: 1.35),
+            ),
+            const SizedBox(height: 2),
+            Text(e.who, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Palette.faint, fontSize: 12.5)),
+          ]),
+        ),
+      ]),
     );
   }
 }

@@ -15,9 +15,9 @@ import 'ha_form.dart';
 import 'ha_page.dart';
 import 'theme.dart';
 
-/// Carte de l'onglet Appareils ; ouvre la page des intégrations.
-class HaAddCard extends StatelessWidget {
-  const HaAddCard({super.key, required this.client});
+/// Ligne au bas de l'onglet Maison ; ouvre la page des intégrations.
+class HaAddRow extends StatelessWidget {
+  const HaAddRow({super.key, required this.client});
   final HomeSmartClient client;
 
   @override
@@ -32,15 +32,13 @@ class HaAddCard extends StatelessWidget {
       'ready' when ha.found.isNotEmpty => ha.found.length == 1 ? '1 appareil trouvé sur ton réseau' : '${ha.found.length} appareils trouvés sur ton réseau',
       _ => 'Ajouter un appareil d\'une autre marque',
     };
-    return Card(
-      child: ListTile(
-        key: const Key('ha-card'),
-        leading: const Icon(Icons.extension_rounded, color: Palette.accent),
-        title: const Text('Intégrations Home Assistant', style: TextStyle(fontWeight: FontWeight.w700)),
-        subtitle: Text(text, style: TextStyle(color: ha.state == 'failed' ? Palette.warn : Palette.muted)),
-        trailing: const Icon(Icons.chevron_right_rounded, color: Palette.faint),
-        onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => HaAddPage(client: client))),
-      ),
+    return ListTile(
+      key: const Key('ha-card'),
+      leading: const Icon(Icons.extension_rounded, color: Palette.accent),
+      title: const Text('Intégrations Home Assistant', style: TextStyle(fontWeight: FontWeight.w600)),
+      subtitle: Text(text, style: TextStyle(color: ha.state == 'failed' ? Palette.warn : Palette.muted)),
+      trailing: const Icon(Icons.chevron_right_rounded, color: Palette.faint),
+      onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => HaAddPage(client: client))),
     );
   }
 }

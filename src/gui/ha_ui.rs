@@ -9,8 +9,8 @@
 use super::ha_add::{self, HaAdd, HaFormUi};
 use super::icons::{self, Icon};
 use super::native_ui::{NetDo, NetUi};
-use super::{fx, one_line, panel, theme, widgets, App, Toast, View, TILE_H};
-use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Id, Label, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui};
+use super::{fx, one_line, panel, theme, widgets, App, Toast, TILE_H};
+use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, CursorIcon, Id, Label, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui};
 use homesmart::ha::{self, HaAction, HaControl, HaDevice, HaEntity, HaEntry, HaForm, HaIntegration, HaOpen, HaOption, HaPrefs, HaState, HaView};
 use homesmart::hub::{Level, Source};
 use homesmart::kinds::fr;
@@ -120,7 +120,7 @@ struct PrefsUi {
 pub struct HaUi {
     /// Relus à chaque image.
     pub(super) view: HaView,
-    pub(super) devices: Vec<HaDevice>,
+    pub(super) devices: Arc<Vec<HaDevice>>,
     /// Réseaux natifs, et leur fenêtre.
     pub(super) nets: Vec<NativeView>,
     pub(super) net: Option<NetUi>,
@@ -560,7 +560,7 @@ impl App {
         let (mut go, mut cancel) = (false, false);
         let color = if ask.danger { theme::crit() } else { theme::accent() };
         let frame = egui::Frame::new().fill(theme::surface()).corner_radius(CornerRadius::same(20)).inner_margin(Margin::same(24));
-        let modal = egui::Modal::new(Id::unique("ha-ask")).backdrop_color(theme::scrim()).frame(frame).show(ctx, |ui| {
+        let modal = fx::modal(ctx, "ha-ask", frame, |ui| {
             ui.set_width(420.0);
             ui.label(RichText::new(&ask.title).font(theme::bold(19.0)));
             ui.add_space(6.0);
@@ -636,8 +636,9 @@ impl App {
         let lit = d.online && d.lit();
         let (rect, resp) = ui.allocate_exact_size(vec2(w, TILE_H), Sense::click());
         let id = Id::unique(("ha-tile", &d.id));
-        let t = ui.ctx().animate_bool_with_time(id.with("on"), lit, 0.2);
+        let t = fx::ease_out(ui.ctx().animate_bool_with_time(id.with("on"), lit, 0.26));
         let h = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.12);
+        let rect = fx::pressed(ui, &resp, rect);
         let selected = self.selected.as_deref() == Some(d.id.as_str());
         let p = ui.painter();
         if d.online {
@@ -692,27 +693,11 @@ impl App {
 
     /// Panneau de contrôle d'un appareil d'intégration, posé à droite comme celui des autres.
     pub(super) fn ha_sheet(&mut self, ctx: &egui::Context) {
-        let open = matches!(self.view, View::Devices | View::House) && self.selected.as_deref().is_some_and(ha::is_id);
-        let t = ctx.animate_bool_with_time(Id::unique("ha-sheet-open"), open, 0.18);
-        if !open {
-            return;
-        }
-        let Some(d) = self.selected.clone().and_then(|id| self.ha.device(&id).cloned()) else { return };
-        let screen = ctx.content_rect();
-        let width = if screen.width() < 720.0 { screen.width() - 24.0 } else { 440.0 };
-        let height = screen.height() - 24.0;
-        let area = egui::Modal::default_area(Id::unique("ha-sheet")).anchor(Align2::RIGHT_TOP, vec2(-12.0 + (1.0 - t) * 48.0, 12.0));
-        let mut frame = egui::Frame::new().fill(theme::surface()).corner_radius(CornerRadius::same(26)).inner_margin(Margin::symmetric(24, 22));
-        frame = frame.shadow(egui::epaint::Shadow { offset: [-12, 0], blur: 48, spread: 0, color: Color32::from_black_alpha(if theme::is_light() { 40 } else { 120 }) });
-        if !theme::is_light() {
-            frame = frame.stroke(Stroke::new(1.0, theme::line()));
-        }
+        let chosen = self.selected.clone().filter(|id| ha::is_id(id));
+        let Some((id, t)) = self.sheet_of(ctx, "ha-sheet", chosen) else { return };
+        let Some(d) = self.ha.device(&id).cloned() else { return };
         let page = self.ha.page;
-        let modal = egui::Modal::new(Id::unique("ha-sheet")).area(area).backdrop_color(theme::scrim()).frame(frame).show(ctx, |ui| {
-            ui.set_opacity(0.4 + 0.6 * t);
-            ui.set_width(width - 48.0);
-            ui.set_max_width(width - 48.0);
-            ui.set_height(height - 44.0);
+        let modal = fx::sheet(ctx, "ha-sheet", t, 440.0, |ui| {
             ScrollArea::vertical().id_salt(("ha-page", page as u8)).auto_shrink([false; 2]).show(ui, |ui| {
                 // La barre de défilement ne passe pas sur les valeurs.
                 ui.set_max_width(ui.available_width() - 10.0);

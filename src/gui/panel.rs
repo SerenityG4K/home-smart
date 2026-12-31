@@ -178,9 +178,9 @@ impl App {
     /// Les appareils et les aspirateurs robots (ceux hors Tuya après les autres).
     pub(super) fn targets(&self, devices: &[DeviceView]) -> Vec<Target> {
         let mut out: Vec<Target> = devices.iter().map(|d| Target { id: d.id.clone(), name: d.name.clone(), vacuum: Self::kind_of_view(d) == Kind::Vacuum }).collect();
-        for v in self.hub.vacuums() {
+        for v in self.hub.vacuums().iter() {
             if !out.iter().any(|t| t.id == v.id) {
-                out.push(Target { id: v.id, name: v.name, vacuum: true });
+                out.push(Target { id: v.id.clone(), name: v.name.clone(), vacuum: true });
             }
         }
         out.extend(self.ha_programs());

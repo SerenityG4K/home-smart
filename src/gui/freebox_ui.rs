@@ -1,8 +1,9 @@
 //! Page Freebox : association, connexion et débit, Wi-Fi, état de la box, appareils du réseau, appels.
 
+use super::fx;
 use super::icons::{self, Icon};
 use super::{charts, theme, widgets, App, View};
-use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use homesmart::freebox::{CallKind, LanDevice, PhoneCall, WHERE_RIGHTS};
 use homesmart::hub::{FreeboxPairing, FreeboxView};
 use homesmart::kinds::fr;
@@ -434,7 +435,7 @@ impl App {
         };
         let mut keep = true;
         let frame = egui::Frame::new().fill(theme::surface()).corner_radius(CornerRadius::same(20)).inner_margin(Margin::same(24));
-        let modal = egui::Modal::new(Id::unique("freebox-ask")).backdrop_color(theme::scrim()).frame(frame).show(ctx, |ui| {
+        let modal = fx::modal(ctx, "freebox-ask", frame, |ui| {
             ui.set_width(420.0);
             ui.label(RichText::new(title).font(theme::bold(19.0)));
             ui.add_space(6.0);

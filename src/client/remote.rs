@@ -823,6 +823,11 @@ impl Remote {
     }
 
     fn read_every<T: DeserializeOwned + Clone + Send + Sync + 'static>(&self, method: &str, args: Value, every: Duration) -> Option<T> {
+        self.shared(method, args, every).map(|x| T::clone(&x))
+    }
+
+    /// Comme `read_every`, sans recopier : pour les longues listes lues à chaque image dessinée.
+    fn shared<T: DeserializeOwned + Send + Sync + 'static>(&self, method: &str, args: Value, every: Duration) -> Option<Arc<T>> {
         let key = Self::key(method, &args);
         let mut c = self.cache.lock().unwrap();
         let fresh = !c.contains_key(&key);
@@ -840,14 +845,15 @@ impl Remote {
         }
         if let Some((v, t)) = &e.typed {
             if *v == e.version {
-                if let Some(x) = t.downcast_ref::<T>() {
-                    return Some(x.clone());
+                if let Ok(x) = t.clone().downcast::<T>() {
+                    return Some(x);
                 }
             }
         }
         match serde_json::from_value::<T>(raw.clone()) {
             Ok(x) => {
-                e.typed = Some((e.version, Arc::new(x.clone())));
+                let x = Arc::new(x);
+                e.typed = Some((e.version, x.clone()));
                 Some(x)
             }
             Err(err) => {
@@ -1002,11 +1008,11 @@ impl Remote {
 
 impl Remote {
     // ----- Appareils -----
-    pub fn list(&self) -> Vec<crate::hub::DeviceView> {
-        self.read_every("list", json!([]), Duration::from_millis(500)).unwrap_or_default()
+    pub fn list(&self) -> Arc<Vec<crate::hub::DeviceView>> {
+        self.shared("list", json!([]), Duration::from_millis(500)).unwrap_or_default()
     }
     pub fn view(&self, id: &str) -> Option<crate::hub::DeviceView> {
-        self.list().into_iter().find(|d| d.id == id)
+        self.list().iter().find(|d| d.id == id).cloned()
     }
     pub fn config_of(&self, id: &str) -> Option<crate::config::DeviceConfig> {
         self.read("config_of", json!([id])).flatten()
@@ -1148,11 +1154,11 @@ impl Remote {
     }
 
     // ----- Caméras -----
-    pub fn cameras(&self) -> Vec<crate::hub::CameraView> {
-        self.read_every("cameras", json!([]), Duration::from_millis(700)).unwrap_or_default()
+    pub fn cameras(&self) -> Arc<Vec<crate::hub::CameraView>> {
+        self.shared("cameras", json!([]), Duration::from_millis(700)).unwrap_or_default()
     }
     pub fn camera(&self, id: &str) -> Option<crate::hub::CameraView> {
-        self.cameras().into_iter().find(|c| c.id == id)
+        self.cameras().iter().find(|c| c.id == id).cloned()
     }
     pub fn camera_config(&self, id: &str) -> Option<crate::camera::CameraConfig> {
         self.read_every("camera_config", json!([id]), Duration::from_secs(3)).flatten()
@@ -1497,11 +1503,11 @@ impl Remote {
     }
 
     // ----- Aspirateurs -----
-    pub fn vacuums(&self) -> Vec<crate::hub::VacuumView> {
-        self.read_every("vacuums", json!([]), Duration::from_millis(700)).unwrap_or_default()
+    pub fn vacuums(&self) -> Arc<Vec<crate::hub::VacuumView>> {
+        self.shared("vacuums", json!([]), Duration::from_millis(700)).unwrap_or_default()
     }
     pub fn vacuum(&self, id: &str) -> Option<crate::hub::VacuumView> {
-        self.vacuums().into_iter().find(|v| v.id == id)
+        self.vacuums().iter().find(|v| v.id == id).cloned()
     }
     pub fn is_vacuum(&self, id: &str) -> bool {
         self.read("is_vacuum", json!([id])).unwrap_or(false)
@@ -1606,8 +1612,8 @@ impl Remote {
     pub fn ha(&self) -> Option<crate::ha::HaView> {
         self.read_every("ha", json!([]), Duration::from_millis(2000))
     }
-    pub fn ha_devices(&self) -> Vec<crate::ha::HaDevice> {
-        self.read_every("ha_devices", json!([]), Duration::from_millis(1500)).unwrap_or_default()
+    pub fn ha_devices(&self) -> Arc<Vec<crate::ha::HaDevice>> {
+        self.shared("ha_devices", json!([]), Duration::from_millis(1500)).unwrap_or_default()
     }
     pub async fn ha_catalog(&self) -> Result<Vec<crate::ha::HaIntegration>> {
         self.call("ha_catalog", json!([])).await

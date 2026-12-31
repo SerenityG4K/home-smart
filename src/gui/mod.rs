@@ -164,6 +164,8 @@ pub struct App {
     ctx: egui::Context,
     demo: bool,
     selected: Option<String>,
+    /// Dernier appareil de chaque panneau de droite, encore montré pendant qu'il se referme.
+    sheet_last: HashMap<&'static str, String>,
     overlay: HashMap<DpKey, (Value, Instant)>,
     pending: HashMap<DpKey, Value>,
     last_sent: HashMap<DpKey, Instant>,
@@ -235,15 +237,14 @@ const TILE_MIN_W: f32 = 150.0;
 const TILE_H: f32 = 136.0;
 
 /// Ligne de la navigation latérale (icône et nom, ou icône seule quand elle est repliée) ; la
-/// pastille (nombre, couleur) signale des alertes ou des problèmes.
+/// pastille (nombre, couleur) signale des alertes ou des problèmes. Le fond de la rubrique affichée
+/// est dessiné par `sidebar`.
 fn nav_item(ui: &mut Ui, icon: Icon, label: &str, active: bool, badge: Option<(usize, Color32)>, rail: bool) -> egui::Response {
     let width = if rail { 46.0 } else { ui.available_width() };
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 42.0), Sense::click());
     let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
     let p = ui.painter();
-    if active {
-        p.rect_filled(rect, CornerRadius::same(12), theme::raised());
-    } else if h > 0.0 {
+    if !active && h > 0.0 {
         p.rect_filled(rect, CornerRadius::same(12), theme::alpha(theme::raised(), 0.6 * h));
     }
     let ic = if rail { Rect::from_center_size(rect.center(), vec2(20.0, 20.0)) } else { Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(20.0, 20.0)) };
@@ -395,6 +396,7 @@ impl App {
             ctx,
             demo,
             selected: None,
+            sheet_last: HashMap::new(),
             overlay: HashMap::new(),
             pending: HashMap::new(),
             last_sent: HashMap::new(),
@@ -691,6 +693,9 @@ impl App {
         // Problèmes en cours (sans les simples informations), couleur du plus grave.
         let serious: Vec<&homesmart::hub::Problem> = self.problems_now.iter().filter(|p| p.level != homesmart::hub::Level::Info).collect();
         let worst = serious.iter().map(|p| problems_ui::rank(p.level)).max();
+        // Fond de la rubrique affichée : il glisse de l'une à l'autre. Sa place est réservée ici,
+        // sous les noms.
+        let (pill, mut under) = (ui.painter().add(egui::Shape::Noop), None);
         for (view, icon, label) in items {
             let active = self.view == view || (view == View::Devices && self.view == View::House);
             let badge = match view {
@@ -698,7 +703,11 @@ impl App {
                 View::Problems if !serious.is_empty() => Some((serious.len(), if worst == Some(2) { theme::crit() } else { theme::warn() })),
                 _ => None,
             };
-            if nav_item(ui, icon, label, active, badge, rail).clicked() {
+            let item = nav_item(ui, icon, label, active, badge, rail);
+            if active {
+                under = Some(item.rect);
+            }
+            if item.clicked() {
                 if self.view != view {
                     self.selected = None;
                 }
@@ -715,8 +724,17 @@ impl App {
                 self.view = view;
             }
         }
+        if let Some(r) = under {
+            let top = fx::glide(ui.ctx(), Id::unique("nav-pill"), r.top(), 0.24);
+            ui.painter().set(pill, egui::epaint::RectShape::filled(Rect::from_min_size(pos2(r.left(), top), r.size()), CornerRadius::same(12), theme::raised()));
+        }
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            if nav_item(ui, Icon::Gear, "Préférences", self.prefs_open, None, rail).clicked() {
+            let (pill, open) = (ui.painter().add(egui::Shape::Noop), self.prefs_open);
+            let item = nav_item(ui, Icon::Gear, "Préférences", open, None, rail);
+            if open {
+                ui.painter().set(pill, egui::epaint::RectShape::filled(item.rect, CornerRadius::same(12), theme::raised()));
+            }
+            if item.clicked() {
                 self.prefs_open = true;
             }
         });
@@ -742,7 +760,8 @@ impl App {
     fn dashboard(&mut self, ui: &mut Ui, devices: &[DeviceView]) {
         let cams = self.hub.cameras();
         let vacs = self.hub.vacuums();
-        let extra: Vec<homesmart::ha::HaDevice> = self.ha.devices.iter().filter(|d| !d.hidden).cloned().collect();
+        let all = self.ha.devices.clone();
+        let extra: Vec<&homesmart::ha::HaDevice> = all.iter().filter(|d| !d.hidden).collect();
         widgets::page_header(ui, "Maison", |ui| {
             if widgets::round_button(ui, Icon::Plus, true).on_hover_text("Ajouter un appareil").clicked() {
                 self.open_add();
@@ -809,13 +828,13 @@ impl App {
             for d in devices.iter().filter(|d| Self::kind_of_view(d) != Kind::Vacuum) {
                 put(&d.room, Tile::Dev(d));
             }
-            for v in &vacs {
+            for v in vacs.iter() {
                 put(&v.room, Tile::Vac(v));
             }
             for d in &extra {
                 put(&d.room, Tile::Ha(d));
             }
-            for c in &cams {
+            for c in cams.iter() {
                 put(&c.room, Tile::Cam(c));
             }
             // Les caméras après les appareils de leur pièce.
@@ -949,8 +968,9 @@ impl App {
         let on = d.online && self.is_on(d, &kind);
         let (rect, resp) = ui.allocate_exact_size(vec2(w, TILE_H), Sense::click());
         let id = Id::unique(("tile", &d.id));
-        let t = ui.ctx().animate_bool_with_time(id.with("on"), on, 0.2);
+        let t = fx::ease_out(ui.ctx().animate_bool_with_time(id.with("on"), on, 0.26));
         let h = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.12);
+        let rect = fx::pressed(ui, &resp, rect);
         let selected = self.selected.as_deref() == Some(d.id.as_str());
         let light = theme::is_light();
         let p = ui.painter();
@@ -1012,29 +1032,32 @@ impl App {
 
     // ---- Panneau d'un appareil -----------------------------------------------------------
 
+    /// L'appareil que montre le panneau `name`, et sa place (0 : hors de l'écran, 1 : posé). Refermé,
+    /// le panneau garde son dernier appareil le temps de glisser dehors.
+    fn sheet_of(&mut self, ctx: &egui::Context, name: &'static str, chosen: Option<String>) -> Option<(String, f32)> {
+        let chosen = chosen.filter(|_| matches!(self.view, View::Devices | View::House));
+        let t = ctx.animate_bool_with_time(Id::unique((name, "place")), chosen.is_some(), if chosen.is_some() { 0.22 } else { 0.16 });
+        match chosen {
+            Some(id) => {
+                self.sheet_last.insert(name, id.clone());
+                Some((id, t))
+            }
+            None if t > 0.0 => self.sheet_last.get(name).cloned().map(|id| (id, t)),
+            None => {
+                self.sheet_last.remove(name);
+                None
+            }
+        }
+    }
+
     /// Panneau d'un appareil, posé par-dessus l'écran : un clic à côté, la croix ou Échap le ferme
     /// (Échap revient d'abord à la page principale du panneau).
     fn device_sheet(&mut self, ctx: &egui::Context, devices: &[DeviceView]) {
-        let t = ctx.animate_bool_with_time(Id::unique("sheet-open"), self.selected.is_some() && matches!(self.view, View::Devices | View::House), 0.18);
-        let Some(d) = self.selected.clone().and_then(|id| devices.iter().find(|d| d.id == id).cloned()) else { return };
         // Un aspirateur robot a son propre panneau (`vacuum_sheet`).
-        if !matches!(self.view, View::Devices | View::House) || Self::kind_of_view(&d) == Kind::Vacuum {
-            return;
-        }
-        let screen = ctx.content_rect();
-        let width = if screen.width() < 720.0 { screen.width() - 24.0 } else { 400.0 };
-        let height = screen.height() - 24.0;
-        let area = egui::Modal::default_area(Id::unique("device-sheet")).anchor(Align2::RIGHT_TOP, vec2(-12.0 + (1.0 - t) * 48.0, 12.0));
-        let mut frame = egui::Frame::new().fill(theme::surface()).corner_radius(CornerRadius::same(26)).inner_margin(Margin::symmetric(24, 22));
-        frame = frame.shadow(egui::epaint::Shadow { offset: [-12, 0], blur: 48, spread: 0, color: Color32::from_black_alpha(if theme::is_light() { 40 } else { 120 }) });
-        if !theme::is_light() {
-            frame = frame.stroke(Stroke::new(1.0, theme::line()));
-        }
-        let modal = egui::Modal::new(Id::unique("device-sheet")).area(area).backdrop_color(theme::scrim()).frame(frame).show(ctx, |ui| {
-            ui.set_opacity(0.4 + 0.6 * t);
-            ui.set_width(width - 48.0);
-            ui.set_max_width(width - 48.0);
-            ui.set_height(height - 44.0);
+        let chosen = self.selected.clone().filter(|id| devices.iter().any(|d| &d.id == id && Self::kind_of_view(d) != Kind::Vacuum));
+        let Some((id, t)) = self.sheet_of(ctx, "device-sheet", chosen) else { return };
+        let Some(d) = devices.iter().find(|d| d.id == id).cloned() else { return };
+        let modal = fx::sheet(ctx, "device-sheet", t, 400.0, |ui| {
             ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
                 if self.tab == panel::PanelTab::Control {
                     self.sheet_main(ui, &d);
@@ -1556,7 +1579,7 @@ impl App {
         let scanning = self.scan_until.is_some();
         let mut rescan = false;
         let frame = egui::Frame::new().fill(theme::surface()).corner_radius(CornerRadius::same(22)).inner_margin(Margin::same(24));
-        let modal = egui::Modal::new(Id::unique("add-device")).backdrop_color(theme::scrim()).frame(frame).show(ctx, |ui| {
+        let modal = fx::modal(ctx, "add-device", frame, |ui| {
             ui.set_width(460.0);
             ScrollArea::vertical().max_height(ctx.content_rect().height() - 140.0).show(ui, |ui| {
             ui.label(RichText::new("Ajouter un appareil").font(theme::bold(21.0)));
@@ -1764,7 +1787,7 @@ impl App {
     fn toasts_ui(&self, ctx: &egui::Context) {
         let toasts = self.toasts.lock().unwrap();
         let mut y = -20.0;
-        for (i, t) in toasts.iter().enumerate().rev() {
+        for t in toasts.iter().rev() {
             let age = t.at.elapsed().as_secs_f32();
             let appear = fx::ease_out(age / 0.32);
             let fade = ((TOAST_TTL.as_secs_f32() - age) / 0.45).clamp(0.0, 1.0);
@@ -1772,8 +1795,8 @@ impl App {
                 ctx.request_repaint();
             }
             let accent = if t.error { theme::crit() } else { theme::accent() };
-            let r = egui::Area::new(Id::unique(("toast", i, t.at)))
-                .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0 + (1.0 - appear) * 80.0, y))
+            let r = egui::Area::new(Id::unique(("toast", t.at, &t.text)))
+                .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0 + (1.0 - appear) * 80.0, fx::glide(ctx, Id::unique(("toast-y", t.at, &t.text)), y, 0.2)))
                 .order(egui::Order::Foreground)
                 .interactable(false)
                 .show(ctx, |ui| {
@@ -1853,7 +1876,7 @@ impl App {
                 self.cloud = Some(cloud_import::CloudImport::new());
             } else if sel == "+vac" {
                 self.vac.add = Some(vacuum_ui::VacAdd::new());
-            } else if let Some(v) = sel.strip_prefix("!clean:").and_then(|n| self.hub.vacuums().into_iter().find(|v| v.name == n && v.online)) {
+            } else if let Some(v) = sel.strip_prefix("!clean:").and_then(|n| self.hub.vacuums().iter().find(|v| v.name == n && v.online).cloned()) {
                 // « !clean:Nom » : lance un nettoyage (captures du robot au travail).
                 self.vac_start_for_shot(&v.id);
                 self.select(&v.id);
@@ -1888,7 +1911,7 @@ impl App {
                     }
                     // « @house+ia » : la maison 3D, l'analyse IA activée sur toutes les caméras (présence).
                     "house+ia" => {
-                        for c in self.hub.cameras() {
+                        for c in self.hub.cameras().iter() {
                             let on = homesmart::vision::CameraVision { enabled: true, ..self.hub.camera_vision(&c.id) };
                             let _ = self.hub.set_camera_vision(&c.id, on, homesmart::hub::Source::User);
                         }
@@ -1932,7 +1955,7 @@ impl App {
                 if let Some(how) = tag.strip_prefix("ptz-") {
                     self.cams.ptz_script = Some(cameras::PtzScript::new(how == "souris"));
                 }
-                match self.hub.cameras().into_iter().find(|c| c.name == n) {
+                match self.hub.cameras().iter().find(|c| c.name == n).cloned() {
                     Some(c) => {
                         self.view = View::Cameras;
                         // « #vision+ecoute » : analyse et écoute (sons et parole) activées.
@@ -2011,7 +2034,7 @@ impl App {
                 };
             } else if let Some(d) = devices.iter().find(|d| d.name == sel) {
                 self.select(&d.id);
-            } else if let Some((v, tab)) = self.hub.vacuums().into_iter().find_map(|v| {
+            } else if let Some((v, tab)) = self.hub.vacuums().to_vec().into_iter().find_map(|v| {
                 // Aspirateur hors Tuya : « Nom » ou « Nom#programs|options ».
                 let (n, t) = sel.split_once('#').unwrap_or((sel.as_str(), ""));
                 (v.name == n).then(|| (v, t.to_string()))
@@ -2061,6 +2084,7 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
             self.login_screen(ui);
+            fx::farewell(&ctx);
             self.toasts_ui(&ctx);
             if self.auto.as_ref().is_some_and(|a| a.select.as_deref() == Some("login")) {
                 self.auto_shot(&ctx, &[]);
@@ -2088,7 +2112,7 @@ impl eframe::App for App {
             self.shown_view = self.view;
             self.view_since = Instant::now();
         }
-        let vt = fx::progress(&ctx, self.view_since, 0.3);
+        let vt = fx::progress(&ctx, self.view_since, 0.22);
 
         // Navigation à gauche ; repliée en icônes quand la fenêtre est étroite.
         let rail = ctx.content_rect().width() < 1000.0;
@@ -2112,8 +2136,8 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(Color32::TRANSPARENT).inner_margin(Margin { left: side, right: side, top, bottom: 14 }))
             .show(ui, |ui| {
                 // Transition entre les vues : fondu et léger glissement vers le haut.
-                ui.set_opacity(0.2 + 0.8 * vt);
-                ui.add_space((1.0 - vt) * 18.0);
+                ui.set_opacity(0.3 + 0.7 * vt);
+                ui.add_space((1.0 - vt) * 12.0);
                 match self.view {
                 View::Devices => self.dashboard(ui, &devices),
                 View::Cameras => self.cameras_view(ui),
@@ -2147,6 +2171,7 @@ impl eframe::App for App {
         self.freebox_dialog(&ctx);
         self.photo_face_dialog(&ctx);
         self.close_guard(&ctx, &devices);
+        fx::farewell(&ctx);
         self.toasts_ui(&ctx);
         self.auto_shot(&ctx, &devices);
         self.flush();

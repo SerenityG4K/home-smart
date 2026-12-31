@@ -112,6 +112,9 @@ class HomeSmartClient extends ChangeNotifier {
   int journalLastId = 0;
   bool journalLoaded = false;
 
+  /// Avance à chaque changement du journal (la liste est modifiée sur place).
+  int journalRevision = 0;
+
   /// Dernière entrée vue dans l'onglet Journal (alertes non lues : au-delà).
   int alertsSeen = 0;
 
@@ -360,6 +363,7 @@ class HomeSmartClient extends ChangeNotifier {
     nets = const [];
     alertsView = null;
     journal.clear();
+    journalRevision++;
     journalLoaded = false;
     journalLastId = 0;
     _hashes.clear();
@@ -796,6 +800,7 @@ class HomeSmartClient extends ChangeNotifier {
       }
       journalLastId = d.lastId;
       journalLoaded = true;
+      journalRevision++;
       _notify();
     } catch (_) {
       // Réessayé au prochain événement ou à la reconnexion.
