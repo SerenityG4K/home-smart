@@ -94,7 +94,7 @@ impl House {
     pub fn press_soon(&self, node: Option<u16>) {
         let h = self.handle();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(if cfg!(test) { 100 } else { 2_500 })).await;
+            tokio::time::sleep(Duration::from_millis(if cfg!(test) { 500 } else { 2_500 })).await;
             let mut who = NEW;
             for name in JOINED {
                 if node.is_some() && h.node_id(name).await == node {
@@ -134,6 +134,18 @@ fn reply(node: u8, x: &mut Extra, c: &[u8]) -> Option<Vec<u8>> {
 /// région radio (`zwave_sim` se dit toujours américaine au départ).
 async fn relay(host: DuplexStream, stick: DuplexStream, extra: Arc<Mutex<BTreeMap<u8, Extra>>>, region: Arc<AtomicU8>) {
     let (mut host, mut stick) = (Framed::new(host, FrameCodec::default()), Framed::new(stick, FrameCodec::default()));
+    pass(&mut host, &mut stick, extra, region).await;
+    // HomeSmart est parti, peut-être avec une trame encore en route : `zwave_sim` s'arrête pour de bon
+    // s'il ne peut plus en accuser réception. Il finit donc de répondre, puis attend le prochain branchement.
+    drop(host);
+    let _ = SinkExt::<Frame>::close(&mut stick).await;
+    while let Some(Ok(_)) = stick.next().await {}
+}
+
+type Line = Framed<DuplexStream, FrameCodec>;
+
+/// Jusqu'à ce qu'un des deux côtés se ferme.
+async fn pass(host: &mut Line, stick: &mut Line, extra: Arc<Mutex<BTreeMap<u8, Extra>>>, region: Arc<AtomicU8>) {
     let (late, mut due) = mpsc::unbounded_channel::<Frame>();
     loop {
         tokio::select! {

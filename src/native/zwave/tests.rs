@@ -53,7 +53,7 @@ impl Bench {
         while !f(self) {
             match tokio::time::timeout_at(end, self.news.recv()).await {
                 Ok(Some(n)) => self.take(n),
-                Ok(None) => panic!("{what} : pilote arrêté"),
+                Ok(None) => panic!("{what} : pilote arrêté : {:?}", (&mut self.task).await),
                 Err(_) => panic!("{what} : délai dépassé\n{:#?}\n{:?}\n{:?}", self.devices.values().map(|d| (&d.id, &d.name, d.online, &d.summary)).collect::<Vec<_>>(), self.pairing, self.log),
             }
         }
