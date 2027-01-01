@@ -5,7 +5,7 @@ members = ["cam/proto", "cam/agent"]
 
 [package]
 name = "home-smart"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Contrôle local en Wi-Fi des appareils Tuya / Smart Life, sans compte ni cloud"
 license = "MIT"

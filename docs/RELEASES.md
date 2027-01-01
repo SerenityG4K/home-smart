@@ -79,15 +79,15 @@ There is no iPhone app in the releases: Apple requires a paid developer account
 
 ## Publishing a version
 
-1. Set the version in `Cargo.toml` (`version = "0.3.0"`), `deploy/linux/arch/PKGBUILD` and `mobile/pubspec.yaml`
-   (`version: 0.3.0+300`; the number after `+` is major × 10000 + minor × 100 + patch, the workflow
-   checks it), say what is new in `docs/notes/0.3.0.md` (put at the top of the release's page), commit, push to
+1. Set the version in `Cargo.toml` (`version = "0.3.1"`), `deploy/linux/arch/PKGBUILD` and `mobile/pubspec.yaml`
+   (`version: 0.3.1+301`; the number after `+` is major × 10000 + minor × 100 + patch, the workflow
+   checks it), say what is new in `docs/notes/0.3.1.md` (put at the top of the release's page), commit, push to
    `main`.
 2. Tag it and push the tag:
 
    ```bash
-   git tag v0.3.0
-   git push origin v0.3.0
+   git tag v0.3.1
+   git push origin v0.3.1
    ```
 
 3. The **Release** workflow (`.github/workflows/release.yml`) checks that the tag matches
