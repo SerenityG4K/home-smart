@@ -650,13 +650,13 @@ mod tests {
         until(&hub, 5, "question affichée", |h| h.freebox().pairing == Some(Pairing::Waiting)).await;
         s.press(false);
         until(&hub, 5, "refus", |h| matches!(h.freebox().pairing, Some(Pairing::Failed(ref m)) if m.contains("refusée"))).await;
-        assert!(logged(&hub, Source::User, "Échec : association"));
+        until(&hub, 5, "inscrit au journal", |h| logged(h, Source::User, "Échec : association")).await;
         hub.freebox_pair_at(Some(s.port), Source::User).unwrap();
         until(&hub, 5, "question affichée", |h| h.freebox().pairing == Some(Pairing::Waiting)).await;
         hub.freebox_pair_cancel(Source::User);
         s.press(true);
         until(&hub, 5, "abandon", |h| h.freebox.lock().unwrap().cancel.is_none()).await;
-        assert!(!hub.freebox_paired() && logged(&hub, Source::User, "Association abandonnée"));
+        until(&hub, 5, "inscrit au journal", |h| !h.freebox_paired() && logged(h, Source::User, "Association abandonnée")).await;
         hub.freebox_pair_at(Some(s.port), Source::User).unwrap();
         until(&hub, 5, "question affichée", |h| h.freebox().pairing == Some(Pairing::Waiting)).await;
         s.press(true);
@@ -665,7 +665,7 @@ mod tests {
             v.paired && v.online && v.pairing.is_none() && v.connection.is_some() && v.system.is_some() && v.wifi.is_some() && !v.disks.is_empty() && v.missed_calls == 1
         })
         .await;
-        assert!(logged(&hub, Source::User, "Freebox associée (Freebox v9 (r1))"));
+        until(&hub, 5, "inscrit au journal", |h| logged(h, Source::User, "Freebox associée (Freebox v9 (r1))")).await;
         let v = hub.freebox();
         assert_eq!((v.devices_active, v.devices_known), (9, 14));
         assert_eq!((hub.freebox_devices().len(), hub.freebox_calls().len()), (14, 4));

@@ -539,6 +539,7 @@ mod tests {
         hub.problems_of(id).into_iter().find(|p| p.kind == kind)
     }
 
+    /// À attendre (`until`) après un changement d'état : l'entrée du journal est écrite juste après lui.
     fn logged(hub: &Hub, source: Source, level: Level, text: &str) -> bool {
         hub.alerts(200).iter().any(|a| a.source == source && a.level == level && a.message.contains(text))
     }
@@ -570,7 +571,7 @@ mod tests {
         let p = problem(&hub, ProblemKind::UnexpectedOff, OFFICE).unwrap();
         assert_eq!(p.level, Level::Warning);
         assert!(p.detail.contains("bouton de la prise"), "{}", p.detail);
-        assert!(logged(&hub, Source::Device, Level::Warning, "Extinction non demandée — aucune commande de HomeSmart"));
+        until(&hub, 5, |h| logged(h, Source::Device, Level::Warning, "Extinction non demandée — aucune commande de HomeSmart")).await;
         // Une seule entrée pour ce changement (pas d'« Éteint » en plus).
         assert!(!hub.alerts(200).iter().any(|a| a.device == OFFICE && a.message == "Éteint"), "{:#?}", hub.alerts(20));
 
@@ -683,7 +684,7 @@ mod tests {
         let p = problem(&hub, ProblemKind::Restarted, HEATER).unwrap();
         assert!(p.detail.contains("minuterie à zéro") && p.detail.contains("HomeSmart la reprogramme"), "{}", p.detail);
         assert!(problem(&hub, ProblemKind::Offline, OFFICE).is_none(), "hors ligne résolu");
-        assert!(logged(&hub, Source::System, Level::Info, "Résolu — Hors ligne : de nouveau en ligne (hors ligne"));
+        until(&hub, 5, |h| logged(h, Source::System, Level::Info, "Résolu — Hors ligne : de nouveau en ligne (hors ligne")).await;
         // Le garde-fou reprogramme la minuterie perdue.
         until(&hub, 10, |h| h.view(HEATER).is_some_and(|v| v.countdown_left.is_some_and(|c| c > 600))).await;
         hub.shutdown();
@@ -705,7 +706,7 @@ mod tests {
         assert!(p.message().starts_with("Défaut signalé — la prise signale une sous-tension : la tension du secteur a chuté"), "{}", p.message());
         office.set_fault(0);
         until(&hub, 8, |h| problem(h, ProblemKind::Fault, OFFICE).is_none()).await;
-        assert!(logged(&hub, Source::Device, Level::Info, "Résolu — Défaut signalé : plus aucun défaut"));
+        until(&hub, 5, |h| logged(h, Source::Device, Level::Info, "Résolu — Défaut signalé : plus aucun défaut")).await;
 
         office.set_voltage(180.0);
         until(&hub, 8, |h| problem(h, ProblemKind::Voltage, OFFICE).is_some()).await;
@@ -713,7 +714,7 @@ mod tests {
         assert!(p.detail.starts_with("180 V mesurés (normale : 207 à 253 V)"), "{}", p.detail);
         office.set_voltage(231.0);
         until(&hub, 12, |h| problem(h, ProblemKind::Voltage, OFFICE).is_none()).await;
-        assert!(logged(&hub, Source::Device, Level::Info, "Résolu — Tension anormale : tension revenue à la normale"));
+        until(&hub, 5, |h| logged(h, Source::Device, Level::Info, "Résolu — Tension anormale : tension revenue à la normale")).await;
         // Les problèmes sont écrits sur le disque tout de suite (ils survivent à une coupure).
         let text = std::fs::read_to_string(hub.journal_path()).unwrap();
         assert!(text.contains("probleme:tension:") && text.contains("probleme:defaut:"));
@@ -792,10 +793,10 @@ mod tests {
         until(&hub, 20, |h| h.camera_frame(&id).is_some()).await;
         sim.state.down.store(true, std::sync::atomic::Ordering::Relaxed);
         until(&hub, 40, |h| problem(h, ProblemKind::StreamLost, &id).is_some()).await;
-        assert!(logged(&hub, Source::System, Level::Warning, "Flux vidéo perdu — pas d'image depuis"));
+        until(&hub, 5, |h| logged(h, Source::System, Level::Warning, "Flux vidéo perdu — pas d'image depuis")).await;
         sim.state.down.store(false, std::sync::atomic::Ordering::Relaxed);
         until(&hub, 60, |h| problem(h, ProblemKind::StreamLost, &id).is_none()).await;
-        assert!(logged(&hub, Source::System, Level::Info, "Résolu — Flux vidéo perdu"));
+        until(&hub, 5, |h| logged(h, Source::System, Level::Info, "Résolu — Flux vidéo perdu")).await;
         hub.camera_vision_want(&id, None);
         hub.shutdown();
         let _ = std::fs::remove_dir_all(dir);

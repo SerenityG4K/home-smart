@@ -686,7 +686,7 @@ mod tests {
         // Retour à la base demandé : fin du nettoyage inscrite, avec la surface.
         hub.vacuum_command(id, Command::Dock, Source::Cli).await.unwrap();
         until(&hub, 15, "retour", |h| h.vacuum(id).is_some_and(|v| v.status.activity.at_dock())).await;
-        assert!(logged(&hub, Source::Device, "Nettoyage terminé"), "{:#?}", hub.alerts(20));
+        until(&hub, 5, "inscrit au journal", |h| logged(h, Source::Device, "Nettoyage terminé")).await;
         assert!(logged(&hub, Source::Cli, "Retour à la base demandé"));
 
         // Lancé par le bouton du robot : inscrit comme venant de l'appareil.
@@ -701,7 +701,7 @@ mod tests {
         assert!(p.detail.starts_with("le robot signale « Brosse principale bloquée » : retire les cheveux"), "{}", p.detail);
         brain.lock().unwrap().set_error(None);
         until(&hub, 10, "résolu", |h| h.problems_of(id).is_empty()).await;
-        assert!(logged(&hub, Source::Device, "Résolu — Aspirateur en difficulté"));
+        until(&hub, 5, "inscrit au journal", |h| logged(h, Source::Device, "Résolu — Aspirateur en difficulté")).await;
 
         // Programme « nettoyer » : accepté pour un robot, refusé pour « allumer » une action robot sur autre chose.
         let s = Schedule { id: 0, device: id.into(), enabled: true, days: [true; 7], start: "10:00".into(), end: None, action: Action::Clean };
@@ -716,8 +716,8 @@ mod tests {
         hub.add_scenario(sc, Source::User).unwrap();
         hub.set_vision_armed(true, Source::User);
         until(&hub, 10, "scénario", |h| h.vacuum(id).is_some_and(|v| v.status.activity == Activity::Cleaning)).await;
-        assert!(logged(&hub, Source::Scenario, "Scénario — Maison : mode absence activé → nettoyer avec « Robot »"), "{:#?}", hub.alerts(20));
-        assert!(logged(&hub, Source::Scenario, "Nettoyage lancé"));
+        until(&hub, 5, "inscrit au journal", |h| logged(h, Source::Scenario, "Scénario — Maison : mode absence activé → nettoyer avec « Robot »")).await;
+        until(&hub, 5, "inscrit au journal", |h| logged(h, Source::Scenario, "Nettoyage lancé")).await;
         hub.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }

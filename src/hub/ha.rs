@@ -618,7 +618,7 @@ mod tests {
         // Un programme a été réglé exprès : il passe.
         hub.run_action(HEAT, Action::On, Source::Schedule).await.unwrap();
         until(&hub, "allumé par programme", |h| h.ha_device(HEAT).unwrap().on == Some(true)).await;
-        assert!(logged(&hub, "[Schedule] Radiateur de la chambre : Mode : Chauffer"));
+        until(&hub, "inscrit au journal", |h| logged(h, "[Schedule] Radiateur de la chambre : Mode : Chauffer")).await;
         // « Demander avant d'éteindre » vaut aussi pour les actions propres à l'intégration.
         hub.ha_prefs(LAMP, HaPrefs { confirm_off: Some(true), ..Default::default() }, Source::User).unwrap();
         assert!(hub.ha_power(LAMP, false, false, Source::User).await.unwrap().is_some());
@@ -639,7 +639,7 @@ mod tests {
         let form = hub.ha_next(&form.flow, None, Source::User).await.unwrap();
         assert_eq!(form.kind, "done");
         until(&hub, "nouvel appareil", |h| h.ha_devices().len() == 4 && h.ha().entries.len() == 4).await;
-        assert!(logged(&hub, "[User] Intégrations : Intégration ajoutée : Philips Hue"));
+        until(&hub, "inscrit au journal", |h| logged(h, "[User] Intégrations : Intégration ajoutée : Philips Hue")).await;
         // Adresse muette, puis champ vide : l'erreur est sur le formulaire, rien n'est ajouté.
         let form = hub.ha_open(HaOpen::Add { domain: "elgato".into() }, Source::User).await.unwrap();
         let bad = hub.ha_next(&form.flow, Some(json!({ "host": "192.168.1.0" })), Source::User).await.unwrap();
@@ -660,7 +660,7 @@ mod tests {
         hub.ha_remove_entry("entry-wled", Source::User).await.unwrap();
         until(&hub, "retiré", |h| h.ha_device(LAMP).is_none()).await;
         assert!(hub.schedules().is_empty() && hub.config.lock().unwrap().ha.as_ref().unwrap().devices.is_empty());
-        assert!(logged(&hub, "Intégration retirée : WLED (Ruban LED), avec 1 appareil(s)"));
+        until(&hub, "inscrit au journal", |h| logged(h, "Intégration retirée : WLED (Ruban LED), avec 1 appareil(s)")).await;
     }
 
     #[tokio::test]
