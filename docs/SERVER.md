@@ -55,17 +55,19 @@ encrypted copy of its data (`homesmart.integrations-before.json`).
 1. **Run the one-line installer** on the server, as root:
 
    ```bash
-   curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh | sudo sh
+   sudo sh -c "$(curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh)"
    ```
 
    It downloads the server of the latest release for this machine (x86_64 or 64-bit ARM), checks it
    against the release's `SHA256SUMS`, makes sure it runs here (C library 2.35 or newer: Ubuntu 22.04,
    Debian 12, Fedora 36, RHEL 10, Arch…), then runs its `install.sh`, which asks its questions
    (access, domain, FFmpeg, fail2ban, time zone…), checks that the server answers, and prints the
-   address of the web administration page and the certificate fingerprint. Without questions: `… | sudo sh -s -- --yes [options]` (the options
-   of `install.sh`, below). Elsewhere (other processors, older systems), build the programs from the
-   sources (next section) and run `sudo deploy/linux/install.sh target/release/homesmart-server
-   target/release/homesmart-cli`.
+   address of the web administration page and the certificate fingerprint. Without questions: the same
+   command followed by `install --yes [options]` (the options of `install.sh`, below). Written this way
+   rather than `curl … | sudo sh`, which the installer of 0.3.1 and older does not survive on Ubuntu 26.04:
+   it stops at the first question, or after the summary with `--yes`, before it has changed anything.
+   Elsewhere (other processors, older systems), build the programs from the sources (next section) and run
+   `sudo deploy/linux/install.sh target/release/homesmart-server target/release/homesmart-cli`.
 2. **Open the web page** at that address. Compare the fingerprint the browser shows with the one
    printed, sign in with admin / admin and follow the **first configuration guide**: your password,
    two-factor authentication, Internet access.
@@ -188,8 +190,8 @@ turn firewalld on by themselves, Ubuntu and Debian leave ufw off):
 | TCP 1883 | HomeSmart's own MQTT server, if you turn it on | no |
 
 On a server already installed, run the one-line installer again: it asks the question if the devices are
-not heard yet (without questions: `… | sudo sh -s -- --yes --open-firewall`). By hand, for a home network
-in 192.168.x.x:
+not heard yet (without questions: the same command followed by `install --yes --open-firewall`). By hand,
+for a home network in 192.168.x.x:
 
 ```bash
 # ufw
@@ -231,7 +233,7 @@ in its own folders only, so **another disk** has to be opened to it by the insta
 
 ```bash
 sudo deploy/linux/install.sh ./homesmart-server --yes --recordings /mnt/videos   # → /mnt/videos/homesmart
-curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh | sudo sh -s -- --yes --recordings /mnt/videos
+sudo sh -c "$(curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh)" install --yes --recordings /mnt/videos
 ```
 
 - The disk must be mounted (under `/mnt`, `/srv`, `/media`…; `/home` is hidden from the service). Only the
@@ -548,7 +550,7 @@ For a machine whose ports 80 and 443 are taken or must stay closed: HomeSmart an
 on port 8130, with a recognised certificate.
 
 ```bash
-curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh | sudo sh -s -- --reconfigure --access direct --domain maison.example.com
+sudo sh -c "$(curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh)" install --reconfigure --access direct --domain maison.example.com
 ```
 
 1. At your registrar or at Cloudflare, the name points to the public address of your box (Cloudflare: grey
@@ -798,6 +800,15 @@ and the script tries the program first, checks that it answers, asks for the tim
 to fail2ban. These changes were checked with stand-ins for systemd's tools; `.github/workflows/release.yml`
 runs them for real (Ubuntu 22.04 and 24.04, x86-64 and ARM, plus a simulated CPU without AVX) before any
 release.
+
+On 2027-01-02, the same house server (Ubuntu 26.04), 0.1.0 → 0.3.1: `curl … | sudo sh -s -- --yes` stayed
+stopped after the summary, nothing changed. Two causes add up there: `stty size`, which draws the gauge,
+writes the settings of the terminal, and after a pipe sudo-rs 0.2.13 wakes up only one of the processes it
+stops. The script downloaded first, then run with `--yes --plain`, updated the server with its settings kept.
+Since then `get.sh` takes the terminal before it starts anything, and `install.sh` ignores that stop; both
+were tried on Windows with a stand-in for sudo that has the same defect, and
+`.github/workflows/installer.yml` tries every way to start the installer in a terminal, with the real sudo of
+Ubuntu 22.04, 24.04 and 26.04.
 
 The Home Assistant module has been installed and run on Windows only (2026-12-26, with a simulated
 lamp), and updated there from Home Assistant 2026.11.3 to 2026.12.3 and back (2026-12-27);

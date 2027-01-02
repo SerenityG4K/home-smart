@@ -42,6 +42,9 @@
 # first configuration (accounts, two-factor authentication, Internet access) then happens in the
 # web administration page, which the installer prints at the end.
 set -euo pipefail
+# A command that touches the settings of the terminal from the background must not stop the installation:
+# on Ubuntu 26.04, `stty size` (the width of the gauge) is enough, and nothing would wake it up.
+trap '' TTOU
 
 # --- Language, messages, questions -------------------------------------------------------------
 FR=0

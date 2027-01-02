@@ -73,7 +73,7 @@ Fedora 36, RHEL 10, Arch ou plus récents ; n'importe quel PC 64 bits, même un 
 carte ARM 64 bits comme un Raspberry Pi 4 / 5 ; système plus ancien : depuis les sources) :
 
 ```bash
-curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh | sudo sh
+sudo sh -c "$(curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh)"
 ```
 
 Le script télécharge le serveur, vérifie son empreinte, puis pose ses questions (accès local ou

@@ -317,9 +317,11 @@ jobs:
             runner: ubuntu-24.04
           - arch: aarch64
             runner: ubuntu-24.04-arm
-          # Le plus ancien système annoncé.
+          # Le plus ancien système annoncé, et le plus récent (sudo et commandes de base réécrits en Rust).
           - arch: x86_64
             runner: ubuntu-22.04
+          - arch: x86_64
+            runner: ubuntu-26.04
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
@@ -330,6 +332,16 @@ jobs:
         with:
           name: release-files
           path: dist
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: depot
+      # Livrée avec sudo-rs ; l'image de GitHub peut avoir remis l'ancien.
+      - name: Le sudo d'Ubuntu 26.04
+        if: matrix.runner == 'ubuntu-26.04'
+        run: |
+          sudo apt-get update && sudo apt-get install -y sudo-rs
+          sudo update-alternatives --set sudo /usr/lib/cargo/bin/sudo
+          sudo --version | grep -F sudo-rs
       - name: Outils de l'essai
         run: |
           cat > essai.sh <<'EOF'
@@ -427,6 +439,13 @@ jobs:
           sudo nsenter -t "$(systemctl show homesmart -p MainPID --value)" -m setpriv --reuid=homesmart --regid=homesmart --clear-groups touch /mnt/videos/homesmart/essai || rate "le service ne peut pas y écrire"
           installe --recordings default
           if systemctl show homesmart -p Environment | grep HOMESMART_FOOTAGE; then rate "l'ancien dossier est resté"; fi
+      - name: Avec les questions, comme à la main (Entrée à chacune)
+        run: |
+          . ./essai.sh
+          export BASE LC_ALL=C.UTF-8
+          python3 depot/deploy/linux/tests/terminal.py --run 'sudo env HOMESMART_RELEASE_BASE="$BASE" sh -c "$(curl -fsS "$BASE/install-server.sh")" install --lang fr' || rate "installation avec questions"
+          python3 depot/deploy/linux/tests/terminal.py --run 'curl -fsS "$BASE/install-server.sh" | sudo env HOMESMART_RELEASE_BASE="$BASE" sh -s -- --lang fr' || rate "installation avec questions, par un tuyau"
+          page https://127.0.0.1:8130/admin
       - name: Derrière nginx, puis Apache, puis retour au réseau de la maison
         run: |
           . ./essai.sh
@@ -530,7 +549,7 @@ jobs:
           **Serveur (Linux, x86_64 ou ARM 64 bits)** — installation ou mise à jour en une commande :
 
           \`\`\`
-          curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install-server.sh | sudo sh
+          sudo sh -c "\$(curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install-server.sh)"
           \`\`\`
 
           Ensuite, ouvre \`https://ADRESSE-DU-SERVEUR:8130/admin\` (admin / admin la première fois, la page guide). Les mises à jour suivantes se font depuis la page (section Serveur).

@@ -3,10 +3,11 @@
 # checks it against the release's SHA256SUMS, then runs its installer (deploy/linux/install.sh),
 # which asks its questions in the terminal.
 #
-#   curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh | sudo sh
+#   sudo sh -c "$(curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh)"
 #
-# Without questions (the options are those of install.sh):
-#   curl -fsSL …/install-server.sh | sudo sh -s -- --yes --access nginx --domain maison.example.com --agree-tos
+# Without questions (the options are those of install.sh; the word before them is only a name):
+#   sudo sh -c "$(curl -fsSL …/install-server.sh)" install --yes --access nginx --domain maison.example.com --agree-tos
+# `curl … | sudo sh` (options: `| sudo sh -s -- --yes`) works too: see take_terminal below.
 # A given release instead of the latest: HOMESMART_VERSION=v0.2.0 (sudo env HOMESMART_VERSION=… sh).
 # A mirror (or a local copy of a release, for tests): HOMESMART_RELEASE_BASE=https://… (same files).
 #
@@ -17,7 +18,7 @@ REPO="SerenityG4K/home-smart"
 
 die() { printf 'install-server: %s\n' "$*" >&2; exit 1; }
 
-[ "$(id -u)" -eq 0 ] || die "run it as root: curl -fsSL https://github.com/$REPO/releases/latest/download/install-server.sh | sudo sh"
+[ "$(id -u)" -eq 0 ] || die "run it as root: sudo sh -c \"\$(curl -fsSL https://github.com/$REPO/releases/latest/download/install-server.sh)\""
 [ "$(uname -s)" = Linux ] || die "Linux only (Windows: homesmart-windows-x86_64.zip on https://github.com/$REPO/releases)"
 case "$(uname -m)" in
     x86_64 | amd64) ARCH=x86_64 ;;
@@ -57,6 +58,19 @@ tar -xzf "$TMP/$NAME.tar.gz" -C "$TMP" --no-same-owner
 DIR="$TMP/$NAME"
 # install.sh tries the program on this machine before its first question.
 [ -f "$DIR/homesmart-server" ] && [ -f "$DIR/install.sh" ] || die "unexpected archive"
+
+# After a pipe (`curl … | sudo sh`), sudo starts this script in the background of the terminal, and brings
+# it to the front the first time it is stopped for using it. The sudo of Ubuntu 26.04 (sudo-rs 0.2.13) then
+# wakes up this shell only, not its children: a question asked by install.sh would stay stopped for ever.
+# So the stop is taken here, while this shell is alone.
+take_terminal() {
+    read -r stat 2>/dev/null <"/proc/$$/stat" || return 0
+    # After "pid (name)": state, parent, group, session, terminal, group at the front of the terminal.
+    # shellcheck disable=SC2086 # split on purpose: numbers only
+    set -- ${stat##*) }
+    if [ "${5:-0}" -ne 0 ] && [ "${6:-0}" -gt 0 ] && [ "$3" -ne "$6" ]; then kill -TTIN 0; fi
+}
+take_terminal
 
 # The questions go to the terminal even though this script came through a pipe.
 if [ -t 0 ]; then

@@ -73,7 +73,7 @@ RHEL 10, Arch or newer; any 64-bit PC, even an old Celeron, or a 64-bit ARM boar
 Pi 4 / 5; older systems: build it from the sources):
 
 ```bash
-curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh | sudo sh
+sudo sh -c "$(curl -fsSL https://github.com/SerenityG4K/home-smart/releases/latest/download/install-server.sh)"
 ```
 
 The script downloads the server, checks its checksum, then asks its questions (home network only

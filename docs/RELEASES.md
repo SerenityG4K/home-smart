@@ -96,9 +96,9 @@ There is no iPhone app in the releases: Apple requires a paid developer account
    archives (Linux x86_64 and ARM, Windows, Linux client) and the Android app, signs the latter (job `android-sign`:
    the certificate must be the one of `signing-cert.sha256`), writes `SHA256SUMS` and `manifest.json` (job
    `manifest`, without the key), installs
-   the server for real with `install-server.sh` and these files on three new machines, Ubuntu 24.04
-   on x86_64 and ARM, and 22.04 (job `install`: service, ufw, fail2ban, update over it, time zone, a
-   server that does not start, nginx, Apache), signs
+   the server for real with `install-server.sh` and these files on four new machines, Ubuntu 24.04
+   on x86_64 and ARM, 22.04 and 26.04 (job `install`: service, ufw, fail2ban, update over it, time zone, a
+   server that does not start, the questions answered in a terminal, nginx, Apache), signs
    the manifest (job `sign`), verifies the signature with
    the key built into the programs it just made (a release that its own programs would refuse is
    never published), then creates the GitHub release with every file and the notes.

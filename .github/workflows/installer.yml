@@ -1,0 +1,49 @@
+# L'installateur du serveur dans un vrai terminal, avec le vrai sudo de chaque Ubuntu : les façons de le
+# lancer, avec et sans questions. Rien n'est installé, c'est l'affaire de la release (job `install`).
+# À la main, pour essayer les scripts d'une autre version :
+#   gh workflow run installer.yml --ref mobile -f version=v0.3.1
+name: Installateur
+
+on:
+  push:
+    paths: ['deploy/linux/**', '.github/workflows/installer.yml']
+  pull_request:
+    paths: ['deploy/linux/**', '.github/workflows/installer.yml']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Étiquette dont essayer les scripts (vide, ceux de la branche)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  terminal:
+    name: Dans un terminal (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-24.04, ubuntu-22.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Ubuntu 26.04 est livrée avec sudo-rs ; l'image de GitHub peut avoir remis l'ancien.
+      - name: Le sudo d'Ubuntu 26.04
+        if: matrix.runner == 'ubuntu-26.04'
+        run: |
+          sudo apt-get update && sudo apt-get install -y sudo-rs
+          sudo update-alternatives --set sudo /usr/lib/cargo/bin/sudo
+          sudo --version | grep -F sudo-rs
+      - name: Versions
+        run: sudo --version | head -1; stty --version | head -1; ls -l /bin/sh
+      - name: Scripts d'une autre version
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          git fetch --depth 1 origin "refs/tags/$VERSION:refs/tags/$VERSION"
+          for f in get.sh install.sh; do git show "$VERSION:deploy/linux/$f" > "deploy/linux/$f"; done
+      - run: python3 deploy/linux/tests/terminal.py
